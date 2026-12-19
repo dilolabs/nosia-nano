@@ -10,6 +10,10 @@ count=2
 case ${1:-} in
     "") experiment=pdl ;;
     --decode) experiment=decode ;;
+    --sparse-w2)
+        experiment=decode
+        options=(--sparse-w2)
+        ;;
     --expert-rows)
         experiment=decode
         options=(--expert-rows)
@@ -18,11 +22,12 @@ case ${1:-} in
         skip=16
         count=4
         ;;
-    *) echo "Usage: bash tools/check-spark.sh [--decode|--expert-rows]" >&2; exit 2 ;;
+    *) echo "Usage: bash tools/check-spark.sh [--decode|--expert-rows|--sparse-w2]" >&2; exit 2 ;;
 esac
 model=$(realpath -- "${MODEL_DIR:?Set MODEL_DIR to the local NemoChonk Nano checkpoint}")
 out=receipts/spark-$(date -u +%Y%m%dT%H%M%SZ)
 export LD_LIBRARY_PATH="${CUDA_HOME:-/usr/local/cuda}/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export PATH="$PATH:${CUDA_HOME:-/usr/local/cuda}/bin"
 gpu=$(nano_gpu)
 echo "$gpu"
 if [[ -f spark.sha256 ]]; then sha256sum -c spark.sha256; fi
@@ -44,7 +49,16 @@ target/spark/test_graph | tee "$out/graph.txt"
 target/spark/test_low | tee "$out/int4.txt"
 if [[ $experiment == decode ]]; then
     target/spark/test_mixer_decode | tee "$out/mixer.txt"
-    NANO_BENCH_EXPERT=1 target/spark/test_expert_decode | tee "$out/experts.txt"
+    if [[ ${1:-} == --sparse-w2 ]]; then
+        nano_libraries target/spark/nosia-nano-previous
+        sha256sum target/spark/nosia-nano-previous >> "$out/host.txt"
+        target/spark/test_nvfp4 | tee "$out/nvfp4.txt"
+        target/spark/test_prompt | tee "$out/prompt.txt"
+        target/spark/test_decode_heads | tee "$out/decode-heads.txt"
+        target/spark/test_expert_decode | tee "$out/experts.txt"
+    else
+        NANO_BENCH_EXPERT=1 target/spark/test_expert_decode | tee "$out/experts.txt"
+    fi
 fi
 nvidia-smi --query-gpu=timestamp,clocks.sm,temperature.gpu,power.draw,utilization.gpu \
     --format=csv --loop=1 > "$out/gpu.csv" &
@@ -59,7 +73,13 @@ if [[ $experiment == decode ]]; then
         python3 tools/spark_decode.py "${options[@]}" --trace --model "$model" --output "$out/trace" \
             > "$out/nsys.log" 2>&1 || echo "Nsight Systems capture failed. See $out/nsys.log." >&2
     fi
-    if command -v ncu >/dev/null; then
+    if ! command -v ncu >/dev/null; then
+        echo "ncu missing from PATH. Skipped Nsight Compute." | tee "$out/ncu.log" >&2
+    elif [[ ${1:-} == --sparse-w2 ]]; then
+        echo "Collecting W2 counters on the first full verifier of each profile."
+        python3 tools/spark_decode.py --w2-counters --model "$model" --output "$out/counters" \
+            > "$out/ncu.log" 2>&1 || echo "W2 counters unavailable. See $out/ncu.log." >&2
+    else
         echo "Collecting counters for the expert kernels."
         if ! ncu --set basic --clock-control none --kernel-name-base mangled \
             --kernel-name "$kernel" --launch-skip "$skip" --launch-count "$count" \

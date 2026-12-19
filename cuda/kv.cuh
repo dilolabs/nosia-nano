@@ -43,6 +43,10 @@ static_assert(KEY_STRIDE >= KEY_ROW_BYTES && KEY_STRIDE % 16 == 0,
 // Index order matches the reference table, including the duplicate zero at
 // indices 0 and 8; the reference quantizer keeps the earlier index on ties.
 __host__ __device__ inline int8_t e2m1_value(int code) {
+#ifdef __CUDA_ARCH__
+    int mag = __byte_perm(0x03020100u, 0x0c080604u, code & 7);
+    return (code & 8) ? -mag : mag;
+#else
     switch (code & 15) {
     case 0:
     case 8:
@@ -78,11 +82,18 @@ __host__ __device__ inline int8_t e2m1_value(int code) {
     default:
         return 0;
     }
+#endif
 }
 
 // ggml-impl.h:557-571: UE4M3 is unsigned E4M3 with bias 7; the result is
 // scale * 0.5 to match kvalues_mxfp4. Codes 0x00 and 0x7F decode to zero.
 __host__ __device__ inline float ue4m3_to_fp32(uint8_t x) {
+#ifdef __CUDA_ARCH__
+    // Rebias the four exponent bits for FP32 and fold the half-scale into the bias.
+    unsigned bits = x & 127;
+    float normal = __uint_as_float((119u << 23) + (bits << 20));
+    return x == 0x7f ? 0.f : bits < 8 ? float(bits) * 0x1p-10f : normal;
+#else
     if (x == 0 || x == 0x7F)
         return 0.0f;
     int exp = (x >> 3) & 0xF;
@@ -93,6 +104,7 @@ __host__ __device__ inline float ue4m3_to_fp32(uint8_t x) {
     else
         raw = ldexpf(1.0f + static_cast<float>(man) / 8.0f, exp - 7);
     return raw * 0.5f;
+#endif
 }
 
 // ggml-impl.h:573-610: scalar UE4M3 rounding and saturation. The scalar

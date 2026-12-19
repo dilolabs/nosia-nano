@@ -1050,6 +1050,73 @@ __global__ void expert_mv(const uint8_t *w, const uint8_t *scales, const float *
     expert_rows<Second, Native, false>(w, scales, x, expert, y, rows, cols, 0);
 }
 
+namespace sparse_w2 {
+constexpr int rows = 768, cols = 4096, tiles = rows / 64;
+constexpr int panel_bytes = 8 * (cols / 2);
+
+// Transpose eight 8-row panels in place, keeping each 128-column stripe disjoint.
+__global__ void pack(uint8_t *w) {
+    int tile = blockIdx.x, stripe = blockIdx.y, t = threadIdx.x;
+    __shared__ unsigned panel[64][17];
+    w += tile * 64 * (cols / 2) + stripe * 512;
+    auto src = reinterpret_cast<const unsigned *>(w);
+    for (int i = t; i < 64 * 16; i += 256)
+        panel[i / 16][i % 16] = src[i / 128 * cols + i % 128];
+    __syncthreads();
+    for (int i = t; i < 128 * 32; i += 256) {
+        int k = i / 32, r = (i % 32) / 8 * 16 + i % 8;
+        int word = (k / 8 % 4) * 4 + k / 32, shift = (k % 8) * 4;
+        unsigned lo = panel[r][word] >> shift, hi = panel[r + 8][word] >> shift;
+        w[k % 8 * panel_bytes + k / 8 * 32 + i % 32] = (lo & 15) | (hi << 4);
+    }
+}
+
+// Each warp follows one lane of the native dot product across 64 output rows.
+__global__ void project(const uint8_t *__restrict__ packed, const uint8_t *__restrict__ scales,
+                        const float *__restrict__ x, const Route *route, float *y) {
+    int slot = blockIdx.y, expert = route[slot / 10].id[slot % 10];
+    int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    int tile = expert * tiles + blockIdx.x, row = lane / 8 * 16 + lane % 8;
+    auto w = packed + tile * 64 * (cols / 2) + lane;
+    scales += (tile * 64 + row / 8 * 8) * (cols / 32) + row % 8 * 4;
+    x += slot * cols;
+    float2 acc[2] = {};
+#pragma unroll 1
+    for (int base = 0; base < cols; base += 256) {
+#pragma unroll
+        for (int h = 0; h < 2; h++) {
+            int k = base + (warp + 16 * h) * 8;
+            int scale = k / 128 * 32 + k / 32 % 4;
+            float lo = ue8m0(scales[scale]), hi = ue8m0(scales[scale + cols / 4]);
+            float2 dot = {};
+#pragma unroll
+            for (int j = 0; j < 8; j++) {
+                float a = x[k + j];
+                if (a != 0.f) {
+                    float2 f = native_pair(w[k * 4 + j * panel_bytes]);
+                    dot.x = fmaf(f.x, a, dot.x);
+                    dot.y = fmaf(f.y, a, dot.y);
+                }
+            }
+            acc[h].x = fmaf(dot.x, lo, acc[h].x);
+            acc[h].y = fmaf(dot.y, hi, acc[h].y);
+        }
+    }
+    // Fold distance 16 first, then reproduce the remaining native XOR reduction.
+    __shared__ float partial[64][17];
+    partial[row][warp] = acc[0].x + acc[1].x;
+    partial[row + 8][warp] = acc[0].y + acc[1].y;
+    __syncthreads();
+    for (int r = threadIdx.x / 16; r < 64; r += 32) {
+        float sum = partial[r][lane % 16];
+        for (int d = 8; d; d >>= 1)
+            sum += __shfl_xor_sync(0xffffffff, sum, d, 16);
+        if (!(lane % 16))
+            y[slot * rows + blockIdx.x * 64 + r] = bf(sum);
+    }
+}
+} // namespace sparse_w2
+
 template <bool Routed> __device__ inline float activation(float x) {
     float a = 16.f * tanhf(fmaxf(x, 0.f) / 16.f);
     if (Routed)

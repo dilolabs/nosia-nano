@@ -337,6 +337,7 @@ struct Engine {
     bool native_expert = false;
     bool expert_reuse = false;
     bool expert_rows = false;
+    bool sparse_w2_enabled = false;
     bool gb10_kernels = false;
     bool shared_int4 = false;
     bool pipeline = false;
@@ -639,8 +640,7 @@ struct Engine {
         return gemm.status;
     }
 
-    // The full decoder and single-row draft use the same packed expert panels.
-    // Keep the original launch grids for each so the reference is unchanged.
+    // The draft keeps its native W2 layout even when target layers use columns.
     void expert_pair(const uint64_t *w, const Route *routes, float *latent, float *intermediate,
                      float *bank, int batch, bool draft, bool reuse = false) {
         dim3 up = draft ? dim3(512, 10) : dim3(32, 10 * batch, 16);
@@ -658,8 +658,12 @@ struct Engine {
         } else if (native_expert) {
             expert_mv<false, true><<<up, 256>>>(base + w[15], base + w[16], latent, routes,
                                                 intermediate, 4096, 768);
-            expert_mv<true, true><<<down, 256>>>(base + w[17], base + w[18], intermediate, routes,
-                                                 bank, 768, 4096);
+            if (sparse_w2_enabled && !draft)
+                sparse_w2::project<<<dim3(sparse_w2::tiles, down.y), 512>>>(
+                    base + w[17], base + w[18], intermediate, routes, bank);
+            else
+                expert_mv<true, true><<<down, 256>>>(base + w[17], base + w[18], intermediate,
+                                                     routes, bank, 768, 4096);
         } else {
             expert_mv<false><<<up, 256>>>(base + w[15], base + w[16], latent, routes,
                                           intermediate, 4096, 768);
@@ -836,13 +840,16 @@ struct Engine {
         }
         if (fast) {
             auto *bytes = reinterpret_cast<uint8_t *>(r->intermediate);
-            prefill_trial::project(group_trial, n, base + w[15], base + w[16], base + w[17],
-                                   base + w[18], prompt->low, g, bytes, prompt->result);
+            auto project =
+                sparse_w2_enabled ? prefill_trial::project<true> : prefill_trial::project<false>;
+            project(group_trial, n, base + w[15], base + w[16], base + w[17],
+                    base + w[18], prompt->low, g, bytes, prompt->result);
         } else {
             // Visit all groups of the same expert before advancing 64 rows.
             grouped_mv<false><<<dim3(1, group_limit(n), 64), 128>>>(
                 base + w[15], base + w[16], prompt->result, g, r->intermediate, 4096, 768);
-            grouped_mv<true><<<dim3(12, group_limit(n)), 128>>>(
+            auto down = sparse_w2_enabled ? grouped_mv<true, true> : grouped_mv<true>;
+            down<<<dim3(12, group_limit(n)), 128>>>(
                 base + w[17], base + w[18], r->intermediate, g, prompt->result, 768, 4096);
         }
         if (fast && gb10_fusion && n >= 256) {
@@ -1233,7 +1240,7 @@ extern "C" const char *nc_open(Engine **handle, size_t bytes, const Layer *layer
                                bool tail_checkpoints, bool fast_top_k, bool fused_prefill, bool native_expert,
                                bool gb10_kernels, bool shared_int4, bool pipeline, bool gb10_fusion,
                                bool gb10_projections, bool gb10_decode_attention, bool use_nvfp4,
-                               bool pdl, bool expert_reuse, bool expert_rows) {
+                               bool pdl, bool expert_reuse, bool expert_rows, bool sparse_w2_enabled) {
     if (context != CONTEXT || !reserved || reserved > MAX_SESSIONS ||
         (banks != 2 && banks != SNAPSHOTS) || (tail_checkpoints && banks != SNAPSHOTS))
         return "invalid cache configuration";
@@ -1264,6 +1271,9 @@ extern "C" const char *nc_open(Engine **handle, size_t bytes, const Layer *layer
     e->pdl = pdl;
     e->expert_reuse = expert_reuse;
     e->expert_rows = expert_rows;
+    e->sparse_w2_enabled = sparse_w2_enabled;
+    if (sparse_w2_enabled)
+        fprintf(stderr, "nosia: sparse W2 enabled for target experts\n");
     if (expert_rows)
         fprintf(stderr, "nosia: two output rows per expert warp enabled\n");
     if (expert_reuse)
@@ -1328,7 +1338,8 @@ extern "C" const char *nc_copy(Engine *e, size_t offset, const void *data, size_
 static const char *solo_graphs(Engine *e, int first = 0);
 extern "C" const char *nc_prepare(Engine *e) {
     e->convert(e->top[6], e->top[7], D * 2 * D);
-    for (const auto &l : e->layer) {
+    for (int i = 0; i < 74; ++i) {
+        const auto &l = e->layer[i];
         const auto *w = l.w;
         if (l.kind == '*') {
             e->convert(w[17], w[18], D * 512);
@@ -1341,6 +1352,8 @@ extern "C" const char *nc_prepare(Engine *e) {
             if (l.kind == 'E') {
                 pack_experts<768><<<512 * 4096 / 8, 256>>>(e->base + w[15], e->base + w[16]);
                 pack_experts<4096><<<512 * 768 / 8, 256>>>(e->base + w[17], e->base + w[18]);
+                if (e->sparse_w2_enabled && i < 72)
+                    sparse_w2::pack<<<dim3(512 * sparse_w2::tiles, 32), 256>>>(e->base + w[17]);
             }
         }
     }
@@ -1447,7 +1460,10 @@ extern "C" const char *nc_configure(Engine *e, int variant);
 extern "C" const char *nc_trials(Engine *e, bool fast_top_k, bool fused_prefill, bool native_expert,
                                  bool gb10_kernels, bool shared_int4, bool pipeline,
                                  bool gb10_fusion, bool gb10_projections,
-                                 bool gb10_decode_attention, bool expert_reuse, bool expert_rows) {
+                                 bool gb10_decode_attention, bool expert_reuse, bool expert_rows,
+                                 bool sparse_w2_enabled) {
+    if (e->sparse_w2_enabled != sparse_w2_enabled)
+        return "changing sparse W2 requires reloading the engine";
     if (e->pending)
         return "pending speculative commit";
     TRY(cudaStreamSynchronize(cudaStreamPerThread));

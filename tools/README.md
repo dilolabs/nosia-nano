@@ -1,5 +1,9 @@
 # Benchmark tools
 
+Follow the [fourth Spark run](SPARK.md#fourth-spark-run) to build the previous
+and current engines from Git, then compare fixed MTP3 with compact NVFP4
+context. `--sparse-w2` also checks the memory budgets and profiles real W2 loads.
+
 For the [second Spark run](SPARK.md#second-spark-run), use
 `MODEL_DIR=/path/to/checkpoint bash tools/check-spark.sh --decode`.
 `spark_decode.py` compares five configurations and checks greedy tokens and

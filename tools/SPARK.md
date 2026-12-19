@@ -1,31 +1,138 @@
 # DGX Spark GB10 decode experiments
 
-## Third Spark run
+## Fourth Spark run
 
-Run this agent task on the idle GB10 with the existing checkpoint, Python 3.10+,
-Rust, CUDA 13 development tools and cuBLAS 13. Keep the existing installation in place.
+Run on the idle GB10 with Python 3.10+, Rust, CUDA 13 and cuBLAS 13. Use a
+fresh checkout and the existing checkpoint. Set `MODEL_DIR` to its absolute
+path. Put `nsys` and `ncu` on PATH if installed. Build both revisions on the
+same Spark with the same compiler and default 270,336-position profile.
 
 ```bash
-set -e
-git clone https://github.com/JLFN/nosia-nano.git
-cd nosia-nano
-git fetch origin feature/pdl-edge-rewrite-optimize
-git checkout --detach origin/feature/pdl-edge-rewrite-optimize
-test "$(git rev-parse HEAD)" = 363d1e1
+set -euo pipefail
+export MODEL_DIR=/absolute/path/to/NemoChonk-Nano
 export CUDA_HOME=${CUDA_HOME:-/usr/local/cuda}
-cargo build --locked --release
+export PATH="$CUDA_HOME/bin:$PATH"
+git clone --branch feature/pdl-edge-rewrite-optimize https://github.com/JLFN/nosia-nano.git nosia-spark-nvfp4
+cd nosia-spark-nvfp4
+git rev-parse HEAD
+git worktree add --detach ../nosia-spark-previous 363d1e1351d3a827841b25966b582b51b093bd66
 mkdir -p target/spark
+export CARGO_TARGET_DIR="$PWD/target"
+cargo build --locked --release --manifest-path ../nosia-spark-previous/Cargo.toml --target-dir target/previous
+cp target/previous/release/nosia-nano target/spark/nosia-nano-previous
+cargo build --locked --release
 cp target/release/nosia-nano target/spark/
-for test in test_graph test_low test_mixer_decode test_expert_decode; do
+for test in test_graph test_low test_mixer_decode test_expert_decode test_nvfp4 test_prompt test_decode_heads; do
   "$CUDA_HOME/bin/nvcc" -gencode=arch=compute_121a,code=sm_121a \
     -O3 -std=c++17 --default-stream=per-thread "cuda/$test.cu" \
     -lcublas -lcublasLt -o "target/spark/$test"
 done
-export MODEL_DIR=/path/to/NemoChonk-Nano
-bash tools/check-spark.sh --expert-rows
+python3 tools/spark_decode.py --self-test
+bash tools/check-spark.sh --sparse-w2
 ```
 
-Return the new `receipts/spark-*/` directory. Start with `decode/report.md`.
+Return the full new `receipts/spark-*/` directory, including logs on failure.
+Stop on a failed CUDA check, budget mismatch or changed greedy IDs or draft
+counts. All three profiles explicitly set `NANO_KV_CACHE=nvfp4` after clearing
+inherited switches. Each process runs fixed `mtp3` on tide, code and prose
+once for warmup and three times for timing. Tide crosses the 2,048-token
+attention window. This does not establish full-capacity performance.
+
+| Execution order | Binary | Change |
+|---|---|---|
+| 1, 6 — previous | `nosia-nano-previous` | Previous fast settings with NVFP4 |
+| 2, 5 — fast | `nosia-nano` | New NVFP4 conversions |
+| 3, 4 — sparse-w2 | `nosia-nano` | Also set `NANO_GB10_SPARSE_W2=1` |
+
+Read `decode/report.md` for the overall comparison and `decode/w2-only.md`
+for the incremental W2 effect. Check first-token and full-request times as
+well as decode tok/s. Keep sparse W2 off unless it clears 5% against the new
+fast profile across all six workload/pass comparisons with no full-request
+regression. Report any slowdown in prefill. Keep paired rows and reuse off.
+
+### Compact context and weight storage
+
+The [cache layout](../cuda/kv.cuh) uses nine layers of 288 bytes of K/V
+and 80 bytes of DSA keys, totaling 3,312 bytes per token per session.
+The [engine budget](../cuda/engine.cu) and [Rust accounting](../src/engine.rs)
+agree. These figures cover the context cache alone.
+
+| Positions | NVFP4 bytes per session | GiB |
+|---:|---:|---:|
+| 270,336 | 895,352,832 | 0.834 |
+| 524,288 | 1,736,441,856 | 1.617 |
+| 1,048,576 | 3,472,883,712 | 3.234 |
+
+`decode/budgets.json` compares the two current profiles using the engine's
+two-session budget command. It must report identical totals and exactly
+3,312 bytes per position per session. The timed batch uses one session.
+The budget estimates allocations. It does not measure peak physical memory.
+
+The discarded design duplicated 28 × 512 × 768 × 4,096 W2 values and
+their scales at 17 bytes per 32 weights, adding 22.3125 GiB. The revised
+[W2 packer](../cuda/ops.cuh) transposes each 64 × 128 tile in place at
+load. Scales stay in the original order. Each nonzero input selects a
+32-byte sector for 64 outputs. The warp skips that read for exact zeros
+and preserves the native reduction order. All target widths use this
+layout. The draft keeps its original layout. [BF16 and MXFP4 prefill](../cuda/prefill.cuh)
+reconstruct the original fragments in shared memory, which may cost time.
+
+On the GPU, the NVFP4 cache decoder now constructs normal UE4M3 scales
+from exponent and mantissa bits and uses a register byte lookup for E2M1.
+`test_nvfp4` covers all 256 scale bytes × 16 codes plus a mixed block.
+`test_prompt` checks both W2 prefill paths and NVFP4 attention.
+`test_decode_heads` checks compact attention against decoded cache values.
+`test_expert_decode` compares W2 bitwise at five activation densities.
+
+The local ARM64 release and CUDA fixtures cross-compiled for `sm_121a`.
+In the same build before and after the cache edit, `cuobjdump -sass`
+showed 3,264 → 1,544 static instructions in `mix_nvfp4<false,32,1>` and
+944 → 528 in `score_nvfp4<false,4>`. The new W2 kernel used 40 registers
+with no local memory and 16 predicated weight loads in the loop body.
+GPU correctness, wall time and memory traffic still require the Spark.
+The Rust test executable also cross-compiled. The Python comparison and
+performance self-checks, 31 Spark model benchmark tests and ShellCheck passed locally.
+
+### Profiler outputs
+
+Inspect `trace/kernels.md` for NVFP4 attention and the four-row W2 time.
+Compare equal launch counts. The [Nsight Compute CLI](https://docs.nvidia.com/nsight-compute/NsightComputeCli/index.html)
+run samples the first 28 verifier W2 launches per current profile on the real
+tide prompt. The baseline filter skips three native draft launches. Check
+`counters/report.md`, the raw CSVs and `ncu.log`. Replay and cache flushing
+can affect counters. Only the clean runs determine throughput.
+
+If counters were unavailable, run the following from the checkout with
+counter access and `ncu` on PATH. Set `run` to the new receipt directory.
+
+```bash
+export LD_LIBRARY_PATH="$CUDA_HOME/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+python3 tools/spark_decode.py --w2-counters --model "$MODEL_DIR" --output "$run/counters-retry"
+```
+
+## Third Spark run
+
+Receipt `receipts/spark-20261219T192028Z/` used commit `363d1e1` on GB10,
+driver 580.196.07. Replaying all 48 responses reproduced the prior report.
+The three workloads matched greedy IDs, draft counts and fixed depth three.
+The original comparison used the default E4M3 cache. Use the new NVFP4
+baseline for the fourth run.
+
+| Workload | Paired rows vs fast | Saved ms per request |
+|---|---:|---:|
+| Tide | +0.42% | 8.8 |
+| Code | +0.24% | 3.5 |
+| Prose | +0.11% | 0.9 |
+
+The smallest gain was +0.02%. Keep `NANO_GB10_EXPERT_ROWS` unset.
+The trace showed 761.02 ms of expert kernels for fast and 764.44 ms
+for rows. Four-row verification accounted for 377.44 ms of W1 and
+345.66 ms of W2 across 1,652 launches each on fast. W2 averaged 209.24 µs.
+At 64.44 tok/s, a 5% gain over 127 decode intervals would require roughly
+94 ms saved, or about 152 µs per W2 launch if all other time stayed constant
+and W2 savings translated directly into wall time. This is a sizing estimate.
+
+To repeat the paired-row experiment use `bash tools/check-spark.sh --expert-rows`.
 The runner clears inherited `NANO_*` switches and uses one binary in
 **fast → rows → rows → fast** order. Both profiles use explicit `mtp3`
 on the same tide, code and prose prompts. The only change is
@@ -37,7 +144,7 @@ invalid timing or drafts over three. The last round can be shorter.
 Use the smaller gain across all six workload/pass comparisons as the
 decision point. Keep **fast** if **rows** misses the suggested 5% screen
 or makes complete requests slower. Leave the new switch unset to revert.
-GPU correctness and throughput are pending. To run the baseline manually
+The Spark passed the CUDA correctness checks. To run the baseline manually
 from a clean environment, use
 
 ```bash

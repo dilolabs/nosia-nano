@@ -187,6 +187,10 @@ VARIANTS["expert-rows"] = {
     **VARIANTS["native-expert"],
     "nosia_gb10_expert_rows_enabled": 1,
 }
+VARIANTS["sparse-w2"] = {
+    **VARIANTS["native-expert"],
+    "nosia_gb10_sparse_w2_enabled": 1,
+}
 VARIANTS["gb10"] = {**VARIANTS["combined"], **VARIANTS["kernels"]}
 VARIANTS["shared-int4"] = {"nosia_shared_int4_enabled": 1}
 VARIANTS["gb10-int4"] = {**VARIANTS["gb10"], **VARIANTS["shared-int4"]}
@@ -943,7 +947,7 @@ def self_test():
     for batch in [declared["warmup"], *declared["series"][0], *declared["series"][1]]:
         batch["schema"]["metrics"].update(proposed=25, accepted=23)
     test.assertEqual(compare(ref, declared, variant="pairs")["verdict"], "pass")
-    for mode in ("expert-reuse", "expert-rows"):
+    for mode in ("expert-reuse", "expert-rows", "sparse-w2"):
         candidate = deepcopy(new)
         candidate["variant"] = mode
         candidate["switches"].update(VARIANTS[mode])

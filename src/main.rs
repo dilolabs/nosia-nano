@@ -60,6 +60,7 @@ struct Tuning {
     native_expert: bool,
     expert_reuse: bool,
     expert_rows: bool,
+    sparse_w2: bool,
     gb10_kernels: bool,
     shared_int4: bool,
     gb10_pipeline: bool,
@@ -94,6 +95,11 @@ impl Tuning {
         let native_expert = flag("NANO_NATIVE_EXPERT")?;
         let expert_reuse = flag("NANO_GB10_EXPERT_REUSE")?;
         let expert_rows = flag("NANO_GB10_EXPERT_ROWS")?;
+        let sparse_w2 = flag("NANO_GB10_SPARSE_W2")?;
+        ensure!(
+            !sparse_w2 || (native_expert && !expert_reuse && !expert_rows),
+            "NANO_GB10_SPARSE_W2 requires native experts without expert reuse or paired rows"
+        );
         ensure!(
             !expert_rows || (native_expert && !expert_reuse),
             "NANO_GB10_EXPERT_ROWS requires NANO_NATIVE_EXPERT=1 and NANO_GB10_EXPERT_REUSE=0"
@@ -128,6 +134,7 @@ impl Tuning {
             native_expert,
             expert_reuse,
             expert_rows,
+            sparse_w2,
             gb10_kernels: flag("NANO_GB10_KERNELS")?,
             shared_int4: flag("NANO_SHARED_INT4")?,
             gb10_pipeline: flag("NANO_GB10_PIPELINE")?,
@@ -878,7 +885,7 @@ mod tests {
                 match k {
                     "NANO_PREFIX_POLICY" => "last",
                     "NANO_KV_CACHE" => "nvfp4",
-                    "NANO_GB10_EXPERT_ROWS" => "0",
+                    "NANO_GB10_EXPERT_ROWS" | "NANO_GB10_SPARSE_W2" => "0",
                     _ => "1",
                 }
                 .to_owned(),
@@ -889,6 +896,12 @@ mod tests {
         assert!(all.fused_prefill);
         assert!(all.native_expert);
         assert!(all.expert_reuse);
+        let sparse = |k: &str| matches!(k, "NANO_GB10_SPARSE_W2" | "NANO_NATIVE_EXPERT");
+        assert!(Tuning::parse(|k| sparse(k).then(|| "1".into()))?.sparse_w2);
+        assert!(Tuning::parse(|k| (k == "NANO_GB10_SPARSE_W2").then(|| "1".into())).is_err());
+        for conflict in ["NANO_GB10_EXPERT_ROWS", "NANO_GB10_EXPERT_REUSE"] {
+            assert!(Tuning::parse(|k| (sparse(k) || k == conflict).then(|| "1".into())).is_err());
+        }
         assert!(Tuning::parse(|k| (k == "NANO_GB10_EXPERT_ROWS").then(|| "1".into())).is_err());
         let rows = |k: &str| matches!(k, "NANO_GB10_EXPERT_ROWS" | "NANO_NATIVE_EXPERT");
         assert!(Tuning::parse(|k| rows(k).then(|| "1".into()))?.expert_rows);

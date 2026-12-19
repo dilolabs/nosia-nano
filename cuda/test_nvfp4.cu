@@ -264,28 +264,26 @@ void test_scales() {
 }
 
 void test_dequantize() {
-    const uint8_t scales[] = {0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
-                              0x08, 0x0F, 0x38, 0x40, 0x7E, 0x7F, 0xFF};
-    const int scale_count = sizeof(scales) / sizeof(scales[0]);
-    const int count = scale_count * 16;
+    constexpr int scale_count = 256;
+    const int count = scale_count * 16 + 1;
     std::vector<RefBlock> refs(count);
     int b = 0;
     for (int s = 0; s < scale_count; ++s) {
         for (int code = 0; code < 16; ++code) {
             RefBlock &r = refs[b++];
             for (int k = 0; k < 4; ++k)
-                r.d[k] = scales[s];
+                r.d[k] = s;
             for (int j = 0; j < 32; ++j)
                 r.qs[j] = static_cast<uint8_t>(code | (code << 4));
         }
     }
     // Mixed nibble pattern so high and low halves cannot be swapped.
     {
-        RefBlock &r = refs[0];
+        RefBlock &r = refs.back();
         for (int j = 0; j < 32; ++j)
             r.qs[j] = static_cast<uint8_t>((j % 16) | (((j + 5) % 16) << 4));
         for (int k = 0; k < 4; ++k)
-            r.d[k] = scales[2 + k];
+            r.d[k] = 2 + k;
     }
     std::vector<nvfp4::Block> blocks(count);
     memcpy(blocks.data(), refs.data(), sizeof(RefBlock) * count);

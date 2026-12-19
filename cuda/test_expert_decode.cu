@@ -95,6 +95,32 @@ struct Test {
         }
     }
 
+    void compare_sparse() {
+        constexpr int slots = 40, count = slots * 768;
+        auto *columns = allocate<uint8_t>(weights);
+        assert(!cudaMemcpy(columns, w + weights, weights, cudaMemcpyDeviceToDevice));
+        sparse_w2::pack<<<dim3(32 * sparse_w2::tiles, 32), 256>>>(columns);
+        std::vector<float> input(slots * 4096), expected(count), actual(count);
+        auto *z = y + input.size();
+        for (int density : {0, 1, 25, 50, 100}) {
+            for (unsigned i = 0; i < input.size(); ++i) {
+                unsigned v = i * 2654435761u;
+                input[i] = (v >> 16) % 100 < unsigned(density) ? float(1 + v % 256) / 128 : 0;
+            }
+            assert(!cudaMemcpy(y, input.data(), input.size() * sizeof(float), cudaMemcpyHostToDevice));
+            expert_mv<true, true><<<dim3(4, slots, 24), 256>>>(
+                w + weights, s + weights / 16, y, r, z, 768, 4096);
+            assert(!cudaMemcpy(expected.data(), z, count * sizeof(float), cudaMemcpyDeviceToHost));
+            assert(!cudaMemset(z, 255, count * sizeof(float)));
+            sparse_w2::project<<<dim3(sparse_w2::tiles, slots), 512>>>(
+                columns, s + weights / 16, y, r, z);
+            assert(!cudaMemcpy(actual.data(), z, count * sizeof(float), cudaMemcpyDeviceToHost));
+            assert(!memcmp(expected.data(), actual.data(), count * sizeof(float)));
+        }
+        assert(!cudaFree(columns));
+        puts("Sparse W2: bitwise equal for four rows at 0, 1, 25, 50 and 100 percent density");
+    }
+
     float time(int batch, Kernel kernel) {
         cudaGraph_t graph;
         cudaGraphExec_t exec;
@@ -140,6 +166,7 @@ int main() {
     Test t;
     for (int batch = 1; batch <= 8; batch++)
         t.compare(batch);
+    t.compare_sparse();
     puts("Native and two-output expert warps: activation and W2 bitwise equal for rows 1..8 and MTP draft");
     if (std::getenv("NANO_BENCH_EXPERT"))
         for (int batch : {1, 2, 3, 4, 6, 8})
