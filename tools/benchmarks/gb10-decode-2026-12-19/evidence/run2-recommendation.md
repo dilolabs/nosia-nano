@@ -46,7 +46,7 @@ All correctness and validation gates passed:
 - test_expert_decode: pass; bitwise equality for E2M1 pairs, activation and W2, disjoint/partial/reversed reuse routes equal for rows 2..8, and alternating native/reuse timings for shared experts 0, 1, 5 and 10.
 - spark_decode.py --self-test passed; the comparison validated greedy IDs, draft counts, 128-token continuations, prompt lengths, target/MTP tide agreement and reuse logging.
 
-Identity and host: source commit 0822d861c4dea6dbf98584779892fafaf6cca364; engine SHA-256 c01f4c9dff2141ff8c2e76380309e4cea2f67fa7cf907c3de53757846149751f; NVIDIA GB10, compute capability 12.1, driver 580.196.07; CUDA 13.0, nvcc V13.0.88; Nsight Systems 2025.3.2.
+Identity and host: source commit 00a16119293eb75d6be864890defae7e9e92a405; engine SHA-256 c01f4c9dff2141ff8c2e76380309e4cea2f67fa7cf907c3de53757846149751f; NVIDIA GB10, compute capability 12.1, driver 580.196.07; CUDA 13.0, nvcc V13.0.88; Nsight Systems 2025.3.2.
 
 Telemetry: 651 gpu.csv samples, 362 at 90% or higher utilization; SM clocks 2177 to 2190 MHz and peak temperature 61 C.
 

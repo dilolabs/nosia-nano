@@ -32,11 +32,14 @@ proposed and 2,457 accepted for NVFP4 (both 0.481).
 
 ## Conditions
 
+Historical commit identifiers in metadata and evidence match this repository
+history; source trees and engine SHA-256 values are unchanged.
+
 - One NVIDIA DGX Spark GB10 (`sm_121a`), driver 580.196.07,
   CUDA 13.0 (nvcc 13.0.88), Rust 1.98.1, Cargo 1.98.1. Request SM clocks
   ranged 2,171-2,190 MHz with a median of 2,190 MHz.
 - Engine binary `target/release/nosia-nano` built with `--features paged-context`
-  from commit `cd2e399f3b4f009c885b6109355caf23a52b0c0f`, SHA-256
+  from commit `d0a3bb7ca0865e3f981db62829de3390357e5f97`, SHA-256
   `9adf9c58ccda105babff304756f54f0583ad80f7f7e1ac40b2152ace5c98162c`.
   Checkpoint revision `9cd610c3f4de49ebdaed5ca745acee74757713d6`.
 - Launch flags: `NANO_SESSIONS=2`, `NANO_BIND=0.0.0.0`, port 8024,

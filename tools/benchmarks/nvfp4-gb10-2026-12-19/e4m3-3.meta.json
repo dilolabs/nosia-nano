@@ -1,7 +1,7 @@
 {
   "cache_mode": "e4m3",
   "checkpoint": "9cd610c3f4de49ebdaed5ca745acee74757713d6",
-  "commit": "cd2e399f3b4f009c885b6109355caf23a52b0c0f",
+  "commit": "d0a3bb7ca0865e3f981db62829de3390357e5f97",
   "context": 1048576,
   "corpus": {
     "name": "corpus.txt",

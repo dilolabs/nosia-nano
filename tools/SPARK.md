@@ -15,7 +15,7 @@ export PATH="$CUDA_HOME/bin:$PATH"
 git clone --branch feature/pdl-edge-rewrite-optimize <repository-url> nosia-spark-w2
 cd nosia-spark-w2
 git rev-parse HEAD
-git worktree add --detach ../nosia-spark-previous 0515622379bc6b580648e56d7b7a8e80c531899d
+git worktree add --detach ../nosia-spark-previous 01d7eb6a5acbb996cb41a132f2585a3acf3e490d
 mkdir -p target/spark
 export CARGO_TARGET_DIR="$PWD/target"
 cargo build --locked --release --manifest-path ../nosia-spark-previous/Cargo.toml --target-dir target/previous
@@ -41,7 +41,7 @@ attention window. This does not establish full-capacity performance.
 | Execution order | Binary | Change |
 |---|---|---|
 | 1, 6 — fast | `nosia-nano` | NVFP4 with native W2 |
-| 2, 5 — prior-sparse | `nosia-nano-previous` | Original sparse W2 from `0515622` |
+| 2, 5 — prior-sparse | `nosia-nano-previous` | Original sparse W2 from `01d7eb6` |
 | 3, 4 — sparse-w2 | `nosia-nano` | Revised sparse W2 |
 
 Both sparse profiles set `NANO_GB10_SPARSE_W2=1`. Read `decode/report.md`
@@ -133,8 +133,8 @@ python3 tools/spark_decode.py --w2-counters --model "$MODEL_DIR" --output "$run/
 
 ### Fifth Spark run results
 
-Receipt `receipts/spark-20261219T205121Z/` compared `d5fedeeb` against the
-prior `0515622` engine on GB10 with driver 580.196.07. Greedy IDs and draft
+Receipt `receipts/spark-20261219T205121Z/` compared `80e30e4b` against the
+prior `01d7eb6` engine on GB10 with driver 580.196.07. Greedy IDs and draft
 counts matched, all profiles used fixed MTP 3 and NVFP4 cache, and all six
 workload/pass comparisons cleared the 5% screen against fast with a
 repeatability floor of +6.52% and no full-request regression.
@@ -161,8 +161,8 @@ separately benchmarked in that receipt.
 
 ## Fourth Spark run
 
-Receipt `receipts/spark-20261219T200310Z/` compared `0515622` against
-`363d1e1` on GB10 with driver 580.196.07. Replaying all 72 responses
+Receipt `receipts/spark-20261219T200310Z/` compared `01d7eb6` against
+`fc430ad` on GB10 with driver 580.196.07. Replaying all 72 responses
 reproduced both reports with matching IDs, draft counts and fixed MTP 3.
 Both current profiles budgeted 895,352,832 bytes per NVFP4 session at
 270,336 positions and 77,459,487,360 bytes total for two sessions.
@@ -190,7 +190,7 @@ counter access for this step.
 
 ## Third Spark run
 
-Receipt `receipts/spark-20261219T192028Z/` used commit `363d1e1` on GB10,
+Receipt `receipts/spark-20261219T192028Z/` used commit `fc430ad` on GB10,
 driver 580.196.07. Replaying all 48 responses reproduced the prior report.
 The three workloads matched greedy IDs, draft counts and fixed depth three.
 The original comparison used the default E4M3 cache. Use the new NVFP4
@@ -498,7 +498,7 @@ did not finish. Early failures before the GPU tests only print to the terminal.
 
 ## What changed and why
 
-The branch at `78fe815cdf0d650ede042beada6ec041d8dc6418` already had a
+The branch at `50112e334f4b58da30580cd04d248f347e837d84` already had a
 programmatic dependent launch (PDL) graph rewrite, but only a standalone
 test registered a consumer. The engine's registry stayed empty.
 

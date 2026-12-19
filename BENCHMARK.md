@@ -22,7 +22,7 @@ tables, raw CSVs, metadata, summary and SVG are in
 [the benchmark record](tools/benchmarks/nvfp4-gb10-2026-12-19/README.md). The graph
 was drawn with `tools/plot_bench.py` from the `tools/bench_sweep.py` CSV files.
 The binary was `target/release/nosia-nano` built with `--features paged-context`
-from `cd2e399f3b4f009c885b6109355caf23a52b0c0f` (SHA-256
+from `d0a3bb7ca0865e3f981db62829de3390357e5f97` (SHA-256
 `9adf9c58ccda105babff304756f54f0583ad80f7f7e1ac40b2152ace5c98162c`), checkpoint
 `9cd610c3f4de49ebdaed5ca745acee74757713d6`, driver 580.196.07, CUDA 13.0, Rust
 1.98.1, request clocks 2,171-2,190 MHz. Every request reported zero cached
@@ -71,11 +71,11 @@ against 831.2, 117.5 and 117.4 ms for `fast`. The three profiles budgeted
 
 | Run | Commit | Cache | Comparison | Decode result |
 |---|---|---|---|---|
-| 1 | `78fe815` | e4m3 | PDL off vs on, 2,117-token tide log | target +0.76%, adaptive MTP +0.16%; kept opt-in and off |
-| 2 | `0822d86` | e4m3 | stock, native, projections, fast, reuse (adaptive MTP) | fast +6.45% target, +8.77% tide, +7.89% code, +8.36% prose; reuse slower than fast |
-| 3 | `363d1e1` | e4m3 | fast vs paired rows (fixed MTP 3) | +0.42% tide, +0.24% code, +0.11% prose; rows unset |
-| 4 | `0515622` | nvfp4 | previous, fast, sparse-w2 (fixed MTP 3) | NVFP4 decoder +43.25% tide, +2.83% code, +3.12% prose; first sparse W2 +4.45%/+4.21%/+5.13% over fast, held |
-| 5 | `d5fedeeb` | nvfp4 | fast, prior-sparse, sparse-w2 (fixed MTP 3) | revised sparse W2 +6.64% tide, +6.95% code, +8.14% prose; screen passed |
+| 1 | `50112e3` | e4m3 | PDL off vs on, 2,117-token tide log | target +0.76%, adaptive MTP +0.16%; kept opt-in and off |
+| 2 | `00a1611` | e4m3 | stock, native, projections, fast, reuse (adaptive MTP) | fast +6.45% target, +8.77% tide, +7.89% code, +8.36% prose; reuse slower than fast |
+| 3 | `fc430ad` | e4m3 | fast vs paired rows (fixed MTP 3) | +0.42% tide, +0.24% code, +0.11% prose; rows unset |
+| 4 | `01d7eb6` | nvfp4 | previous, fast, sparse-w2 (fixed MTP 3) | NVFP4 decoder +43.25% tide, +2.83% code, +3.12% prose; first sparse W2 +4.45%/+4.21%/+5.13% over fast, held |
+| 5 | `80e30e4b` | nvfp4 | fast, prior-sparse, sparse-w2 (fixed MTP 3) | revised sparse W2 +6.64% tide, +6.95% code, +8.14% prose; screen passed |
 
 Recommended decode settings: NVFP4 cache, `NANO_NATIVE_EXPERT=1`,
 `NANO_GB10_PROJECTIONS=1`, `NANO_GB10_KERNELS=1`, `NANO_SHARED_INT4=1`,

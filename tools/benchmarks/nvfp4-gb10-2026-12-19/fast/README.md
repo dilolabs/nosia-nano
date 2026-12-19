@@ -32,7 +32,7 @@ unchanged. MTP counters were 1,726 proposed and 831 accepted for E4M3 and 1,701
 proposed and 819 accepted for NVFP4 (0.481 each).
 
 Conditions match the default profile: same release paged-context binary
-(commit `cd2e399f3b4f009c885b6109355caf23a52b0c0f`, SHA-256
+(commit `d0a3bb7ca0865e3f981db62829de3390357e5f97`, SHA-256
 `9adf9c58ccda105babff304756f54f0583ad80f7f7e1ac40b2152ace5c98162c`),
 checkpoint `9cd610c3f4de49ebdaed5ca745acee74757713d6`, two sessions, driver
 580.196.07, CUDA 13.0, Rust 1.98.1, the same `promessi_sposi.txt` corpus and the

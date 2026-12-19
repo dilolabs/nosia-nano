@@ -45,7 +45,7 @@ All five Spark runs are summarized here and in `tools/SPARK.md`; evidence files 
 
 ### Run 1: PDL opt-in (December 19)
 
-Commit `78fe815`, one 2,117-token tide-log prompt, 128 greedy tokens, six samples per cell from two processes. Source: `tools/SPARK.md` section "December 19, 2026 results".
+Commit `50112e3`, one 2,117-token tide-log prompt, 128 greedy tokens, six samples per cell from two processes. Source: `tools/SPARK.md` section "December 19, 2026 results".
 
 | Decode mode | PDL off tok/s | PDL on tok/s | Change | Process pairs |
 |---|---:|---:|---:|---|
@@ -54,7 +54,7 @@ Commit `78fe815`, one 2,117-token tide-log prompt, 128 greedy tokens, six sample
 
 Neither gain reached the 3% qualification criterion. PDL remains opt-in and off by default (`NANO_PDL=0`).
 
-### Run 2: stock, native, projections, fast and reuse (commit 0822d86)
+### Run 2: stock, native, projections, fast and reuse (commit 00a1611)
 
 E4M3 cache, adaptive MTP, 16 requests per process (4 cases x 1 warmup + 3 measured), 10 processes alternating forward and reverse profile order. Source: `evidence/run2-decode-report.md`.
 
@@ -83,7 +83,7 @@ E4M3 cache, adaptive MTP, 16 requests per process (4 cases x 1 warmup + 3 measur
 
 Repeatability floors: stock +0.00%, native +2.72%, projections +2.05%, fast +7.19%, reuse +6.83%. Only `fast` cleared 5% in every comparison. `reuse` was slower than `fast` on all three MTP workloads (-0.85% tide, -0.57% code, -0.70% prose); keep `NANO_GB10_EXPERT_REUSE` unset.
 
-### Run 3: paired-row expert kernel (commit 363d1e1)
+### Run 3: paired-row expert kernel (commit fc430ad)
 
 E4M3 cache, fixed MTP 3, 4 processes (fast, rows, rows, fast), 12 requests per process (3 workloads x 1 warmup + 3 measured). Source: `evidence/run3-decode-report.md`.
 
@@ -95,9 +95,9 @@ E4M3 cache, fixed MTP 3, 4 processes (fast, rows, rows, fast), 12 requests per p
 
 Repeatability floor: rows +0.02%. The paired-row kernel is bitwise correct but did not clear the 5% screen end to end; keep `NANO_GB10_EXPERT_ROWS` unset. The Systems trace showed 761.02 ms of expert kernels on fast versus 764.44 ms on rows over equal launch counts.
 
-### Run 4: NVFP4 decoder fix and initial sparse W2 (commit 0515622)
+### Run 4: NVFP4 decoder fix and initial sparse W2 (commit 01d7eb6)
 
-Previous engine commit `363d1e1`; both current profiles use NVFP4 cache, fixed MTP 3, 6 processes, 12 requests per process. Source: `evidence/run4-decode-report.md`, `evidence/run4-w2-only.md`.
+Previous engine commit `fc430ad`; both current profiles use NVFP4 cache, fixed MTP 3, 6 processes, 12 requests per process. Source: `evidence/run4-decode-report.md`, `evidence/run4-w2-only.md`.
 
 | Workload | Profile | Pass 1 | Pass 2 | Change vs previous | Saved ms | First token ms |
 |---|---|---:|---:|---:|---:|---:|
@@ -113,7 +113,7 @@ Previous engine commit `363d1e1`; both current profiles use NVFP4 cache, fixed M
 
 Repeatability floors: previous +0.00%, fast +2.48%, sparse-w2 +7.00%. Sparse W2 gained +4.45% tide, +4.21% code, +5.13% prose over fast, floor +3.98%, so it remained on hold in this run; the fifth run then revised its scale and activation loads.
 
-### Run 5: revised sparse W2 (commit d5fedeeb)
+### Run 5: revised sparse W2 (commit 80e30e4b)
 
 See the best-measured-configuration table above and `evidence/run5-decode-report.md`, `evidence/run5-vs-prior-sparse.md`. This run clears the decode screen and provides the supported settings.
 
@@ -158,7 +158,9 @@ Profiler and counter results:
 
 ## Reproducing the results
 
-The runbook in `tools/SPARK.md` contains the exact build, test, profile, profiler and counter commands for all five runs. The short path is:
+The historical commit identifiers in retained evidence and metadata match
+this repository history; the recorded source trees and engine SHA-256 values
+are unchanged. The runbook in `tools/SPARK.md` contains the exact build, test, profile, profiler and counter commands for all five runs. The short path is:
 
 ```sh
 export MODEL_DIR=/absolute/path/to/checkpoint
