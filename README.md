@@ -294,6 +294,53 @@ Pass `stream: true` for SSE. Use distinct `cache_salt` values to isolate
 prefix reuse. Send the headers and body within 30 seconds; long generations
 can continue beyond this deadline.
 
+### Image attachments
+
+Attach still PNG, JPEG or WebP images to user messages. Send the bytes inline;
+the server never fetches a URL or reads a client path. This example uses the
+same local key as the Compose service:
+
+```python
+import base64, json, urllib.request
+from pathlib import Path
+
+url = "data:image/png;base64," + base64.b64encode(Path("screen.png").read_bytes()).decode()
+parts = [{"type": "image_url", "image_url": {"url": url}},
+         {"type": "text", "text": "Which error is visible in this screenshot?"}]
+body = {"messages": [{"role": "user", "content": parts}], "reasoning_effort": "low"}
+key = Path("~/.config/nosia-nano/api-key").expanduser().read_text().strip()
+req = urllib.request.Request("http://127.0.0.1:8888/v1/chat/completions",
+    json.dumps(body).encode(), {"Content-Type": "application/json", "Authorization": "Bearer " + key})
+with urllib.request.urlopen(req) as response:
+    print(json.load(response)["choices"][0]["message"]["content"])
+```
+
+For `/v1/responses`, use `{"input":[{"role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,…"},{"type":"input_text","text":"Describe the image."}]}]}`.
+Omit `detail` or set it to `auto`. Both APIs support streaming, tools and
+structured text output. The OpenCode example enables attaching images to `nosia/nano`.
+
+The 16 MiB request limit includes base64 and message history. Up to four
+attachments are accepted per request, each at most 16 million pixels and
+16,384 pixels per side, with 32 million pixels in total. The encoder scales
+the longest side to at most 1,540 pixels and rounds each side up to a multiple
+of 28. Each image consumes at most 3,080 prompt tokens including separators.
+`/tokenize` returns positional markers. They carry no pixels: send the original
+attachments on subsequent turns. Image prompts always report zero cached
+tokens. Text-only prompts continue to use the prefix cache.
+
+The first image loads the checkpoint's 3.11 GiB BF16 vision encoder on the GPU
+thread. Its weights stay resident until shutdown. In addition to the text
+budget, allow 3.49 GiB for these weights, cuBLAS workspace and encoder scratch,
+plus memory for decoded images, projected rows and CUDA runtime overhead. Image
+decoding is serialized and normalized inputs are capped at 512 MiB in total.
+Low memory can cause an image request to fail. The first load and image
+processing can delay other sessions on the same GPU.
+
+For the numeric test with a local checkpoint, follow the commands in
+`tests/vision_reference.py` (NumPy, CUDA 13). For the end-to-end checks, set
+`NANO_BASE_URL` (including `/v1`) and `NANO_API_KEY_FILE` for a private server
+and run `python3 -B tests/vision.py --live` with Pillow 13 installed.
+
 ### Structured output
 
 Use `response_format: {"type":"json_object"}` to require a JSON object,
@@ -702,7 +749,7 @@ For the standard native server, merge the following into `opencode.json`:
         "nano": {
           "modelID": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
           "name": "Nosia Nano 9.0.0",
-          "capabilities": { "tools": true, "input": ["text"], "output": ["text"] },
+          "capabilities": { "tools": true, "input": ["text", "image"], "output": ["text"] },
           "compatibility": { "reasoningField": "reasoning_content" },
           "limit": { "context": 270336, "output": 8192 }
         }

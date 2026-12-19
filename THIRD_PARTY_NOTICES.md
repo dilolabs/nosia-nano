@@ -3,6 +3,38 @@
 The Rust dependencies listed below are the versions in `Cargo.lock` for
 Linux AArch64. The Unicode License v3 also applies to data in `unicode-ident`.
 
+## Image input dependencies
+
+The following crates are used under the [Apache License 2.0](LICENSE):
+adler2 2.0.1, crc32fast 1.5.6, fdeflate 0.3.7, flate2 1.1.11,
+image 0.25.10, image-webp 0.2.5, miniz_oxide 0.8.9 and 0.9.1, moxcms
+0.8.2, png 0.18.1, pxfm 0.2.2, quick-error 2.0.1, zune-core 0.5.5,
+zune-jpeg 0.5.17.
+
+zlib-rs 0.6.10 (Zlib):
+
+```text
+(C) 2024 Trifecta Tech Foundation
+
+This software is provided 'as-is', without any express or implied
+warranty. In no event will the authors be held liable for any damages
+arising from the use of this software.
+
+Permission is granted to anyone to use this software for any purpose,
+including commercial applications, and to alter it and redistribute it
+freely, subject to the following restrictions:
+
+1. The origin of this software must not be misrepresented; you must not
+   claim that you wrote the original software. If you use this software
+   in a product, an acknowledgment in the product documentation would be
+   appreciated but is not required.
+
+2. Altered source versions must be plainly marked as such, and must not be
+   misrepresented as being the original software.
+
+3. This notice may not be removed or altered from any source distribution.
+```
+
 ## Structured generation dependencies
 
 The following crates are used under the [Apache License 2.0](LICENSE):
@@ -19,6 +51,12 @@ scopeguard 1.2.0, smallvec 1.16.6, syn 2.0.119, unicode-general-category
 The following crates use the MIT license:
 
 ```text
+byteorder-lite 0.1.0
+Copyright (c) 2015 Andrew Gallant
+
+simd-adler32 0.3.10
+Copyright (c) [2021] [Marvin Countryman]
+
 data-encoding 2.11.1
 Copyright (c) 2015-2020 Julien Cretin
 Copyright (c) 2017-2020 Google Inc.

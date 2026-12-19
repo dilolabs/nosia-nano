@@ -9,6 +9,7 @@ fn main() {
     let build = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     println!("cargo:rerun-if-env-changed=CUDA_HOME");
     println!("cargo:rerun-if-changed=cuda/engine.cu");
+    println!("cargo:rerun-if-changed=cuda/vision.cuh");
     println!("cargo:rerun-if-changed=cuda/ops.cuh");
     println!("cargo:rerun-if-changed=cuda/pages.cuh");
     println!("cargo:rerun-if-changed=cuda/prefill.cuh");

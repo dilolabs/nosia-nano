@@ -191,6 +191,9 @@ unsafe extern "C" {
         top_k: i32,
         top_p: f64,
         stop: usize,
+        positions: *const u32,
+        visual: *const u16,
+        count: usize,
     ) -> *const c_char;
     fn nc_clone_prefix(
         handle: *mut c_void,
@@ -286,7 +289,7 @@ impl Mode {
     }
 }
 
-fn check(error: *const c_char) -> Result<()> {
+pub(crate) fn check(error: *const c_char) -> Result<()> {
     if !error.is_null() {
         // All errors are static C strings from CUDA or the native backend.
         bail!(
@@ -297,7 +300,7 @@ fn check(error: *const c_char) -> Result<()> {
     Ok(())
 }
 
-pub struct Engine(*mut c_void, bool);
+pub struct Engine(*mut c_void, bool, crate::vision::Encoder);
 
 pub fn snapshot_bytes() -> usize {
     // Size of the CUDA struct including any padding in this build.
@@ -404,7 +407,7 @@ impl Engine {
 
     #[cfg(test)]
     pub fn sampler_fixture() -> Result<Self> {
-        let mut engine = Self(ptr::null_mut(), false);
+        let mut engine = Self(ptr::null_mut(), false, Default::default());
         engine.prefer_token(2)?;
         Ok(engine)
     }
@@ -487,7 +490,11 @@ impl Engine {
             plan.layers.len() == 74 && size_of::<Layer>() == 168,
             "invalid GPU descriptors"
         );
-        let mut engine = Self(ptr::null_mut(), crate::tuning().partial);
+        let mut engine = Self(
+            ptr::null_mut(),
+            crate::tuning().partial,
+            crate::vision::Encoder::new(plan.dir.clone()),
+        );
         // nc_open copies the host descriptors. nc_copy consumes the borrowed
         // staging buffer synchronously, including on the last chunk.
         unsafe {
@@ -562,6 +569,11 @@ impl Engine {
         self.prefill_segment(slot, ids, decoding, start..end, resume, scores)
     }
 
+    pub(crate) fn encoder(&mut self) -> &mut crate::vision::Encoder {
+        &mut self.2
+    }
+
+    #[cfg(test)]
     pub(crate) fn prefill_segment(
         &mut self,
         slot: usize,
@@ -571,7 +583,24 @@ impl Engine {
         resume: bool,
         scores: &mut [f32],
     ) -> Result<Option<u32>> {
+        self.prefill_input(slot, (ids, None), decoding, segment, resume, scores)
+    }
+
+    pub(crate) fn prefill_input(
+        &mut self,
+        slot: usize,
+        (ids, visual): (&[u32], Option<&crate::vision::Projected>),
+        decoding: Decoding,
+        segment: std::ops::Range<usize>,
+        resume: bool,
+        scores: &mut [f32],
+    ) -> Result<Option<u32>> {
         ensure!(slot < SLOTS, "invalid GPU slot");
+        ensure!(
+            segment.start <= segment.end && segment.end <= ids.len(),
+            "invalid segment"
+        );
+        let (positions, rows) = visual.map(|p| p.block(segment.clone())).unwrap_or_default();
         ensure!(
             scores.is_empty() || scores.len() == ids.len(),
             "invalid score buffer"
@@ -599,6 +628,9 @@ impl Engine {
                 decoding.top_k,
                 decoding.top_p,
                 segment.end,
+                positions.as_ptr(),
+                rows.as_ptr(),
+                positions.len(),
             ))?;
         }
         Ok((result >= 0).then_some(result as u32))

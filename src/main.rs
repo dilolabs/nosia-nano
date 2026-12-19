@@ -6,6 +6,7 @@ mod generation;
 #[cfg(test)]
 mod gpu_tests;
 mod grammar;
+mod images;
 #[cfg(test)]
 mod memory_probe;
 mod metrics;
@@ -13,6 +14,7 @@ mod responses;
 mod scheduler;
 mod server;
 mod tokenizer;
+mod vision;
 mod weights;
 
 use anyhow::{Context, Result, bail, ensure};

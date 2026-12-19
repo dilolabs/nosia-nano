@@ -15,7 +15,7 @@
         "nano": {
           "modelID": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
           "name": "Nosia Nano 9.0.0",
-          "capabilities": { "tools": true, "input": ["text"], "output": ["text"] },
+          "capabilities": { "tools": true, "input": ["text", "image"], "output": ["text"] },
           "compatibility": { "reasoningField": "reasoning_content" },
           "limit": { "context": 524288, "output": 8192 }
         }

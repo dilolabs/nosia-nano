@@ -24,6 +24,7 @@
 #include "gate_packing.cuh"
 #include "route_tiles.cuh"
 #include "latent.cuh"
+#include "vision.cuh"
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -576,11 +577,16 @@ struct Engine {
     // fusion and K/V projections, not the query, experts or output logits.
     template <int Batch, int Capacity>
     cublasStatus_t draft_cache(Rows<Capacity> *r, const uint32_t *ids, const float *hidden, int n,
-                               const int *index, bool query = false, const Lane *lanes = nullptr) {
+                               const int *index, bool query = false, const Lane *lanes = nullptr,
+                               const BF *const *images = nullptr) {
         auto *w = layer[72].w;
         Gemm gemm{handle, prompt, n};
-        join_draft<<<2 * n, 256>>>(weight(top[0]), ids, hidden, weight(top[4]), weight(top[5]),
-                                   r->ff);
+        if (images)
+            join_draft<true><<<2 * n, 256>>>(weight(top[0]), ids, hidden, weight(top[4]),
+                                             weight(top[5]), r->ff, images);
+        else
+            join_draft<<<2 * n, 256>>>(weight(top[0]), ids, hidden, weight(top[4]), weight(top[5]),
+                                       r->ff);
         if constexpr (Capacity == CHUNK) {
             dynamic_mx<<<2 * n * D / 128, 128>>>(r->ff);
             gemm.input(r->ff, 2 * D);
@@ -800,7 +806,7 @@ struct Engine {
 
     template <int Batch = 1, bool Multi = false, int Span = 1, int Capacity>
     cublasStatus_t forward(Rows<Capacity> *r, int n, const uint32_t *ids, bool compressed,
-                           bool predict, Snapshot *mid = nullptr) {
+                           bool predict, Snapshot *mid = nullptr, const BF *const *images = nullptr) {
         constexpr bool block = Capacity == CHUNK;
         const Lane *lanes = Multi ? s->step.lanes : nullptr;
         static_assert(block || Capacity >= Batch);
@@ -808,7 +814,10 @@ struct Engine {
         const bool fast = block && (mode == Fp4 || mode == Fp4q8);
         const bool fuse = fast && fused_prefill;
         gemm.lt = lt;
-        embed<<<dim3(D / 256, n), 256>>>(weight(top[0]), r->streams, ids);
+        if (images)
+            embed<true><<<dim3(D / 256, n), 256>>>(weight(top[0]), r->streams, ids, images);
+        else
+            embed<<<dim3(D / 256, n), 256>>>(weight(top[0]), r->streams, ids);
         for (int i = 0; i < 72; i++) {
             const auto &l = layer[i];
             const auto *w = l.w;
@@ -1807,12 +1816,12 @@ static const char *snapshot(Session &seq, int length, bool restore, bool with_lo
 
 static const char *prefill_rows(Engine *e, const uint32_t *block, int rows, bool final,
                                 bool speculative, float *logprobs, bool checkpoint,
-                                Snapshot *mid = nullptr) {
+                                Snapshot *mid = nullptr, const BF *const *images = nullptr) {
     if (e->position)
         TRY(cudaMemcpyAsync(e->s->history + TAP_BANK, e->s->history, TAP_BANK * sizeof(float),
                             cudaMemcpyDeviceToDevice, cudaStreamPerThread));
     auto *r = &e->prompt->rows;
-    auto status = e->forward(r, rows, block, false, final, mid);
+    auto status = e->forward(r, rows, block, false, final, mid, images);
     if (status != CUBLAS_STATUS_SUCCESS)
         return cublasGetStatusString(status);
     int pairs = rows - int(final);
@@ -1832,7 +1841,8 @@ static const char *prefill_rows(Engine *e, const uint32_t *block, int rows, bool
         if (!final && checkpoint)
             TRY(cudaMemcpyAsync(e->s->last, r->extra + (pairs - 1) * D, D * sizeof(float),
                                 cudaMemcpyDeviceToDevice, cudaStreamPerThread));
-        status = e->draft_cache<1>(r, block + 1, r->extra, pairs, nullptr);
+        status = e->draft_cache<1>(r, block + 1, r->extra, pairs, nullptr, false, nullptr,
+                                   images ? images + 1 : nullptr);
         if (status != CUBLAS_STATUS_SUCCESS)
             return cublasGetStatusString(status);
     }
@@ -1915,7 +1925,8 @@ extern "C" const char *nc_prefill(Engine *e, const uint32_t *ids, size_t n, int 
 extern "C" const char *nc_part(Engine *e, size_t slot, const uint32_t *ids, size_t n,
                                size_t minimum, size_t offset, int resume, float *scores, int *out,
                                float temperature, uint64_t seed, int top_k, double top_p,
-                               size_t stop) {
+                                size_t stop, const uint32_t *positions = nullptr,
+                                const uint16_t *visual = nullptr, size_t patches = 0) {
     if (slot >= e->session_limit || !n || n >= CONTEXT || minimum > CONTEXT - n || offset > n ||
         (offset != n && offset % WINDOW) || (resume && (!offset || scores)))
         return "invalid prefix segment";
@@ -1925,6 +1936,36 @@ extern "C" const char *nc_part(Engine *e, size_t slot, const uint32_t *ids, size
     int start = int(offset), end = int(stop);
     bool final = end == int(n);
     *out = -1;
+    // Per-block staging also covers the drafter's one-token lookahead. No
+    // device pointer to a previous request survives this synchronous call.
+    std::unique_ptr<BF, decltype(&cudaFree)> storage(nullptr, cudaFree);
+    const BF **images = nullptr;
+    if (patches) {
+        if (!positions || !visual || resume || scores || stop == offset ||
+            stop - offset > CHUNK || patches > stop - offset + !final)
+            return "invalid image block";
+        const BF *map[CHUNK + 1] = {};
+        const size_t bytes = patches * D * sizeof(BF);
+        const size_t lookup = (stop - offset + !final) * sizeof(*map);
+        BF *data = nullptr;
+        if (auto *err = nc_vision::capacity(bytes + lookup))
+            return err;
+        if (auto *err = nc_vision::check(cudaMalloc(&data, bytes + lookup)))
+            return err;
+        storage.reset(data);
+        for (size_t i = 0; i < patches; ++i) {
+            size_t p = positions[i];
+            if (p < offset || p > stop || p >= n || ids[p] != 10 ||
+                (i && p <= positions[i - 1]))
+                return "invalid image row";
+            map[p - offset] = data + i * D;
+        }
+        images = reinterpret_cast<const BF **>(data + patches * D);
+        if (auto *err = nc_vision::check(cudaMemcpy(data, visual, bytes, cudaMemcpyHostToDevice)))
+            return err;
+        if (auto *err = nc_vision::check(cudaMemcpy(images, map, lookup, cudaMemcpyHostToDevice)))
+            return err;
+    }
     if (resume) {
         if ((!seq.ready && seq.cloned != start) || seq.bank(offset) < 0 ||
             std::memcmp(seq.ids.get(), ids, offset * sizeof(*ids)))
@@ -2014,7 +2055,7 @@ extern "C" const char *nc_part(Engine *e, size_t slot, const uint32_t *ids, size
         bool save = seq.bank(end) >= 0;
         int middle = end - start == CHUNK ? seq.bank(start + WINDOW) : -1;
         Snapshot *mid = middle < 0 ? nullptr : seq.saved + middle;
-        if (auto *err = prefill_rows(e, block, end - start, final, true, scores, save, mid))
+        if (auto *err = prefill_rows(e, block, end - start, final, true, scores, save, mid, images))
             return err;
         if (save) {
             if (auto *err = snapshot(seq, end, false, final))

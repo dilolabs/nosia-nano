@@ -119,10 +119,15 @@ __global__ void dynamic_mx(float *x) {
     x[i] = warp_mx(x[i]);
 }
 
-template <class T> __global__ void embed(const BF *table, T *streams, const uint32_t *ids) {
+template <bool Visual = false, class T>
+__global__ void embed(const BF *table, T *streams, const uint32_t *ids,
+                      const BF *const *images = nullptr) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     streams += blockIdx.y * 3 * D;
     table += size_t(ids[blockIdx.y]) * D;
+    if constexpr (Visual)
+        if (images[blockIdx.y])
+            table = images[blockIdx.y];
     if (i < D)
         streams[i] = streams[i + D] = streams[i + 2 * D] = T(table[i]);
 }

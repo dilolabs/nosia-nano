@@ -99,12 +99,17 @@ __global__ void confidence(const float *logits, DraftList *list, const int *inva
 
 // MTP row p joins the normalized target state at p and embedding at p+1.
 // Each half is normalized independently before the 6144 -> 3072 projection.
+template <bool Visual = false>
 __global__ void join_draft(const BF *table, const uint32_t *ids, const float *hidden,
-                           const BF *norm_e, const BF *norm_h, float *pair) {
+                           const BF *norm_e, const BF *norm_h, float *pair,
+                           const BF *const *images = nullptr) {
     int row = blockIdx.x / 2;
     bool h = blockIdx.x % 2;
     const BF *w = h ? norm_h : norm_e;
     const BF *embedding = table + size_t(ids[row]) * D;
+    if constexpr (Visual)
+        if (images[row])
+            embedding = images[row];
     float v[D / 256], sum = 0;
 #pragma unroll
     for (int j = 0; j < D / 256; j++) {

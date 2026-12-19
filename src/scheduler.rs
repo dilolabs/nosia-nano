@@ -43,8 +43,25 @@ pub(crate) fn prefill_boundary(start: usize, length: usize, join: bool, scores: 
 const DECODE_STEPS: usize = 2;
 const OUTPUT_CAPACITY: usize = 64;
 
+// One handle per choice. Dropping the client can release the backing pixels
+// even while the job remains in a full FIFO. The handle still marks the
+// prefix as uncacheable after the engine takes the pixels for projection.
+#[derive(Clone)]
+pub struct Attachments(Arc<Mutex<Option<Arc<[crate::images::Image]>>>>);
+
+impl Attachments {
+    pub fn new(images: Arc<[crate::images::Image]>) -> Self {
+        Self(Arc::new(Mutex::new(Some(images))))
+    }
+
+    fn take(&self) -> Option<Arc<[crate::images::Image]>> {
+        self.0.lock().unwrap().take()
+    }
+}
+
 pub struct Prompt {
     pub ids: Arc<[u32]>,
+    pub images: Option<Attachments>,
     pub cache_salt: Option<Arc<str>>,
     // Supplied only by the authenticated queue, never by the request body.
     pub client: Option<String>,
@@ -52,7 +69,11 @@ pub struct Prompt {
 
 impl Prompt {
     fn hit(&self, next: &Request, checkpoints: &Checkpoints) -> usize {
-        if next.score
+        // Token IDs encode image geometry, not content. This also covers
+        // active source slots and raw completion IDs equal to image markers.
+        if self.images.is_some()
+            || next.prompt.images.is_some()
+            || next.score
             || self.client != next.prompt.client
             || self.cache_salt != next.prompt.cache_salt
         {
@@ -97,6 +118,7 @@ const OVERFLOW: u8 = 3;
 
 struct ChoiceState {
     signal: AtomicU8,
+    images: Option<Attachments>,
     // Either cancellation or admission takes the pending reservation, once.
     queued: Mutex<Option<Permit>>,
 }
@@ -147,6 +169,9 @@ impl Drop for Output {
                 Ordering::Relaxed,
             );
             state.queued.lock().unwrap().take();
+            if let Some(images) = &state.images {
+                images.take();
+            }
         }
     }
 }
@@ -456,6 +481,7 @@ impl Queue {
             request.prompt.client.clone_from(&self.client.id);
             let state = Arc::new(ChoiceState {
                 signal: AtomicU8::new(OPEN),
+                images: request.prompt.images.clone(),
                 queued: Mutex::new(permit),
             });
             states.push(state.clone());
@@ -481,6 +507,7 @@ impl Queue {
 
 struct Active {
     job: Job,
+    visual: Option<crate::vision::Projected>,
     source: usize,
     cached: usize,
     start: usize,
@@ -633,9 +660,20 @@ impl Model for Engine {
         if active.resume() && active.source != slot {
             self.clone_prefix(active.source, slot, active.cached, req.prompt.ids.len())?;
         }
-        self.prefill_segment(
+        if active.start == 0
+            && let Some(input) = &req.prompt.images
+        {
+            let images = input
+                .take()
+                .ok_or_else(|| anyhow!("cancelled image request"))?;
+            active.visual = Some(
+                self.encoder()
+                    .project(&images, &req.prompt.ids, || active.job.cancelled())?,
+            );
+        }
+        self.prefill_input(
             slot,
-            &req.prompt.ids,
+            (&req.prompt.ids, active.visual.as_ref()),
             req.generation
                 .as_deref()
                 .map_or(req.decoding, |g| g.target(req.decoding)),
@@ -838,6 +876,7 @@ impl Scheduler {
         self.slots[slot].cache = None;
         self.slots[slot].active = Some(Active {
             job,
+            visual: None,
             source,
             cached,
             start: cached,
@@ -862,7 +901,10 @@ impl Scheduler {
         }
         // The first generated token proves prefill has completed. Do not
         // publish a partial snapshot, even when resuming an existing prompt.
-        if a.last.is_some() && !matches!(a.job.ticket.outcome, Outcome::Error) {
+        if a.job.request.prompt.images.is_none()
+            && a.last.is_some()
+            && !matches!(a.job.ticket.outcome, Outcome::Error)
+        {
             s.cache = Some(a.job.request.prompt);
         }
         self.clock += 1;
@@ -910,6 +952,7 @@ impl Scheduler {
                 "inconsistent prefill progress"
             );
             if first.is_some() {
+                a.visual = None;
                 ensure!(
                     a.scores.iter().all(|s| s.is_finite() && *s <= 0.00001),
                     "invalid prompt log probability"
@@ -929,6 +972,7 @@ impl Scheduler {
         match result {
             Ok(None) => a.start = end,
             Ok(Some(id)) => self.deliver(model, slot, 0, vec![id]),
+            Err(_) if a.job.cancelled() => self.release(slot),
             Err(error) => self.fail(slot, &error),
         }
     }
@@ -1307,6 +1351,7 @@ mod gpu_tests {
         Ok(Request {
             prompt: Prompt {
                 ids: ids.into(),
+                images: None,
                 cache_salt: Some(format!("test{i}").into()),
                 client: None,
             },
@@ -1398,6 +1443,7 @@ mod gpu_tests {
             decoding.min_tokens = 64;
             Ok(Request {
                 prompt: Prompt {
+                    images: None,
                     ids: tok
                         .chat(&format!("Explain how to sort {i} records by date."))?
                         .into(),
@@ -1674,6 +1720,7 @@ mod tests {
     fn prompt(ids: Vec<u32>, salt: Option<&str>) -> Prompt {
         Prompt {
             ids: ids.into(),
+            images: None,
             cache_salt: salt.map(Arc::from),
             client: None,
         }
@@ -1927,6 +1974,60 @@ mod tests {
         drop(rx);
         drop(s);
         assert!(q.limits.lock().unwrap().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn cancelled_image_releases_pixels_before_admission() -> Result<()> {
+        let (q, _rx) = queue_for(1);
+        let mut r = request(10, 2, 1);
+        let mut images = vec![];
+        crate::images::append(&crate::images::fixture(20, 20), &mut vec![], &mut images)?;
+        let images: Arc<[_]> = images.into();
+        let pixels = Arc::downgrade(&images);
+        r.prompt.images = Some(Attachments::new(images));
+        let stream = q.submit(r)?;
+        assert!(pixels.upgrade().is_some());
+        drop(stream);
+        assert!(pixels.upgrade().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn image_prefixes_never_match_marker_ids() -> Result<()> {
+        let (q, rx) = queue_for(4);
+        let a = q.for_client(client("a", false));
+        let b = q.for_client(client("b", false));
+        let submit = |q: &Queue, visual: bool, limit| {
+            let mut r = request(10, 2, limit);
+            let mut ids = vec![];
+            let mut images = vec![];
+            crate::images::append(&crate::images::fixture(20, 20), &mut ids, &mut images)?;
+            r.prompt.ids = ids.into();
+            if visual {
+                r.prompt.images = Some(Attachments::new(images.into()));
+            }
+            q.submit(r)
+        };
+        let mut s = Scheduler::new(4);
+        let mut model = Mock::default();
+        let owner = submit(&a, true, 8)?;
+        s.step(&mut model, &rx);
+        assert_eq!(owner.rx.try_recv()??.cached_tokens, 0);
+        for (client, visual) in [(&a, true), (&b, true), (&a, false), (&a, true)] {
+            let next = submit(client, visual, 1)?;
+            s.step(&mut model, &rx);
+            assert_eq!(next.rx.try_recv()??.cached_tokens, 0);
+        }
+        drop(owner);
+        drop((q, a, b));
+        s.step(&mut model, &rx);
+        assert!(model.copies.is_empty());
+        assert!(
+            s.slots
+                .iter()
+                .all(|slot| slot.cache.as_ref().is_none_or(|p| p.images.is_none()))
+        );
         Ok(())
     }
 
