@@ -998,16 +998,19 @@ a later pass can still wait for up to 8192 tokens of prefill.
 The 270K build reserves the larger prompt buffer at startup regardless
 of these switches. Use `nosia-nano "$MODEL_DIR" budget` to check memory.
 
-The [standard run on `384980d`](BENCHMARK.md#sparkmodelbench-v2-with-vision-2026-12-19)
-measured 5,737.733 tokens/s at 32K, up 10.30% over V9. The first pass
-cap reduced a second client's median latency from 1.296 s on `bcebbd2`
-to 0.655 s in a private test with an arrival during the first block.
-At 8K the two passes cost 3.93% in throughput compared with `bcebbd2`.
+The [standard 270K run on `36631e0`](BENCHMARK.md#sparkmodelbench-v2-with-vision-2026-12-19)
+measured **5,842.544 tokens/s** at cold 32K, up 12.31% over V9. All three
+trials exceeded 5,800 tokens/s. The [optimized 4096-token passes](BENCHMARK.md#cold-text-pairs-on-gb10)
+also recovered the 8K slowdown seen on `384980d`. In a private test, a
+second client arriving during the first block took a median 0.639 s,
+compared with 0.652 s on the vision baseline. These measurements apply
+to the 270K profile. The default 512K Docker profile keeps its original
+prefill path.
 
-The [next prefill changes](BENCHMARK.md#cold-text-pairs-on-gb10) also use
-the optimized expert projections on eligible 4096-token passes. They
-preserve the first scheduling point and the original checkpoint plan.
-The measurements for these changes cover individual CUDA operations only.
+Decode reached 96.471 tokens/s. Eight simultaneous clients reached
+186.391 aggregate tokens/s, with all streams still reasoning at the
+256-token limit. A separate test with 96 visible tokens per client
+measured 153.955 tokens/s. Quality remained at 10/12.
 
 `decode-attention` enables `NANO_GB10_DECODE_ATTENTION=1` alone.
 `throughput-attention` and `throughput-attention-sparse` add it to the

@@ -2,22 +2,114 @@
 
 ## SparkModelBench v2 with vision (2026-12-19)
 
-The latest measured candidate is **`384980da7502`**. All three standard runs used a
+The latest measured candidate is **`36631e0940a3`**. All four standard runs used a
 single GB10, 270,336 positions × 8 sessions, FP4 + MTP, six snapshots,
 `throughput-attention-sparse` and low reasoning effort. The historical
 V9 run predates vision. Each column represents one complete seven-lane run.
 
-| Metric | V9 `6ec0d56` | `bcebbd2` | `384980d` | Target |
-|---|---:|---:|---:|---:|
-| Decode, geometric mean (tokens/s) | 96.506 | 96.147 | 96.834 | ≥100 |
-| Cold 32K prefill (tokens/s) | 5,202.028 | 5,459.499 | 5,737.733 | ≥5,800 |
-| Eight clients, aggregate (tokens/s) | 186.076 | 186.426 | 186.736 | 220–240 |
-| Quality | 10/12 | 10/12 | 10/12 | 12/12 |
-| SparkIndex 2.1, evaluated separately | 86.8 | 87.1 | 87.4 | >90 |
+| Metric | V9 `6ec0d56` | `bcebbd2` | `384980d` | `36631e0` | Target |
+|---|---:|---:|---:|---:|---:|
+| Decode, geometric mean (tokens/s) | 96.506 | 96.147 | 96.834 | 96.471 | ≥100 |
+| Cold 32K prefill (tokens/s) | 5,202.028 | 5,459.499 | 5,737.733 | **5,842.544** | ≥5,800 |
+| Eight clients, aggregate (tokens/s) | 186.076 | 186.426 | 186.736 | 186.391 | 220–240 |
+| Quality | 10/12 | 10/12 | 10/12 | 10/12 | 12/12 |
+| SparkIndex 2.1, evaluated separately | 86.8 | 87.1 | 87.4 | 87.5 | >90 |
 
-SparkIndex uses relative references. Scoring all three together gives
-86.8, 87.0 and 87.4. Scoring just V9 and `bcebbd2` together gives 86.7
-and 87.1. All scores are local estimates. No result was submitted.
+SparkIndex uses relative references. Scoring all four together gives
+86.7, 87.0, 87.3 and 87.5. The first three together scored 86.8, 87.0
+and 87.4. All scores are local estimates. No result was submitted.
+
+### Third candidate: `36631e0`
+
+Cold 32K prefill passed the target in all three trials: **5,842.544,
+5,802.373 and 5,913.401 tokens/s**. Median time to first token fell
+from 6.299 s on V9 to 5.609 s, 41 ms below the 5,800 tokens/s budget.
+The slowest trial cleared the target by just 2.373 tokens/s. These
+measurements cover a single qualification on an otherwise idle server.
+
+| Cold tokens | Tokens/s | vs V9 | vs `bcebbd2` | vs `384980d` |
+|---:|---:|---:|---:|---:|
+| 8,192 | 5,952.247 | +5.80% | +1.49% | +5.64% |
+| 32,768 | 5,842.544 | +12.31% | +7.02% | +1.83% |
+| 65,536 | 5,296.808 | +12.63% | +6.87% | +1.98% |
+| 131,072 | 4,390.743 | +8.02% | +2.82% | +0.47% |
+| 262,144 | 3,371.346 | +5.01% | +1.13% | +0.27% |
+
+The [4096-row changes](#cold-text-pairs-on-gb10) recovered the 8K loss.
+All 15 cold trials beat V9 and `bcebbd2`; 14 beat `384980d`. The second
+256K trial was 0.22% slower than on `384980d`. In the separate engine
+test the four alternating pairs at 32K all improved. FP32 logits, token
+IDs and MTP decisions matched, including six checkpoint replays with
+original and edited suffixes.
+
+All 237 standard requests completed without server errors, cancellations
+or rejections. Outputs matched V9 for 15 decode runs (40,539 tokens),
+45 concurrent streams and 15 cold prefills. All 15 replays matched.
+NLL matched on 52,384 tokens, Needles passed 24/24 and the three C4
+runs completed in a median 25.117 s. The two Quality failures still
+concern `payment-recovery` and `statement-redact`. Compared with `384980d`,
+the two Go tasks diverged after `run_tests` returned different timings.
+They took five extra turns in total and both passed.
+
+Decode and eight-client throughput fell by 0.37% and 0.18% respectively
+against `384980d`. All 45 concurrent streams spent their entire 256-token
+allowance on reasoning. At eight clients, the median estimated decode step
+was 38.52 ms. At the observed first-token latency, 220 tokens/s requires
+31.86 ms. Removing the initial wait alone would give an estimated
+207.31–215.99 tokens/s across the three rounds.
+
+In the separate HTTP comparison with vision `7ba9e66`, eight clients
+producing 96 visible tokens each reached 155.115 vs 153.955 aggregate
+tokens/s. A short request arriving about 154 ms into a 32K prefill took
+0.652 vs 0.639 s at the median and 0.656 vs 0.760 s at the maximum
+over three trials. All 58 responses matched. Vision, streaming, JSON
+and tools passed.
+
+Standard `raw/result.json` SHA-256:
+`df2430b281e076fbe7863447e3647d95cff5c075e1367f7fc78a23e86bed2f02`.
+On the measurement host, `python3 -B receipts/cold_standard.py verify`
+recomputes the comparison and verifies the local evidence offline.
+
+### Decoder experiments on `36631e0`
+
+The private probe compared four MTP policies on the same three 128-token
+requests, rotating the order four times per request. All token IDs matched.
+Raising the early admission threshold from 0.40 to 0.55 reduced the
+geometric mean of the three median rates by 2.86%. Raising the extension
+threshold from 0.80 to 0.90 cost 2.00%. Raising both cost 3.39%. The
+current policy took 187 verification calls per set of three requests,
+compared with 203, 195 and 207. The thresholds remain unchanged.
+
+At eight clients, a separate pass recorded 212,800 assignments over
+95 steps and 28 MoE layers. Each layer used a median 64 distinct experts
+for 80 assignments. Replaying those routes with synthetic weights, the
+best grouping reduced W1 and W2 time by a paired median 0.78% (565/760
+pairs). It slowed the first step by 3.52% and lost all eight comparisons
+on that step. All intermediate and final values matched bit for bit.
+
+A separate INT4 vocabulary trial used integer Tensor Core instructions
+for each 32-weight group and kept the FP32 accumulation order. All logits
+matched at widths 1, 3, 4 and 8. The fastest of four variants saved 0.63%
+at width 1 and cost 0.36–1.00% at the other widths. Neither experiment
+changed the serving path. The probe and the isolated tests were excluded
+from the standard run. Reproduce the comparisons offline on the measurement host:
+
+```sh
+python3 -B receipts/decode_results.py verify
+python3 -B receipts/decode_costs.py verify
+```
+
+### Payment reporting in RigMark Quality 0.8
+
+All four runs confirmed both transfers exactly once. The simulator
+returned 5000 pence for each wallet. The English answer rendered both
+amounts as `5,000 pence`. The prompt specifies no number format.
+The `reported` check in `quality_suite/tools.py:233` looks for the
+substrings `INV-A`, `INV-B` and `5000` anywhere in the answer. In an
+offline replay, removing one comma was enough to pass. Replacing both
+balances with the incorrect `15000` also passed. The pinned judge,
+recorded answers and scores are unchanged. On the measurement host,
+`python3 -B receipts/payment_replay.py` reproduces these checks in memory.
 
 ### Second candidate: `384980d`
 
@@ -128,9 +220,9 @@ softmax, the value product and the BF16 cast. At 32K only the final
 4096-row block packs Q/K. Its selection took 10.820 vs 7.669 ms per
 attention layer in the fixture. The residual figures cover the eight
 transitions into attention among 71 transitions per pass. The other
-four transition types use the same kernel in both arms. These gains
-cannot be added or used to infer a serving rate. The latest full-model
-measurements remain those for `384980d`.
+four transition types use the same kernel in both arms. These gains cannot
+be added. See the [full-model results](#third-candidate-36631e0) for the
+combined effect.
 
 ### Short requests at eight clients
 
