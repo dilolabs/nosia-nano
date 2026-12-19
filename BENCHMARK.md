@@ -37,6 +37,32 @@ accepted MTP tokens. The 1,048,576-position NVFP4 cache reservation is
 3,472,883,712 bytes per session versus 12,079,595,520 for E4M3; `NANO_KV_CACHE`
 remains opt-in with E4M3 as the source default.
 
+## 9.0 Two-stream coding concurrency
+
+One idle Nosia Nano 9.0.0 paged-context server at 1,048,576 positions, two
+sessions, NVFP4 cache and `NANO_GB10_SPARSE_W2=1` was driven by one and two
+simultaneous streaming chat requests with the same coding prompt, fresh cache
+salt, greedy decoding, `ignore_eos`, fixed 512 completion tokens per stream
+and five measured groups per concurrency after one warmup. Both streams
+occupied both server sessions at once; every group returned the same output
+digest and passed usage, zero-cached-token and server-counter validation.
+
+![Nosia Nano GB10 one and two concurrent coding streams](tools/benchmarks/gb10-two-stream-2026-12-19/streams.png)
+
+| Streams | Per-stream decode tok/s | Aggregate decode tok/s | Aggregate e2e tok/s | Median first token ms | First token range ms |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 102.21 | 102.21 | 100.43 | 95.32 | 94.92-110.46 |
+| 2 | 71.65 | 142.54 | 140.71 | 153.06 | 95.44-209.77 |
+
+Two concurrent streams reach 142.54 aggregate decode tok/s and 140.71
+end-to-end tok/s, a 1.39x aggregate decode speedup (+39.46%) over one
+stream; each stream runs at 71.65 tok/s, 70.1% of the single-stream rate.
+Per-request CSV, summary JSON, SVG and PNG are in
+[the two-stream benchmark record](tools/benchmarks/gb10-two-stream-2026-12-19/README.md).
+The run is single-client with one fixed coding prompt and 512 tokens per
+stream; it records no power or clock telemetry and does not qualify a third
+stream.
+
 ## 9.0 GB10 decode optimizations
 
 Five single-client CLI experiments on one DGX Spark GB10 (`sm_121a`, driver

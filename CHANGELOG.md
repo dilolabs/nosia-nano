@@ -1,6 +1,14 @@
 # Nosia Nano releases
 
 ## 9.0.0 — 270K and 512K candidate
+- Add `tools/bench_streams.py` and the
+  `tools/benchmarks/gb10-two-stream-2026-12-19/` live two-stream coding
+  benchmark. On the 9.0.0 paged-context 1,048,576-position NVFP4 sparse-W2
+  server, one stream measured 102.21 decode tok/s; two concurrent streams
+  measured 71.65 per stream and 142.54 aggregate decode tok/s (1.39x
+  aggregate speedup, 140.71 aggregate end-to-end tok/s), with a 153.06 ms
+  median first-token latency across two streams. Records include CSV, JSON,
+  SVG and PNG graphs.
 
 - Add opt-in `NANO_PDL=1` graph edge rewrite with programmatic dependent
   launch registration for decode kernels; keep PDL off by default. The

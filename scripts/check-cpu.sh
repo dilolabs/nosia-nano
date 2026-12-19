@@ -6,6 +6,7 @@ for client in agents compatibility performance prefix_bench sparkmodelbench agen
     python3 "tests/$client.py" --self-test
 done
 python3 tools/bench_sweep.py --self-test
+python3 tools/bench_streams.py --self-test
 python3 tools/spark_pdl.py --self-test
 python3 tools/spark_decode.py --self-test
 python3 tools/plot_bench.py --self-test

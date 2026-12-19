@@ -12,6 +12,7 @@ server (`NANO_BASE_URL`, `NANO_API_KEY_FILE`, or `--base-url` and
 | Tool | What it measures | Prerequisites |
 |---|---|---|
 | `bench_sweep.py` | Full-prefill context sweep against a running HTTP server: one greedy request per frontier (2,048 to 65,536 tokens by default), fresh cache salt, zero cached prompt tokens, scheduler timers for prefill and decode rates. Writes CSV and a metadata sidecar without credentials or local paths. | Python 3.10+, idle authenticated server |
+| `bench_streams.py` | Runs 1 and 2 concurrent streaming coding requests against an idle server; validates usage, zero cached tokens, server counter deltas and output parity. Writes per-request CSV, summary JSON and a two-panel SVG graph. | Python 3.10+, idle authenticated server with at least two sessions |
 | `plot_bench.py` | Validates a campaign directory and renders prefill/decode panels with median curves and min-max bands; writes `summary.json`, `tables.md`, `throughput.svg`; `--png` adds PNG when matplotlib is installed; `--single` plots one sweep with dual axes. | Python 3.10+; matplotlib only for `--png` |
 | `spark_decode.py` | Offline CLI comparison for stock/native/projections/fast/reuse, `--expert-rows` (fast vs rows), or `--sparse-w2` (NVFP4 fast vs prior-sparse vs sparse-w2). Uses `mtp3` fixed depth 3 for the NVFP4-row comparisons and adaptive MTP for the five-profile comparison. Validates greedy IDs, draft counts, timings, mode, and budgets. `--trace` collects Nsight Systems kernel tables; `--w2-counters` profiles the first four-row verifier with 28 W2 launches under Nsight Compute. | Built engine and test binaries, checkpoint, idle GB10; `nsys`/`ncu` for profiler modes |
 | `spark_pdl.py` | Compares `NANO_PDL=0` and `1` in off-on-on-off order with one target-only and one adaptive-MTP tide-log case, checks rewrites and greedy parity, writes `report.md`. | Built engine and checkpoint, idle GB10 |
@@ -31,6 +32,14 @@ server (`NANO_BASE_URL`, `NANO_API_KEY_FILE`, or `--base-url` and
   `NANO_GB10_SPARSE_W2`; the 1M NVFP4 cache is 3,472,883,712 bytes per
   session (3.478x smaller than E4M3). Raw CSV, metadata, summary, tables and
   the SVG/PNG graph are retained at the directory root.
+- `benchmarks/gb10-two-stream-2026-12-19/` records the live streaming coding
+  concurrency benchmark on the 9.0.0 paged-context 1M NVFP4 sparse-W2 server:
+  one stream measured 102.21 decode tok/s; two concurrent streams measured
+  71.65 tok/s each and 142.54 aggregate decode tok/s (1.39x aggregate
+  speedup, 140.71 aggregate end-to-end tok/s), with 512 greedy coding tokens
+  per stream across five groups per concurrency. The first-token median was
+  95.32 ms for one stream and 153.06 ms across two streams (range 95.44 to
+  209.77 ms). Raw CSV, summary JSON and SVG/PNG graphs are in that directory.
 - `benchmarks/gb10-decode-2026-12-19/` records all five GB10 CLI decode
   experiments on fixed prompts and workloads. The fifth run establishes the
   supported NVFP4 settings: `NANO_KV_CACHE=nvfp4` with the fast switches plus
@@ -160,6 +169,29 @@ and rerun the counter command with access as noted in `SPARK.md`. Inspect
 `nsys.log` and `ncu.log` for collection failures; profiler timing is kept
 separate from clean decode timing.
 
+## Concurrent coding streams
+
+`bench_streams.py` drives one or two simultaneous streaming
+`/chat/completions` requests with the same coding prompt, fresh cache salts,
+greedy decoding, `ignore_eos` and a fixed output count. It checks server
+session count, NVFP4 and best decode switches, idle state, zero cached prompt
+tokens, server counters and identical response digests:
+
+```sh
+export NANO_BASE_URL=http://127.0.0.1:8024/v1
+export NANO_API_KEY_FILE="$HOME/.config/nosia-nano/api-key"
+python3 tools/bench_streams.py --self-test
+python3 tools/bench_streams.py --tokens 512 --repeats 5 \
+  --output-dir tools/benchmarks/gb10-two-stream-2026-12-19 \
+  --label two-stream-coding
+```
+
+It writes per-request `streams.csv`, `summary.json` and `streams.svg`
+(standard library SVG). Decode throughput counts tokens after the first
+token; aggregate decode throughput divides summed decoded tokens by the
+overlap span from earliest first token to latest completion. The tool needs
+at least two server sessions and rejects busy or mismatched servers.
+
 ## Decode graphs
 
 `plot_decode.py` reads a decode CSV with columns `run`, `profile`, `case`,
@@ -199,5 +231,6 @@ Run the offline checks in `scripts/check-cpu.sh` with:
 bash scripts/check-cpu.sh
 ```
 
-The self-tests of `bench_sweep.py`, `plot_bench.py`, `spark_decode.py`,
-`spark_pdl.py` and `plot_decode.py` require no server, model or key.
+The self-tests of `bench_sweep.py`, `bench_streams.py`, `plot_bench.py`,
+`spark_decode.py`, `spark_pdl.py` and `plot_decode.py` require no server,
+model or key.
