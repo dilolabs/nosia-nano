@@ -143,18 +143,24 @@ fn python_client_loopback() -> Result<()> {
 }
 
 fn agent_reply(tok: &Tekken, turn: usize, job: &scheduler::Job) -> Result<()> {
-    // Both APIs run lookup, invoice and recovery in order. The recovery
+    // Both APIs run lookup, invoice, recovery, redact and settlement. The recovery
     // request ends mid-argument and retries the same first eight tokens.
-    let (tool, text) = match if turn < 16 { turn % 8 } else { turn } {
-        0 | 2 | 5 | 6 => ("lookup", r#"{"order_id":"O-2923456789"}"#),
+    let (tool, text) = match if turn < 26 { turn % 13 } else { turn } {
+        0 | 2 | 5 | 6 | 8 | 10 => ("lookup", r#"{"order_id":"O-2923456789"}"#),
         1 => ("", r#"{"tracking":"TR-123456789abc"}"#),
         3 => ("quote", r#"{"sku":"S-12345678","quantity":3}"#),
         4 => ("", r#"{"receipt":"Q-987654321def","total_cents":69}"#),
         7 => ("", r#"{"sku":"S-12345678","quantity":3}"#),
-        16 => ("", r#"{"city":"Paris","count":3}"#),
-        17 => ("record", r#"{"city":"Paris","count":3}"#),
-        18 => ("", "def find(items, x):\n    return items.index(x)"),
-        19..=22 => ("", "The Moon's gravity raises tides."),
+        9 => (
+            "",
+            r#"{"document":"Ref: [MASK]\r\n  SKU\tS-12345678  \nCopy: [MASK]\n"}"#,
+        ),
+        11 => ("status", r#"{"tracking":"TR-123456789abc"}"#),
+        12 => ("", r#"{"settled_cents":3000}"#),
+        26 => ("", r#"{"city":"Paris","count":3}"#),
+        27 => ("record", r#"{"city":"Paris","count":3}"#),
+        28 => ("", "def find(items, x):\n    return items.index(x)"),
+        29..=32 => ("", "The Moon's gravity raises tides."),
         _ => bail!("unexpected fixture request"),
     };
     let mut ids = vec![];
@@ -164,14 +170,14 @@ fn agent_reply(tok: &Tekken, turn: usize, job: &scheduler::Job) -> Result<()> {
         ids.push(crate::chat::ARGS);
     }
     tok.encode(text, &mut ids)?;
-    if matches!(turn, 5 | 13) {
+    if matches!(turn, 5 | 18) {
         ids.truncate(8);
     } else {
         ids.push(EOS);
     }
     let cached = match turn {
-        21 => job.prompt_length(),
-        22 => 18432,
+        31 => job.prompt_length(),
+        32 => 18432,
         _ => 0,
     };
     for (i, &id) in ids.iter().enumerate() {
@@ -219,7 +225,7 @@ fn agent_protocol_loopback() -> Result<()> {
                             turns += 1;
                         }
                         Err(RecvTimeoutError::Disconnected) => {
-                            assert_eq!(turns, 16);
+                            assert_eq!(turns, 26);
                             probes += 1;
                         }
                         Err(error) => return Err(error.into()),
@@ -227,7 +233,7 @@ fn agent_protocol_loopback() -> Result<()> {
                     worker.join().unwrap()
                 })?;
             }
-            assert_eq!((turns, probes), (23, 1));
+            assert_eq!((turns, probes), (33, 1));
             Ok(())
         });
         let outcome = Command::new("timeout")

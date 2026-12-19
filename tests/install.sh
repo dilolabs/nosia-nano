@@ -5,7 +5,8 @@ root=$(dirname "$(dirname "$(realpath "$0")")")
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
 export HOME="$tmp/home" XDG_CACHE_HOME="$tmp/cache"
-unset MODEL_DIR PREFIX HF_HOME HF_HUB_CACHE HF_HUB_OFFLINE
+unset MODEL_DIR PREFIX HF_HOME HF_HUB_CACHE HF_HUB_OFFLINE NANO_SESSIONS NANO_CLIENT_KEYS_FILE
+export NANO_API_KEY_FILE="$tmp/not-for-disclosure"
 pkg="$tmp/release copy"
 prefix="$tmp/local prefix"
 cli="$prefix/bin/nosia-nano"
@@ -15,7 +16,15 @@ cd "$pkg"
 export PATH="$tmp/mocks:$PATH" FIXTURES="$tmp/files"
 cat > "$tmp/mocks/nvidia-smi" <<'EOF'
 #!/bin/bash
-echo "${GPU:-NVIDIA GB10, 12.1}"
+echo "${GPU:-NVIDIA GB10, 12.1, 580.196.07}"
+EOF
+cat > "$tmp/mocks/awk" <<'EOF'
+#!/bin/bash
+if [[ ${!#} == /proc/meminfo ]]; then
+    echo "${MEM_KIB:-120000000}"
+else
+    exec /usr/bin/awk "$@"
+fi
 EOF
 cat > "$tmp/mocks/ldd" <<'EOF'
 #!/bin/bash
@@ -38,7 +47,10 @@ cat > bin/nosia-nano <<'EOF'
 #!/bin/bash
 set -eu
 [[ -s $1/params.json ]]
+if [[ $2 == budget && ${3:-} == --gib ]]; then echo 99; exit; fi
 printf '%s\n' "$NANO_MODE" "$@"
+if [[ $2 == inspect ]]; then echo "MTP, ${CONTEXT:-270336} positions"; fi
+if [[ $2 == budget ]]; then echo "sessions=$NANO_SESSIONS"; fi
 EOF
 chmod +x "$tmp"/mocks/* bin/nosia-nano
 sha256sum bin/nosia-nano > binary.sha256
@@ -53,6 +65,18 @@ reject() {
 }
 install=(./install.sh --prefix "$prefix")
 ./install.sh --help > /dev/null
+"${install[@]}" --check --profile auto --model-dir "$FIXTURES" > "$tmp/check"
+grep -q '270k' "$tmp/check"
+[[ ! -e $prefix && ! -e $FIXTURES/requests ]]
+reject "${install[@]}" --update
+reject "${install[@]}" --check --uninstall
+reject "${install[@]}" --profile 1m-experimental
+reject "${install[@]}" --profile auto --long-context
+reject "${install[@]}" --check --offline
+reject env MEM_KIB=10000 "${install[@]}" --check --model-dir "$FIXTURES"
+grep -qi 'memory' "$tmp/error"
+reject env GPU='NVIDIA GB10, 12.1, 570.1' "${install[@]}" --check --model-dir "$FIXTURES"
+[[ ! -e $prefix && ! -e $FIXTURES/requests ]]
 reject "${install[@]}" --unknown
 reject "${install[@]}" --offline --download
 reject "${install[@]}" --long-context --offline --model-dir "$FIXTURES"
@@ -73,7 +97,28 @@ grep -qx unrelated "$cli"
 rm "$cli"
 
 "${install[@]}" --offline --model-dir "$FIXTURES"
-"$cli" --version | grep -Fxq 'nosia-nano 8.0.0'
+"$cli" --version | grep -Fxq 'nosia-nano 9.0.0'
+"$cli" doctor --verify > "$tmp/report"
+"$cli" budget | grep -Fxq 'sessions=8'
+NANO_SESSIONS=3 "$cli" budget | grep -Fxq 'sessions=3'
+grep -Fq '270k' "$tmp/report"
+grep -Fq '~99 GiB' "$tmp/report"
+grep -Fq 'tekken.json' "$tmp/report"
+if grep -Fq 'not-for-disclosure' "$tmp/report"; then fail 'credential path disclosed'; fi
+reject "$cli" doctor --unknown
+reject env NANO_SESSIONS=9 "$cli" doctor
+reject env CONTEXT=524288 "$cli" doctor
+reject env CONTEXT=524288 "${install[@]}" --update --offline
+"$cli" doctor >/dev/null
+reject env MEM_KIB=10000 "$cli" doctor
+reject env GPU='Other, 8.0, 580.0' "$cli" doctor
+echo extra >> "$FIXTURES/tekken.json"
+reject "$cli" doctor --verify
+reject "${install[@]}" --update --offline
+echo tekken.json > "$FIXTURES/tekken.json"
+"${install[@]}" --update --offline > /dev/null
+"$cli" doctor > /dev/null
+[[ ! -e $FIXTURES/requests ]]
 "$cli" generate 'two words' 32 > "$tmp/output"
 printf 'fp4\n%s\ngenerate\ntwo words\n32\n' "$FIXTURES" | diff -u - "$tmp/output"
 "$cli" serve | tail -2 | diff -u <(printf 'serve\n18765\n') -
@@ -120,20 +165,59 @@ cd "$pkg"
 mv bin/nosia-nano "$tmp/mock-engine"
 rm binary.sha256
 export CUDA_HOME="$tmp/cuda"
-mkdir -p "$CUDA_HOME/bin"
-ln -s /bin/true "$CUDA_HOME/bin/nvcc"
+mkdir -p "$CUDA_HOME"/{bin,lib64,include/cccl/cub/{block,device}}
+printf '%s\n' '#!/bin/bash' 'echo "release 13.0,"' > "$CUDA_HOME/bin/nvcc"
+touch "$CUDA_HOME"/lib64/lib{cudart,cublas,cublasLt}.so \
+    "$CUDA_HOME"/include/{cuda_runtime,cuda_fp4,cublas_v2,cublasLt}.h \
+    "$CUDA_HOME"/include/cccl/cub/{block/block_{scan,reduce,radix_sort},device/device_radix_sort}.cuh
+cat > "$tmp/mocks/rustc" <<'EOF'
+#!/bin/bash
+[[ ${RUSTUP_AUTO_INSTALL:-1} == 0 && $1 == --version ]] || exit 1
+echo "rustc ${RUST_TEST_VERSION:-1.100.0} (mock)"
+EOF
 cat > "$tmp/mocks/cargo" <<'EOF'
 #!/bin/bash
 set -eu
 [[ ${RUSTUP_AUTO_INSTALL:-1} == 0 ]]
+if [[ $1 == --version ]]; then echo 'cargo 1.100.0'; exit; fi
 printf '%s\n' "$@" > "$FIXTURES/build-flags"
 target=${!#}
 mkdir -p "$target/release"
 cp "$FIXTURES/../mock-engine" "$target/release/nosia-nano"
+if [[ $target == */long ]]; then sed -i 's/270336/524288/g' "$target/release/nosia-nano"; fi
 EOF
-chmod +x "$tmp/mocks/cargo"
+chmod +x "$tmp/mocks/"{cargo,rustc} "$CUDA_HOME/bin/nvcc"
+reject "${install[@]}" --check --model-dir "$FIXTURES"
+grep -q curand_kernel "$tmp/error"
+touch "$CUDA_HOME/include/curand_kernel.h"
+reject env RUST_TEST_VERSION=1.87.0 "${install[@]}" --check --model-dir "$FIXTURES"
+RUST_TEST_VERSION=1.88.0 "${install[@]}" --check --model-dir "$FIXTURES" > /dev/null
+[[ ! -e $FIXTURES/build-flags && ! -e $FIXTURES/requests ]]
 "${install[@]}" --offline --long-context --model-dir "$FIXTURES"
 grep -Fxq -- '--offline' "$FIXTURES/build-flags"
 grep -Fxq -- '--features=long-context' "$FIXTURES/build-flags"
+"${install[@]}" --update --offline > /dev/null
+grep -Fxq -- '--features=long-context' "$FIXTURES/build-flags"
+rm "$prefix/lib/nosia-nano/profile"
+reject "${install[@]}" --update --offline
+"${install[@]}" --update --offline --profile auto > /dev/null
+grep -Fxq -- '--features=long-context' "$FIXTURES/build-flags"
+"$cli" doctor | grep '512k' > /dev/null
+reject env NANO_SESSIONS=5 "$cli" doctor
+reject env NANO_SESSIONS=9 "${install[@]}" --offline --profile auto --model-dir "$FIXTURES"
+reject env MEM_KIB=10000 "${install[@]}" --offline --profile auto --model-dir "$FIXTURES"
+grep -Fxq -- '--features=long-context' "$FIXTURES/build-flags"
+MEM_KIB=$((84 * 1024 * 1024)) "${install[@]}" --offline --profile auto --model-dir "$FIXTURES" > /dev/null
+if grep -Fq -- '--features=long-context' "$FIXTURES/build-flags"; then fail 'unexpected long profile'; fi
+grep -Fxq '270k' "$prefix/lib/nosia-nano/profile"
+grep -Fxq '3' "$prefix/lib/nosia-nano/sessions"
+"${install[@]}" --update --offline > /dev/null
+grep -Fxq '3' "$prefix/lib/nosia-nano/sessions"
+NANO_SESSIONS=8 "${install[@]}" --update --offline --profile auto > /dev/null 2>"$tmp/eight.err"
+[[ ! -s $tmp/eight.err ]] || fail 'unexpected diagnostics for eight sessions'
+grep -Fxq '270k' "$prefix/lib/nosia-nano/profile"
+grep -Fxq '8' "$prefix/lib/nosia-nano/sessions"
+MEM_KIB=10000 "${install[@]}" --update --offline > /dev/null
+grep -Fxq '8' "$prefix/lib/nosia-nano/sessions"
 "${install[@]}" --uninstall
 echo "Installer checks passed."

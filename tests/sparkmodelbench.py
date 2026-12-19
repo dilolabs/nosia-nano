@@ -1010,7 +1010,10 @@ def needles(raw, plan):
 
 
 def fidelity(raw):
-    data = read(raw / "fidelity.json")
+    return validate_fidelity(read(raw / "fidelity.json"))
+
+
+def validate_fidelity(data):
     rows = repetitions(data, "chunks", 47)
     ids = canonical([r["id"] for r in rows])
     require(
@@ -1172,6 +1175,8 @@ def check_observation(snapshot, meta):
         {"gb10_fusion", "gb10_projections"},
         {"gb10_first_pair"},
         {"gb10_decode_attention"},
+        {"split_mtp"},
+        {"prefix_tail"},
     ]
     revision = meta["commit"] if meta["version"] == "Nosia Nano 8.0.0" else None
     if meta["version"].startswith("Nosia Nano 7.") or revision == PAGING_ONLY:
@@ -1182,6 +1187,10 @@ def check_observation(snapshot, meta):
         required = 2
     elif revision == JOINED_ONLY:
         required = 3
+    elif revision is not None:
+        # 8.0.0 predates split verification and the tail policy. Development
+        # builds can expose either generation of metrics on that version.
+        required = 4
     else:
         required = len(groups)
     for level, group in enumerate(groups, 1):
@@ -1200,6 +1209,11 @@ def check_observation(snapshot, meta):
         not stats.get("nosia_sparse_draft_enabled")
         or stats["nosia_constrained_mtp_enabled"],
         "sparse draft requires constrained MTP",
+    )
+    require(
+        not stats.get("nosia_prefix_tail_enabled")
+        or stats["nosia_prefix_snapshots_per_session"] == 6,
+        "tail policy requires six snapshots",
     )
 
 

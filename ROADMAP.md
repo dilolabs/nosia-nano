@@ -1,8 +1,29 @@
-# Nosia Nano roadmap to 8.0
+# Nosia Nano roadmap
 
 The target remains one DGX Spark GB10. Each milestone must keep the standard
 270,336-token and long 524,288-token profiles usable. The dates and thresholds
 for future releases depend on measurements on that hardware.
+
+## 9.0 candidate and remaining qualification
+
+The [8.0 benchmark](BENCHMARK.md#80-profile-guide) is the comparison point.
+The 9.0 candidate keeps the 270K and 512K profiles. Split MTP, the tail
+policy and the 1M build remain opt-in experiments. The numbers below are
+targets for repeatable measurements on one isolated GB10.
+
+| Priority | Candidate or check | Remaining hardware gate |
+|---|---|---|
+| Developer experience | Native preflight, automatic profile, budget, doctor, upgrade and local ARM64 images | Repeat on a clean Spark with an empty model cache before distribution |
+| 8.1 concurrency | [Split MTP verification](BENCHMARK.md#8182-experiments) in bounded groups | Check IDs and latency at widths 5–8. Target 220–240 aggregate tokens/s at eight clients and report visible output separately |
+| 8.2 prefill and cache | Six snapshots biased towards late edits, measured against adaptive reuse | Check warm/cold equivalence at 500K. Optimize cold prefill separately towards 5,800 tokens/s at 32K |
+| 8.3 agents | [Extended Chat and Responses tasks](README.md#agent-tasks) | Run on real weights, then the unchanged public protocol. Target Quality 11–12/12 and SparkIndex above 90 |
+| 8.4 fidelity | [Matched receipt comparison](tests/fidelity_compare.md) | Acquire an independent high-precision reference with the same model, tokenizer and corpus |
+| 8.5 reliability | [Read-only preflight and four-client stress](README.md#four-client-endurance) | Validate a full 24-hour trace with exclusive GPU power attribution |
+| 9.0 context | [Matched 512K/1M and multi-depth probes](BENCHMARK.md#full-model-comparison) | Qualify full-model retrieval, latency, memory, recovery and isolation before enabling 1M |
+
+Keep the 8.0 defaults until a candidate passes both correctness and performance
+checks. Compare one option at a time, retaining the exact revisions, build
+flags, driver, token IDs, cache state and raw reports for every trial.
 
 ## 7.3 — Structured generation and prefix reuse
 

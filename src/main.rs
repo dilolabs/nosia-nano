@@ -6,6 +6,7 @@ mod generation;
 #[cfg(test)]
 mod gpu_tests;
 mod grammar;
+mod images;
 #[cfg(test)]
 mod memory_probe;
 mod metrics;
@@ -13,6 +14,7 @@ mod responses;
 mod scheduler;
 mod server;
 mod tokenizer;
+mod vision;
 mod weights;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -36,12 +38,21 @@ pub const CONTEXT: usize = if cfg!(feature = "paged-context") {
 } else {
     270_336
 };
-const HELP: &str = "nosia-nano MODEL_DIR inspect | encode PROMPT | generate PROMPT [MAX_TOKENS] | batch | serve PORT";
+const HELP: &str = "nosia-nano MODEL_DIR inspect | budget [--gib] | encode PROMPT | generate PROMPT [MAX_TOKENS] | batch | serve PORT";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum PrefixPolicy {
+    #[default]
+    Adaptive,
+    Last,
+    Tail,
+}
 
 // Read the performance switches once, before allocating a model or starting workers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Tuning {
     pairs: bool,
+    split_mtp: bool,
     sparse_draft: bool,
     partial: bool,
     fast_top_k: bool,
@@ -55,7 +66,7 @@ struct Tuning {
     gb10_first_pair: bool,
     gb10_decode_attention: bool,
     parallel: bool,
-    last_only: bool,
+    prefix: PrefixPolicy,
     kv_nvfp4: bool,
     grammar_cache_mib: usize,
 }
@@ -95,6 +106,7 @@ impl Tuning {
                     .map(std::ffi::OsStr::new),
             )? >> 20,
             pairs,
+            split_mtp: flag("NANO_SPLIT_MTP")?,
             sparse_draft,
             partial: flag("NANO_PARTIAL_TOP_K")?,
             fast_top_k: flag("NANO_FAST_TOP_K")?,
@@ -108,16 +120,21 @@ impl Tuning {
             gb10_first_pair: flag("NANO_GB10_FIRST_PAIR")?,
             gb10_decode_attention: flag("NANO_GB10_DECODE_ATTENTION")?,
             parallel: flag("NANO_PARALLEL_MASKS")?,
-            last_only: match read("NANO_PREFIX_POLICY").as_deref() {
-                None | Some("adaptive") => false,
-                Some("last") => true,
-                _ => bail!("expected last or adaptive for NANO_PREFIX_POLICY"),
+            prefix: match read("NANO_PREFIX_POLICY").as_deref() {
+                None | Some("adaptive") => PrefixPolicy::Adaptive,
+                Some("last") => PrefixPolicy::Last,
+                Some("tail") => PrefixPolicy::Tail,
+                _ => bail!("expected last, adaptive or tail for NANO_PREFIX_POLICY"),
             },
         })
     }
 
     fn banks(self) -> usize {
-        if self.last_only { 2 } else { 6 }
+        if self.prefix == PrefixPolicy::Last {
+            2
+        } else {
+            6
+        }
     }
 }
 
@@ -136,6 +153,14 @@ fn server_sessions(value: Option<&str>) -> Result<usize> {
         "expected NANO_SESSIONS in {min}..={max}"
     );
     Ok(n)
+}
+
+fn configured_sessions() -> Result<usize> {
+    match env::var("NANO_SESSIONS") {
+        Ok(value) => server_sessions(Some(&value)),
+        Err(env::VarError::NotPresent) => server_sessions(None),
+        Err(e) => Err(e.into()),
+    }
 }
 
 fn validate(ids: &[u32], max: usize) -> Result<()> {
@@ -376,6 +401,27 @@ fn main() -> Result<()> {
     let mut args = env::args().skip(1);
     let dir = PathBuf::from(args.next().context(HELP)?);
     let cmd = args.next().context(HELP)?;
+    if cmd == "budget" {
+        let arg = args.next();
+        ensure!(
+            matches!(arg.as_deref(), None | Some("--gib")) && args.next().is_none(),
+            HELP
+        );
+        let sessions = configured_sessions()?;
+        let budget = engine::memory_budget(&Plan::load(&dir)?, sessions)?;
+        if arg.is_some() {
+            println!("{}", budget.required_bytes.div_ceil(1 << 30));
+        } else {
+            println!(
+                "{}",
+                json!({
+                    "context": CONTEXT, "sessions": sessions, "snapshots_per_session": flags.banks(),
+                    "experimental": cfg!(feature="paged-context"), "budget": budget
+                })
+            );
+        }
+        return Ok(());
+    }
     if cmd == "inspect" {
         let plan = Plan::load(&dir)?;
         println!(
@@ -401,11 +447,7 @@ fn main() -> Result<()> {
     if cmd == "serve" {
         let port: u16 = args.next().context(HELP)?.parse()?;
         ensure!(args.next().is_none() && port != 0, HELP);
-        let sessions = match env::var("NANO_SESSIONS") {
-            Ok(value) => server_sessions(Some(&value))?,
-            Err(env::VarError::NotPresent) => server_sessions(None)?,
-            Err(e) => return Err(e.into()),
-        };
+        let sessions = configured_sessions()?;
         let access = access::Access::from_env()?;
         // Check the full long-context budget at startup even for lazy VMM mappings.
         let reserved = if cfg!(feature = "long-context") || cfg!(feature = "paged-context") {
@@ -559,7 +601,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "paged-context")]
     #[ignore = "set NANO_TEST_DIR to the local checkpoint"]
     fn model_budget_includes_physical_pages_and_margin() -> Result<()> {
         let Some(dir) = env::var_os("NANO_TEST_DIR") else {
@@ -567,10 +608,11 @@ mod tests {
         };
         let plan = Plan::load(&PathBuf::from(dir))?;
         let budget = |sessions| engine::memory_budget(&plan, sessions);
-        assert!(budget(0).is_err() && budget(3).is_err());
+        let max = server_sessions(None)?;
+        assert!(budget(0).is_err() && budget(max + 1).is_err());
         let one = budget(1)?;
         let two = budget(2)?;
-        let expected = engine::kv_cache_bytes(1 << 20, tuning().kv_nvfp4) as u64;
+        let expected = engine::kv_cache_bytes(CONTEXT, tuning().kv_nvfp4) as u64;
         assert_eq!(one.cache_bytes, expected);
         assert_eq!(two.cache_bytes, 2 * one.cache_bytes);
         assert_eq!(
@@ -583,6 +625,23 @@ mod tests {
             two.cache_bytes + two.session_bytes + two.margin_bytes + two.fixed_bytes
         );
         assert!(two.required_bytes < 120 << 30);
+        for n in 1..=max {
+            let actual = budget(n)?;
+            let estimate = 72
+                + n * if cfg!(feature = "paged-context") {
+                    12
+                } else if cfg!(feature = "long-context") {
+                    7
+                } else {
+                    4
+                };
+            assert!(
+                actual.required_bytes <= (estimate as u64) << 30,
+                "profile estimate {estimate} GiB undercounts {} bytes",
+                actual.required_bytes
+            );
+        }
+        #[cfg(feature = "paged-context")]
         assert_eq!(engine::paged_bytes(), 0);
         Ok(())
     }
@@ -790,13 +849,15 @@ mod tests {
                 .to_owned(),
             )
         })?;
-        assert!(all.partial && all.parallel && all.pairs && all.last_only && all.fast_top_k);
+        assert!(all.partial && all.parallel && all.pairs && all.fast_top_k);
+        assert_eq!(all.prefix, PrefixPolicy::Last);
         assert!(all.fused_prefill);
         assert!(all.native_expert);
         assert!(all.kv_nvfp4);
         assert!(all.sparse_draft && !tuning().sparse_draft);
         assert!(Tuning::parse(|k| (k == "NANO_SPARSE_DRAFT").then(|| "1".into())).is_err());
         assert!(Tuning::parse(|k| (k == "NANO_SPARSE_DRAFT").then(|| "2".into())).is_err());
+        assert!(Tuning::parse(|k| (k == "NANO_SPLIT_MTP").then(|| "2".into())).is_err());
         assert!(!tuning().native_expert);
         assert!(Tuning::parse(|k| (k == "NANO_NATIVE_EXPERT").then(|| "2".into())).is_err());
         assert!(!tuning().fused_prefill);

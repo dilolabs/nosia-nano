@@ -28,6 +28,7 @@ MODEL = "mistralai/NemoChonk-Nano-95B-A7B-Preview"
 SETTINGS = {"model": MODEL, "temperature": 0, "seed": 7, "stream": True}
 ROUTES = {"chat": "/chat/completions", "responses": "/responses"}
 TASKS = ("lookup", "invoice", "recovery")
+EXTENDED_TASKS = TASKS + ("redact", "settlement")
 LIMIT = 128
 CUT = 8
 TIMEOUT = 90
@@ -330,6 +331,26 @@ def scenario(task, case):
             "total_cents": case["unit_cents"] * case["quantity"],
         }
         steps = ["lookup", "quote"]
+    elif task == "redact":
+        prompt += (
+            "Return JSON with document. Replace both occurrences of the tracking "
+            "code in the returned document with [MASK]. Preserve every other "
+            "character, including tabs, spaces and original line endings."
+        )
+        code = case["tracking"]
+        doc = f"Ref: {code}\r\n  SKU\t{case['sku']}  \nCopy: {code}\n"
+        tools["lookup"][1]["document"] = doc
+        expected = {"document": doc.replace(code, "[MASK]")}
+        steps = ["lookup"]
+    elif task == "settlement":
+        prompt += (
+            "An earlier settlement timed out. Use status with the returned "
+            "tracking code to reconcile it. Do not retry the operation. "
+            "Return JSON with the confirmed settled_cents as an integer."
+        )
+        expected = {"settled_cents": case["quantity"] * 1000}
+        tools["status"] = (fields("tracking"), {"state": "confirmed", **expected})
+        steps = ["lookup", "status"]
     elif task == "recovery":
         prompt += "Return JSON with just the resulting sku and quantity."
         expected = fields("sku", "quantity")
@@ -548,12 +569,12 @@ def summarize(rows):
     }
 
 
-def run_suite(repeats, send):
+def run_suite(repeats, send, *, extended=False):
     started = timestamp()
     rows = []
     tasks = {}
     for api in ROUTES:
-        for task in TASKS:
+        for task in EXTENDED_TASKS if extended else TASKS:
             runs = [evaluate(api, task, challenge(), send) for _ in range(repeats)]
             tasks[f"{api}.{task}"] = summarize(runs)
             rows.extend(runs)
@@ -568,9 +589,9 @@ def run_suite(repeats, send):
     }
 
 
-def save(path, repeats, send):
+def save(path, repeats, send, *, extended=False):
     with path.open("x", encoding="utf-8") as file:
-        report = run_suite(repeats, send)
+        report = run_suite(repeats, send, extended=extended)
         json.dump(report, file, indent=2, allow_nan=False)
         file.write("\n")
     return report
@@ -589,7 +610,7 @@ def matching_json(turn, expected):
     return None
 
 
-def validate(report, *, verify_payloads=False):
+def validate(report, *, verify_payloads=False, extended=False):
     """Rebuild a successful receipt without reading credentials or running tools.
 
     Compare length and digest to the closed tool table. Legal alternative
@@ -620,13 +641,14 @@ def validate(report, *, verify_payloads=False):
     repeats = report["repeats"]
     require(type(repeats) is int and 1 <= repeats <= 10)
     rows = report["results"]
-    require(isinstance(rows, list) and len(rows) == len(TASKS) * len(ROUTES) * repeats)
+    tasks = EXTENDED_TASKS if extended else TASKS
+    require(isinstance(rows, list) and len(rows) == len(tasks) * len(ROUTES) * repeats)
     last = stamp(report["started_at"])
     orders = set()
     groups = {}
     matched = total = 0
     for api in ROUTES:
-        for task in TASKS:
+        for task in tasks:
             i = len(groups) * repeats
             batch = rows[i : i + repeats]
             for row in batch:
@@ -658,10 +680,13 @@ def validate(report, *, verify_payloads=False):
                 turns = row["requests"]
                 require(
                     isinstance(turns, list)
-                    and len(turns) == (2 if task == "lookup" else 3)
+                    and len(turns) == (2 if task in ("lookup", "redact") else 3)
                 )
                 lookup = turns[1 if task == "recovery" else 0]["result"]
-                require(lookup.keys() == {"sku", "tracking", "quantity"})
+                fields = {"sku", "tracking", "quantity"}
+                if task == "redact":
+                    fields.add("document")
+                require(lookup.keys() == fields)
                 require(
                     re.fullmatch(r"S-[0-9a-f]{8}", lookup["sku"])
                     and re.fullmatch(r"TR-[0-9a-f]{12}", lookup["tracking"])
@@ -706,6 +731,7 @@ def validate(report, *, verify_payloads=False):
                         require(t.get("name") == ("lookup" if cut else phase))
                         if not cut:
                             fields.add("result")
+                            equal(t.get("result"), tools[phase][1])
                     require(t.keys() == fields and t["phase"] == phase)
                     require(last <= (last := stamp(t["started_at"])))
                     require(
@@ -976,6 +1002,43 @@ class Offline(unittest.TestCase):
                     "S-456" if i == 1 else "Q-782",
                     result["content" if chat else "output"],
                 )
+
+    def test_exact_document_and_settlement(self):
+        for api in ROUTES:
+            doc = "Ref: [MASK]\r\n  SKU\tS-456  \nCopy: [MASK]\n"
+            for value, failure in (
+                (doc, None),
+                (doc.strip(), "wrong_answer"),
+                (doc.replace("\r\n", "\n"), "wrong_answer"),
+            ):
+                row, _ = self.run_script(
+                    api,
+                    "redact",
+                    fixture(api, self.lookup, "lookup"),
+                    fixture(api, json.dumps({"document": value})),
+                )
+                self.assertEqual(row["failure"], failure)
+            for amount, failure in (
+                (3000, None),
+                ("3,000", "invalid_answer_schema"),
+                (3001, "wrong_answer"),
+            ):
+                row, _ = self.run_script(
+                    api,
+                    "settlement",
+                    fixture(api, self.lookup, "lookup"),
+                    fixture(api, self.answer, "status"),
+                    fixture(api, json.dumps({"settled_cents": amount})),
+                )
+                self.assertEqual(row["failure"], failure)
+            row, _ = self.run_script(
+                api,
+                "settlement",
+                fixture(api, self.lookup, "lookup"),
+                fixture(api, self.lookup, "lookup"),
+            )
+            self.assertEqual(row["failure"], "wrong_tool")
+            self.assertNotIn("result", row["requests"][-1])
 
     def test_recovery_discards_cut_without_execution(self):
         for api in ("chat", "responses"):
@@ -1254,14 +1317,13 @@ class Offline(unittest.TestCase):
             row, _ = self.run_script(api, "lookup", call, answer)
             self.assertEqual(row["failure"], "duplicate_response_id")
 
-    def test_offline_review_rebuilds_all_six_tasks(self):
-        from copy import deepcopy
-
-        cases = [challenge() for _ in range(6)]
+    def offline_report(self, extended=False):
+        tasks = EXTENDED_TASKS if extended else TASKS
+        cases = [challenge() for _ in range(len(ROUTES) * len(tasks))]
         challenges = iter(cases)
         streams = []
         for api in ROUTES:
-            for task in TASKS:
+            for task in tasks:
                 case = next(challenges)
                 _, tools, phases, answer = scenario(task, case)
                 for phase in phases:
@@ -1278,7 +1340,28 @@ class Offline(unittest.TestCase):
                         )
                     streams.append(sse(frames))
         with patch.dict(globals(), challenge=Mock(side_effect=cases)):
-            report = run_suite(1, Mock(side_effect=streams))
+            return run_suite(1, Mock(side_effect=streams), extended=extended)
+
+    def test_extended_review_rebuilds_documents_and_confirmations(self):
+        report = self.offline_report(extended=True)
+        self.assertEqual(
+            validate(report, extended=True, verify_payloads=True), (26, 26)
+        )
+        with self.assertRaises(Failure):
+            validate(report)
+        for task, index, field in (
+            ("redact", 0, "document"),
+            ("settlement", 1, "settled_cents"),
+        ):
+            row = next(r for r in report["results"] if r["task"] == task)
+            with patch.dict(row["requests"][index]["result"], {field: "changed"}):
+                with self.assertRaises(Failure):
+                    validate(report, extended=True)
+
+    def test_offline_review_rebuilds_all_six_tasks(self):
+        from copy import deepcopy
+
+        report = self.offline_report()
         self.assertEqual(report["summary"]["successes"], 6)
         self.assertEqual(validate(report), (16, 16))
         # A digest with valid syntax can still contradict the known answer.
@@ -1422,6 +1505,11 @@ def main():
     )
     mode.add_argument("--live", action="store_true", help="send requests to local Nano")
     parser.add_argument(
+        "--extended",
+        action="store_true",
+        help="include exact redaction and settlement checks for --live or --validate",
+    )
+    parser.add_argument(
         "--verify-payloads",
         action="store_true",
         help="require every digest to match a known JSON serialization with --validate",
@@ -1433,6 +1521,8 @@ def main():
         "--repeats", type=int, help="attempts per API/task (1..10, default 1)"
     )
     args = parser.parse_args()
+    if args.extended and args.self_test:
+        parser.error("--self-test already includes the extended suite")
     if args.verify_payloads and not args.validate:
         parser.error("--verify-payloads requires --validate")
     if not args.live and (args.output or args.repeats is not None):
@@ -1445,7 +1535,9 @@ def main():
                 raw = stream.read(2**20 + 1)
             require(len(raw) <= 2**20)
             report = decode(raw)
-            matched, total = validate(report, verify_payloads=args.verify_payloads)
+            matched, total = validate(
+                report, verify_payloads=args.verify_payloads, extended=args.extended
+            )
         except Failure as error:
             if str(error) == "unverified_payload":
                 parser.error(
@@ -1470,7 +1562,7 @@ def main():
     if not args.output or not 1 <= args.repeats <= 10:
         parser.error("provide a new --output path and 1..10 repeats")
     try:
-        report = save(args.output, args.repeats, live_sender())
+        report = save(args.output, args.repeats, live_sender(), extended=args.extended)
     except FileExistsError:
         parser.error("output already exists")
     except (ValueError, OSError) as exc:

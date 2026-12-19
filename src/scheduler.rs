@@ -43,8 +43,25 @@ pub(crate) fn prefill_boundary(start: usize, length: usize, join: bool, scores: 
 const DECODE_STEPS: usize = 2;
 const OUTPUT_CAPACITY: usize = 64;
 
+// One handle per choice. Dropping the client can release the backing pixels
+// even while the job remains in a full FIFO. The handle still marks the
+// prefix as uncacheable after the engine takes the pixels for projection.
+#[derive(Clone)]
+pub struct Attachments(Arc<Mutex<Option<Arc<[crate::images::Image]>>>>);
+
+impl Attachments {
+    pub fn new(images: Arc<[crate::images::Image]>) -> Self {
+        Self(Arc::new(Mutex::new(Some(images))))
+    }
+
+    fn take(&self) -> Option<Arc<[crate::images::Image]>> {
+        self.0.lock().unwrap().take()
+    }
+}
+
 pub struct Prompt {
     pub ids: Arc<[u32]>,
+    pub images: Option<Attachments>,
     pub cache_salt: Option<Arc<str>>,
     // Supplied only by the authenticated queue, never by the request body.
     pub client: Option<String>,
@@ -52,7 +69,11 @@ pub struct Prompt {
 
 impl Prompt {
     fn hit(&self, next: &Request, checkpoints: &Checkpoints) -> usize {
-        if next.score
+        // Token IDs encode image geometry, not content. This also covers
+        // active source slots and raw completion IDs equal to image markers.
+        if self.images.is_some()
+            || next.prompt.images.is_some()
+            || next.score
             || self.client != next.prompt.client
             || self.cache_salt != next.prompt.cache_salt
         {
@@ -97,6 +118,7 @@ const OVERFLOW: u8 = 3;
 
 struct ChoiceState {
     signal: AtomicU8,
+    images: Option<Attachments>,
     // Either cancellation or admission takes the pending reservation, once.
     queued: Mutex<Option<Permit>>,
 }
@@ -147,6 +169,9 @@ impl Drop for Output {
                 Ordering::Relaxed,
             );
             state.queued.lock().unwrap().take();
+            if let Some(images) = &state.images {
+                images.take();
+            }
         }
     }
 }
@@ -456,6 +481,7 @@ impl Queue {
             request.prompt.client.clone_from(&self.client.id);
             let state = Arc::new(ChoiceState {
                 signal: AtomicU8::new(OPEN),
+                images: request.prompt.images.clone(),
                 queued: Mutex::new(permit),
             });
             states.push(state.clone());
@@ -481,6 +507,7 @@ impl Queue {
 
 struct Active {
     job: Job,
+    visual: Option<crate::vision::Projected>,
     source: usize,
     cached: usize,
     start: usize,
@@ -496,6 +523,16 @@ impl Active {
 
     fn remaining(&self) -> usize {
         self.job.request.limit - self.generated
+    }
+
+    fn allows_pair(&self, constrained: bool) -> bool {
+        self.remaining() >= 2
+            && self
+                .job
+                .request
+                .generation
+                .as_ref()
+                .is_none_or(|state| constrained && state.can_pair())
     }
 
     // On the reference path a constrained row has one target. Its mask is advanced only
@@ -623,9 +660,20 @@ impl Model for Engine {
         if active.resume() && active.source != slot {
             self.clone_prefix(active.source, slot, active.cached, req.prompt.ids.len())?;
         }
-        self.prefill_segment(
+        if active.start == 0
+            && let Some(input) = &req.prompt.images
+        {
+            let images = input
+                .take()
+                .ok_or_else(|| anyhow!("cancelled image request"))?;
+            active.visual = Some(
+                self.encoder()
+                    .project(&images, &req.prompt.ids, || active.job.cancelled())?,
+            );
+        }
+        self.prefill_input(
             slot,
-            &req.prompt.ids,
+            (&req.prompt.ids, active.visual.as_ref()),
             req.generation
                 .as_deref()
                 .map_or(req.decoding, |g| g.target(req.decoding)),
@@ -828,6 +876,7 @@ impl Scheduler {
         self.slots[slot].cache = None;
         self.slots[slot].active = Some(Active {
             job,
+            visual: None,
             source,
             cached,
             start: cached,
@@ -852,7 +901,10 @@ impl Scheduler {
         }
         // The first generated token proves prefill has completed. Do not
         // publish a partial snapshot, even when resuming an existing prompt.
-        if a.last.is_some() && !matches!(a.job.ticket.outcome, Outcome::Error) {
+        if a.job.request.prompt.images.is_none()
+            && a.last.is_some()
+            && !matches!(a.job.ticket.outcome, Outcome::Error)
+        {
             s.cache = Some(a.job.request.prompt);
         }
         self.clock += 1;
@@ -900,6 +952,7 @@ impl Scheduler {
                 "inconsistent prefill progress"
             );
             if first.is_some() {
+                a.visual = None;
                 ensure!(
                     a.scores.iter().all(|s| s.is_finite() && *s <= 0.00001),
                     "invalid prompt log probability"
@@ -919,6 +972,7 @@ impl Scheduler {
         match result {
             Ok(None) => a.start = end,
             Ok(Some(id)) => self.deliver(model, slot, 0, vec![id]),
+            Err(_) if a.job.cancelled() => self.release(slot),
             Err(error) => self.fail(slot, &error),
         }
     }
@@ -943,15 +997,10 @@ impl Scheduler {
         let mut grammar = false;
         for &slot in slots {
             let a = self.slots[slot].active.as_ref().unwrap();
-            if a.remaining() < 2 {
+            if !a.allows_pair(true) {
                 return false;
             }
-            if let Some(state) = &a.job.request.generation {
-                if !state.can_pair() {
-                    return false;
-                }
-                grammar = true;
-            }
+            grammar |= a.job.request.generation.is_some();
         }
         grammar
     }
@@ -1087,34 +1136,57 @@ impl Scheduler {
 
     fn decode(&mut self, model: &mut impl Model) {
         self.prepare_masks();
-        let mut slots = Vec::with_capacity(SLOTS);
-        let mut tokens = Vec::with_capacity(SLOTS);
-        let mut remaining = Vec::with_capacity(SLOTS);
+        let mut singles = [0; SLOTS];
+        let mut eligible = [0; SLOTS];
+        let (mut n, mut m) = (0, 0);
         for (i, s) in self.slots.iter().enumerate() {
-            if let Some(a) = &s.active
-                && let Some(id) = a.last
-            {
-                slots.push(i);
-                tokens.push(id);
-                // nc_decode only verifies pairs when every row can advance
-                // twice. A dynamic row needs a fresh mask after each token.
-                remaining.push(if a.job.request.generation.is_some() {
-                    1
-                } else {
-                    a.remaining()
-                });
+            let Some(a) = s.active.as_ref().filter(|a| a.last.is_some()) else {
+                continue;
+            };
+            if self.tuning.split_mtp && a.allows_pair(self.tuning.pairs) {
+                eligible[m] = i;
+                m += 1;
+            } else {
+                singles[n] = i;
+                n += 1;
             }
         }
-        if slots.is_empty() {
-            return;
+        if n > 0 {
+            self.decode_group(model, &singles[..n]);
         }
+        // The verifier stores two rows per slot in eight rows of scratch.
+        // Balance 5–8 slots as 3+2 through 4+4. Finish mask selection and
+        // commit each group before the next graph can reuse the logits.
+        if m > 0 {
+            let width = if m > SLOTS / 2 { m.div_ceil(2) } else { m };
+            for group in eligible[..m].chunks(width) {
+                self.decode_group(model, group);
+            }
+        }
+    }
+
+    fn decode_group(&mut self, model: &mut impl Model, slots: &[usize]) {
+        let mut tokens = [0; SLOTS];
+        let mut remaining = [0; SLOTS];
+        for (row, &slot) in slots.iter().enumerate() {
+            let a = self.slots[slot].active.as_ref().unwrap();
+            tokens[row] = a.last.unwrap();
+            // A dynamic row needs a fresh mask after each token.
+            remaining[row] = if a.job.request.generation.is_some() {
+                1
+            } else {
+                a.remaining()
+            };
+        }
+        let tokens = &tokens[..slots.len()];
+        let remaining = &mut remaining[..slots.len()];
         #[cfg(test)]
         {
             self.continued_correction |= slots.iter().any(|&i| self.corrections[i]);
         }
-        if self.can_pair(&slots) {
-            if let Err(e) = self.pairs(model, &slots, &tokens) {
-                for slot in slots {
+        if self.can_pair(slots) {
+            if let Err(e) = self.pairs(model, slots, tokens) {
+                for &slot in slots {
                     self.fail(slot, &e);
                 }
             }
@@ -1124,7 +1196,7 @@ impl Scheduler {
             remaining.fill(1);
         }
         let result = model
-            .decode(&slots, &tokens, &remaining)
+            .decode(slots, tokens, remaining)
             .and_then(|(batch, proposed)| {
                 ensure!(batch.len() == slots.len(), "wrong decode batch size");
                 let accepted = batch.iter().map(|ids| ids.len().saturating_sub(1)).sum();
@@ -1134,12 +1206,12 @@ impl Scheduler {
             });
         match result {
             Err(error) => {
-                for slot in slots {
+                for &slot in slots {
                     self.fail(slot, &error);
                 }
             }
             Ok(batch) => {
-                for (row, (slot, ids)) in slots.into_iter().zip(batch).enumerate() {
+                for (row, (&slot, ids)) in slots.iter().zip(batch).enumerate() {
                     let a = self.slots[slot].active.as_mut().unwrap();
                     if ids.is_empty() || ids.len() > a.remaining().min(VERIFY) {
                         self.fail(slot, &anyhow!("wrong decode token count"));
@@ -1151,7 +1223,7 @@ impl Scheduler {
         }
     }
 
-    // One engine call per step. Only one long prefill is in progress, so a
+    // One prefill block or one round of decoding. Only one long prefill is in progress, so a
     // backlog of long prompts cannot reserve all idle slots ahead of arrivals.
     fn step(&mut self, model: &mut impl Model, incoming: &Incoming) -> bool {
         let mut partial = None;
@@ -1279,6 +1351,7 @@ mod gpu_tests {
         Ok(Request {
             prompt: Prompt {
                 ids: ids.into(),
+                images: None,
                 cache_salt: Some(format!("test{i}").into()),
                 client: None,
             },
@@ -1297,10 +1370,30 @@ mod gpu_tests {
         temp: f64,
         cache: bool,
     ) -> Result<(Vec<Vec<u32>>, usize, usize)> {
+        let result = run_batch(s, engine, n, cache, |i| case(tok, i % 4, temp))?;
+        for (i, row) in result.0.iter().enumerate() {
+            if i % 4 != 2 {
+                assert_eq!(row.last(), Some(&EOS), "truncated request {i}: {row:?}");
+            }
+            if i % 4 == 1 {
+                assert_eq!(row[0], crate::chat::TOOL_CALL);
+            }
+        }
+        Ok(result)
+    }
+
+    fn run_batch(
+        s: &mut Scheduler,
+        model: &mut impl Model,
+        n: usize,
+        cache: bool,
+        request: impl Fn(usize) -> Result<Request>,
+    ) -> Result<(Vec<Vec<u32>>, usize, usize)> {
         let (q, rx) = queue_for(s.slots.len());
         let mut outputs = Vec::new();
         for i in 0..n {
-            let req = case(tok, i, temp)?;
+            let mut req = request(i)?;
+            req.prompt.cache_salt = Some(format!("test{i}").into());
             let len = req.prompt.ids.len();
             outputs.push((q.submit(req)?, len));
         }
@@ -1308,27 +1401,17 @@ mod gpu_tests {
         drop(q);
         let mut ids = vec![vec![]; n];
         let mut done = vec![false; n];
-        while s.step(engine, &rx) {
+        while s.step(model, &rx) {
             for (i, (output, len)) in outputs.iter().enumerate() {
                 for chunk in output.rx.try_iter() {
                     let chunk = chunk?;
-                    if cache {
-                        assert_eq!(chunk.cached_tokens, *len);
-                    }
+                    assert_eq!(chunk.cached_tokens, if cache { *len } else { 0 });
                     ids[i].extend(chunk.ids);
                     done[i] = chunk.finished;
                 }
             }
         }
         assert!(done.iter().all(|v| *v));
-        for (i, row) in ids.iter().enumerate() {
-            if i != 2 {
-                assert_eq!(row.last(), Some(&EOS), "truncated request {i}: {row:?}");
-            }
-            if i == 1 {
-                assert_eq!(row[0], crate::chat::TOOL_CALL);
-            }
-        }
         let counters = metrics.render();
         let value = |k: &str| {
             counters
@@ -1345,6 +1428,98 @@ mod gpu_tests {
             value("vllm:spec_decode_num_draft_tokens_total "),
             value("vllm:spec_decode_num_accepted_tokens_total "),
         ))
+    }
+
+    // Keep every row active for the whole unsplit reference. This exercises
+    // ordinary nc_decode at full width without grammar or sparse verification.
+    pub(super) fn check_plain_split(
+        model: &mut impl Model,
+        tok: &Tekken,
+        n: usize,
+        temp: f64,
+    ) -> Result<()> {
+        let request = |i: usize| {
+            let mut decoding = Decoding::new(Some(temp), Some(71 + i as i64), Some(40), Some(0.9))?;
+            decoding.min_tokens = 64;
+            Ok(Request {
+                prompt: Prompt {
+                    images: None,
+                    ids: tok
+                        .chat(&format!("Explain how to sort {i} records by date."))?
+                        .into(),
+                    cache_salt: None,
+                    client: None,
+                },
+                decoding,
+                generation: None,
+                limit: 64,
+                score: false,
+            })
+        };
+        let mut reference = None;
+        for split_mtp in [false, true] {
+            let mut s = Scheduler::new(n);
+            s.tuning = crate::Tuning {
+                split_mtp,
+                ..Default::default()
+            };
+            for cached in [false, true] {
+                let (ids, proposed, accepted) = run_batch(&mut s, model, n, cached, request)?;
+                assert!(ids.iter().all(|row| row.len() == 64 && !row.contains(&EOS)));
+                if split_mtp {
+                    assert!(proposed >= n);
+                } else {
+                    assert_eq!(proposed, 0);
+                }
+                assert!(accepted <= proposed);
+                if let Some(expected) = &reference {
+                    assert_eq!(
+                        &ids, expected,
+                        "plain split={split_mtp} width={n} T={temp} cached={cached}"
+                    );
+                } else {
+                    reference = Some(ids);
+                }
+                eprintln!(
+                    "plain split={split_mtp} width={n} T={temp} cached={cached}: {accepted}/{proposed} accepted"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(not(any(feature = "long-context", feature = "paged-context")))]
+    #[ignore = "requires exclusive GB10 access; loads the entire model"]
+    fn split_mtp_ids_match_reference() -> Result<()> {
+        ensure!(
+            env::var("NANO_ISOLATED_GPU").as_deref() == Ok("1"),
+            "require isolated GPU"
+        );
+        let dir = PathBuf::from(env::var_os("NANO_TEST_DIR").unwrap());
+        let tok = Tekken::load(&dir.join("tekken.json"))?;
+        let mut engine = Engine::load_reserved(&Plan::load(&dir)?, SLOTS)?;
+        for n in 5..=SLOTS {
+            for temp in [0., 0.7] {
+                check_plain_split(&mut engine, &tok, n, temp)?;
+                let mut s = Scheduler::new(n);
+                let (reference, _, _) = run_cases(&mut s, &mut engine, &tok, n, temp, false)?;
+                let mut trial = Scheduler::new(n);
+                trial.tuning.split_mtp = true;
+                trial.tuning.pairs = true;
+                trial.tuning.sparse_draft = true;
+                for cached in [false, true] {
+                    let (ids, proposed, accepted) =
+                        run_cases(&mut trial, &mut engine, &tok, n, temp, cached)?;
+                    assert_eq!(ids, reference, "split width {n} T={temp} cached={cached}");
+                    assert!(proposed > 0 && accepted <= proposed);
+                    eprintln!(
+                        "split width {n} T={temp} cached={cached}: {accepted}/{proposed} accepted"
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]
@@ -1545,6 +1720,7 @@ mod tests {
     fn prompt(ids: Vec<u32>, salt: Option<&str>) -> Prompt {
         Prompt {
             ids: ids.into(),
+            images: None,
             cache_salt: salt.map(Arc::from),
             client: None,
         }
@@ -1802,6 +1978,60 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_image_releases_pixels_before_admission() -> Result<()> {
+        let (q, _rx) = queue_for(1);
+        let mut r = request(10, 2, 1);
+        let mut images = vec![];
+        crate::images::append(&crate::images::fixture(20, 20), &mut vec![], &mut images)?;
+        let images: Arc<[_]> = images.into();
+        let pixels = Arc::downgrade(&images);
+        r.prompt.images = Some(Attachments::new(images));
+        let stream = q.submit(r)?;
+        assert!(pixels.upgrade().is_some());
+        drop(stream);
+        assert!(pixels.upgrade().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn image_prefixes_never_match_marker_ids() -> Result<()> {
+        let (q, rx) = queue_for(4);
+        let a = q.for_client(client("a", false));
+        let b = q.for_client(client("b", false));
+        let submit = |q: &Queue, visual: bool, limit| {
+            let mut r = request(10, 2, limit);
+            let mut ids = vec![];
+            let mut images = vec![];
+            crate::images::append(&crate::images::fixture(20, 20), &mut ids, &mut images)?;
+            r.prompt.ids = ids.into();
+            if visual {
+                r.prompt.images = Some(Attachments::new(images.into()));
+            }
+            q.submit(r)
+        };
+        let mut s = Scheduler::new(4);
+        let mut model = Mock::default();
+        let owner = submit(&a, true, 8)?;
+        s.step(&mut model, &rx);
+        assert_eq!(owner.rx.try_recv()??.cached_tokens, 0);
+        for (client, visual) in [(&a, true), (&b, true), (&a, false), (&a, true)] {
+            let next = submit(client, visual, 1)?;
+            s.step(&mut model, &rx);
+            assert_eq!(next.rx.try_recv()??.cached_tokens, 0);
+        }
+        drop(owner);
+        drop((q, a, b));
+        s.step(&mut model, &rx);
+        assert!(model.copies.is_empty());
+        assert!(
+            s.slots
+                .iter()
+                .all(|slot| slot.cache.as_ref().is_none_or(|p| p.images.is_none()))
+        );
+        Ok(())
+    }
+
+    #[test]
     fn active_and_idle_prefix_hits_require_client_and_salt() -> Result<()> {
         let (q, rx) = queue_for(4);
         let a = q.for_client(client("a", false));
@@ -1898,8 +2128,7 @@ mod tests {
             drafts: &[SparseDraft],
         ) -> Result<Vec<Staged>> {
             self.draft_counts = drafts.iter().map(|d| d.count).collect();
-            assert_eq!(self.staged.len(), slots.len());
-            Ok(std::mem::take(&mut self.staged))
+            Ok(self.staged.drain(..slots.len()).collect())
         }
         fn commit(&mut self, _: &[usize], counts: &[i32]) -> Result<()> {
             self.committed = counts.to_vec();
@@ -1949,15 +2178,17 @@ mod tests {
         ) -> Result<(Vec<Vec<u32>>, usize)> {
             self.batches.push(slots.to_vec());
             ensure!(!self.fail_decode, "decode failed");
-            let proposed = remaining.iter().map(|&n| n.min(VERIFY) - 1).sum();
-            Ok((
-                tokens
-                    .iter()
-                    .zip(remaining)
-                    .map(|(&id, &n)| vec![id; n.min(VERIFY)])
-                    .collect(),
-                proposed,
-            ))
+            // Mirror nc_decode with all proposals accepted. Only a singleton
+            // can use the full verifier; paired rows share SLOTS scratch rows.
+            let width = if slots.len() == 1 {
+                remaining[0].min(VERIFY)
+            } else if slots.len() <= SLOTS / 2 && remaining.iter().all(|&n| n >= 2) {
+                2
+            } else {
+                1
+            };
+            let proposed = slots.len() * (width - 1);
+            Ok((tokens.iter().map(|&id| vec![id; width]).collect(), proposed))
         }
     }
 
@@ -2235,6 +2466,170 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "set TEKKEN_JSON"]
+    fn split_mtp_restarts_mask_indices_after_each_commit() -> Result<()> {
+        let tok = crate::tokenizer::Tekken::load(std::path::Path::new(
+            &std::env::var_os("TEKKEN_JSON").unwrap(),
+        ))?;
+        let mut s = Scheduler::default();
+        s.tuning.pairs = true;
+        s.tuning.split_mtp = true;
+        let mut model = Mock::default();
+        let (q, rx) = queue();
+        let mut clients = Vec::new();
+        for i in 0..SLOTS {
+            let mut req = super::gpu_tests::case(&tok, 0, 0.7)?;
+            req.prompt = prompt(vec![1200 + i as u32], None);
+            clients.push(q.submit(req)?);
+            s.step(&mut model, &rx);
+            let first = 1300 + i as i32;
+            model.staged.push(Staged {
+                first,
+                second: first + 100,
+                proposal: first as u32 + 1 + 2 * (i as u32 % 4),
+                sparse: 0,
+            });
+        }
+        s.step(&mut model, &rx);
+        assert!(model.batches.is_empty() && model.staged.is_empty());
+        for (i, c) in clients.iter().enumerate() {
+            let start = 1301 + i as u32 + 2 * (i as u32 % 4);
+            assert_eq!(c.rx.try_iter().last().unwrap()?.ids, [start, start + 101]);
+        }
+        assert!(
+            q.metrics
+                .render()
+                .contains("vllm:spec_decode_num_accepted_tokens_total 8\n")
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "set TEKKEN_JSON to exercise the unconstrained GPU comparison offline"]
+    fn plain_split_probe_exercises_both_cuda_batch_shapes() -> Result<()> {
+        let tok = crate::tokenizer::Tekken::load(std::path::Path::new(
+            &std::env::var_os("TEKKEN_JSON").unwrap(),
+        ))?;
+        for n in 5..=SLOTS {
+            let mut model = Mock::default();
+            super::gpu_tests::check_plain_split(&mut model, &tok, n, 0.7)?;
+            // 64 tokens including prefill. The mock always accepts a
+            // proposal, so each split trial ends with a one-token tail.
+            let slots = (0..n).collect::<Vec<_>>();
+            let (left, right) = slots.split_at(n.div_ceil(2));
+            let mut rounds = model.batches.iter().map(Vec::as_slice);
+            for _ in 0..2 {
+                for _ in 0..63 {
+                    assert_eq!(rounds.next(), Some(slots.as_slice()));
+                }
+            }
+            for _ in 0..2 {
+                for _ in 0..31 {
+                    assert_eq!(rounds.next(), Some(left));
+                    assert_eq!(rounds.next(), Some(right));
+                }
+                assert_eq!(rounds.next(), Some(slots.as_slice()));
+            }
+            assert_eq!(rounds.next(), None);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn split_mtp_balances_wide_batches_and_preserves_token_order() -> Result<()> {
+        for n in 5..=SLOTS {
+            for enabled in [false, true] {
+                let (q, rx) = queue();
+                let mut s = Scheduler::default();
+                let mut model = Mock::default();
+                if enabled {
+                    s.tuning =
+                        crate::Tuning::parse(|k| (k == "NANO_SPLIT_MTP").then(|| "1".into()))?;
+                }
+                let mut clients = Vec::new();
+                for i in 0..n {
+                    clients.push(q.submit(request(77 + i as u32, 1, 3))?);
+                    s.step(&mut model, &rx);
+                }
+                s.step(&mut model, &rx);
+                let slots: Vec<_> = (0..n).collect();
+                if enabled {
+                    let (left, right) = slots.split_at(n.div_ceil(2));
+                    assert_eq!(model.batches, [left, right]);
+                } else {
+                    // Above CUDA's pair limit the unsplit batch advances by
+                    // one token per slot and needs another decode round.
+                    assert_eq!(model.batches, [slots.as_slice()]);
+                    assert!(
+                        s.slots[..n].iter().all(|slot| {
+                            slot.active.as_ref().is_some_and(|a| a.remaining() == 1)
+                        })
+                    );
+                    s.step(&mut model, &rx);
+                    assert_eq!(model.batches, [slots.as_slice(), slots.as_slice()]);
+                }
+                let expected = if enabled { n } else { 0 };
+                let metrics = q.metrics.render();
+                for counter in ["draft", "accepted"] {
+                    assert!(metrics.contains(&format!(
+                        "vllm:spec_decode_num_{counter}_tokens_total {expected}\n"
+                    )));
+                }
+                for (i, client) in clients.iter().enumerate() {
+                    let ids = client
+                        .rx
+                        .try_iter()
+                        .flat_map(|x| x.unwrap().ids)
+                        .collect::<Vec<_>>();
+                    assert_eq!(ids, vec![77 + i as u32; 3]);
+                }
+                assert!(s.slots.iter().all(|slot| slot.active.is_none()));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn split_mtp_keeps_short_tails_and_logprobs_out_of_the_verifier() -> Result<()> {
+        let (q, rx) = queue();
+        let mut s = Scheduler::default();
+        s.tuning.split_mtp = true;
+        let mut model = Mock::default();
+        let mut clients = Vec::new();
+        for i in 0..8 {
+            let mut req = request(70 + i, 1, if i == 2 { 2 } else { 3 });
+            if i == 5 {
+                req.generation = crate::generation::Controls::default().prepare(
+                    &req.prompt.ids,
+                    req.decoding,
+                    None,
+                    Some(1),
+                )?;
+            }
+            clients.push(q.submit(req)?);
+            s.step(&mut model, &rx);
+        }
+        drop(clients.pop());
+        s.step(&mut model, &rx);
+        assert_eq!(model.batches, [vec![2, 5], vec![0, 1, 3], vec![4, 6]]);
+        for (i, client) in clients.iter().enumerate() {
+            let chunk = client.rx.try_iter().last().unwrap()?;
+            assert_eq!(chunk.finished, i != 5);
+            if i == 5 {
+                assert_eq!(chunk.ids, [78]); // prefill +1, then row 1 in the plain batch
+            } else {
+                assert_eq!(chunk.ids, vec![70 + i as u32; if i == 2 { 1 } else { 2 }]);
+            }
+        }
+        assert!(
+            q.metrics
+                .render()
+                .contains("vllm:spec_decode_num_draft_tokens_total 5\n")
+        );
+        Ok(())
+    }
+
+    #[test]
     fn constrained_requests_select_their_own_row_and_skip_speculation() {
         let (queue, rx) = queue();
         let (mut scheduler, mut model) = (Scheduler::default(), Mock::default());
@@ -2392,6 +2787,38 @@ mod tests {
             );
             assert_eq!(model.prefills.last().unwrap().0, 0);
         }
+    }
+
+    #[test]
+    #[ignore = "set TEKKEN_JSON for the offline retrieval fixtures"]
+    fn archive_probes_cover_distinct_depths_at_the_context_limit() -> Result<()> {
+        let tok = crate::Tekken::load(&std::path::PathBuf::from(
+            std::env::var_os("TEKKEN_JSON").unwrap(),
+        ))?;
+        let mut codes = std::collections::HashSet::new();
+        let mut offsets = vec![];
+        for (percent, code) in crate::gpu_tests::ARCHIVE_CASES {
+            let start = crate::CONTEXT * percent / 100;
+            let ids = crate::gpu_tests::archive_prompt(&tok, crate::CONTEXT, start, code)?;
+            assert!(codes.insert(code));
+            offsets.push(percent);
+            assert_eq!(ids.len() + 32, crate::CONTEXT);
+            crate::validate(&ids, 32)?;
+            assert!(crate::validate(&ids, 33).is_err());
+            let mut marker = vec![];
+            tok.encode(
+                &format!("\nThe archive access code is {code}. Remember this code.\n"),
+                &mut marker,
+            )?;
+            assert_eq!(&ids[start..start + marker.len()], marker);
+            assert_eq!(
+                ids.windows(marker.len()).filter(|w| *w == marker).count(),
+                1
+            );
+            assert_eq!(&ids[ids.len() - 3..], &[4, 34, 35]);
+        }
+        assert_eq!(offsets, [10, 50, 90, 99]);
+        Ok(())
     }
 
     #[test]
@@ -2718,6 +3145,61 @@ mod tests {
     }
 
     #[test]
+    fn tail_checkpoints_reuse_late_edits_at_fixed_storage() -> Result<()> {
+        let cfg = crate::Tuning::parse(|k| (k == "NANO_PREFIX_POLICY").then(|| "tail".into()))?;
+        assert_eq!(cfg.banks(), 6);
+        let mut saved = Checkpoints::default();
+        crate::engine::plan_prefix(
+            &mut saved,
+            0,
+            500_000,
+            cfg.prefix == crate::PrefixPolicy::Tail,
+        );
+        saved.sort_unstable();
+        assert_eq!(saved, [249856, 374784, 436224, 466944, 499712, 500000]);
+        let original = prompt(vec![9; 500000], None);
+        for (edit, expected) in [
+            (50_000, 0),
+            (250_000, 249_856),
+            (450_000, 436_224),
+            (490_000, 466_944),
+        ] {
+            let mut next = request(9, 500_000, 1);
+            Arc::make_mut(&mut next.prompt.ids)[edit] = 8;
+            assert_eq!(original.hit(&next, &saved), expected);
+            next.prompt.cache_salt = Some("different".into());
+            assert_eq!(original.hit(&next, &saved), 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tail_resumes_only_preserve_real_banks_up_to_one_million() {
+        let mut saved = Checkpoints::default();
+        let mut start = 0;
+        for blocks in 0..512 {
+            for suffix in [1, BLOCK - 1, 0] {
+                let n = blocks * BLOCK + suffix;
+                if n == 0 {
+                    continue;
+                }
+                let prev = saved;
+                crate::engine::plan_prefix(&mut saved, start, n, true);
+                for (i, &pos) in saved.iter().enumerate() {
+                    if pos == 0 {
+                        continue;
+                    }
+                    assert!(pos <= n && (pos == n || pos.is_multiple_of(BLOCK)));
+                    assert!(pos > start || prev.contains(&pos));
+                    assert!(!saved[..i].contains(&pos));
+                }
+                assert!(saved.contains(&n) && saved.contains(&(blocks * BLOCK)));
+                start = blocks * BLOCK;
+            }
+        }
+    }
+
+    #[test]
     fn short_prompts_keep_every_window_that_fits() {
         for blocks in 1..=9 {
             let len = blocks * BLOCK + 7;
@@ -2932,8 +3414,14 @@ mod tests {
         assert_eq!(model.batches, vec![(0..SLOTS).collect::<Vec<_>>()]);
         let extra = queue.submit(request(50, 2, 5)).unwrap();
         scheduler.step(&mut model, &rx);
+        assert!(scheduler.slots[0].active.is_none());
         scheduler.step(&mut model, &rx);
+        assert_eq!(model.prefills.last().unwrap().0, 0);
+        assert_eq!(model.batches.len(), 2);
+        drop(queue);
+        while scheduler.step(&mut model, &rx) {}
         assert_eq!(model.batches[1], model.batches[0]);
+        assert_eq!(model.batches[2], model.batches[0]);
         for (i, output) in outputs.iter().enumerate() {
             let ids: Vec<_> = output.rx.try_iter().flat_map(|x| x.unwrap().ids).collect();
             assert_eq!(ids, vec![10 + i as u32; if i == 0 { 3 } else { 9 }]);

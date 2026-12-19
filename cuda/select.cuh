@@ -5,6 +5,13 @@ namespace dsa {
 // Keep score and mask scratch within the 512K profile budget.
 constexpr int batch = CONTEXT > 524288 ? 256 : 512;
 constexpr int bins = 2048, parts = 32;
+// Graphs may be replayed at any position within their captured key grid.
+// The caller includes the last speculative row of every participating lane.
+constexpr int compact = 16384;
+static_assert(WINDOW < compact && compact < CONTEXT && compact % 128 == 0);
+constexpr int decode_limit(int end) {
+    return end <= WINDOW ? WINDOW : end <= compact ? compact : CONTEXT;
+}
 constexpr int shortlist = 16384, warps = 16, prune_start = 32768;
 static_assert(CONTEXT % 64 == 0, "Score tiles fill the last 64-key block");
 
@@ -426,6 +433,7 @@ __device__ inline int row_length(int start, const int *position, int row, const 
     return lanes ? lanes[row].position + 1 : (position ? *position : start) + row + 1;
 }
 
+template <int Parts>
 __global__ void decode_hist(Workspace *ws, int start, const int *position, int shift,
                             const Lane *lanes) {
     __shared__ int hist[bins];
@@ -433,11 +441,12 @@ __global__ void decode_hist(Workspace *ws, int start, const int *position, int s
     if (length <= WINDOW)
         return;
     Cut cut = shift == 21 ? Cut{0, WINDOW} : ws->cuts[row];
-    histogram<parts>(ws->scores[row], length, blockIdx.x, shift, cut, hist);
+    histogram<Parts>(ws->scores[row], length, blockIdx.x, shift, cut, hist);
     for (int i = threadIdx.x; i < bins; i += threads)
         ws->hist[row][blockIdx.x][i] = hist[i];
 }
 
+template <int Parts>
 __global__ void decode_cut(Workspace *ws, int start, const int *position, int shift,
                            const Lane *lanes) {
     __shared__ int hist[bins];
@@ -448,7 +457,7 @@ __global__ void decode_cut(Workspace *ws, int start, const int *position, int sh
     for (int i = threadIdx.x; i < bins; i += threads) {
         int total = 0;
 #pragma unroll
-        for (int p = 0; p < parts; p++)
+        for (int p = 0; p < Parts; p++)
             total += ws->hist[row][p][i];
         hist[i] = total;
     }
@@ -456,6 +465,16 @@ __global__ void decode_cut(Workspace *ws, int start, const int *position, int sh
     cut = choose(hist, shift, cut);
     if (!threadIdx.x)
         ws->cuts[row] = cut;
+}
+
+template <int Parts>
+inline void decode_threshold(Workspace *ws, int rows, int first, const int *position,
+                             const Lane *lanes) {
+    static_assert(Parts > 0 && Parts <= parts);
+    for (int shift : {21, 10, 0}) {
+        decode_hist<Parts><<<dim3(Parts, rows), threads>>>(ws, first, position, shift, lanes);
+        decode_cut<Parts><<<rows, threads>>>(ws, first, position, shift, lanes);
+    }
 }
 
 __global__ void mark(Workspace *ws, int start, const int *position, bool pruned,
@@ -526,13 +545,13 @@ constexpr size_t SELECT_BYTES = sizeof(dsa::Workspace);
 inline void select_dsa(const BF *query, const void *keys, const BF *weights, int *output,
                        void *scratch, int n, int start, const int *position,
                        const Lane *lanes = nullptr, int layer = 0, bool cached = false,
-                       bool nvfp4 = false) {
+                       bool nvfp4 = false, int limit = CONTEXT) {
     if (!position && !lanes && start + n <= WINDOW)
         return;
     auto *ws = static_cast<dsa::Workspace *>(scratch);
     for (int offset = 0; offset < n; offset += dsa::batch) {
         int rows = std::min(n - offset, dsa::batch);
-        int length = position || lanes ? CONTEXT : start + offset + rows;
+        int length = position || lanes ? limit : start + offset + rows;
         const BF *q = query + offset * 512, *w = weights + offset * 4;
         int first = start + offset;
         bool prune = rows > 8 && first >= dsa::prune_start;
@@ -544,11 +563,10 @@ inline void select_dsa(const BF *query, const void *keys, const BF *weights, int
             else
                 dsa::score<true><<<dim3((length + 127) / 128, lanes ? rows : 1), 128>>>(
                     q, static_cast<const BF *>(keys), w, ws, rows, first, position, lanes, layer);
-            for (int shift : {21, 10, 0}) {
-                dsa::decode_hist<<<dim3(dsa::parts, rows), dsa::threads>>>(ws, first, position,
-                                                                           shift, lanes);
-                dsa::decode_cut<<<rows, dsa::threads>>>(ws, first, position, shift, lanes);
-            }
+            if (limit == dsa::compact)
+                dsa::decode_threshold<8>(ws, rows, first, position, lanes);
+            else
+                dsa::decode_threshold<dsa::parts>(ws, rows, first, position, lanes);
         } else {
             if (nvfp4)
                 dsa::score_nvfp4<false><<<dim3((rows + 15) / 16, (length + 63) / 64), 128>>>(

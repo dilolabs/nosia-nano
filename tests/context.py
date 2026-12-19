@@ -49,12 +49,13 @@ def visible(ids, pieces):
     return codecs.getincrementaldecoder("utf-8")("replace").decode(raw, final=False)
 
 
-def parse(text, context, limit):
-    def unique(pairs):
-        fields = dict(pairs)
-        require(len(fields) == len(pairs), "duplicate field")
-        return fields
+def unique(pairs):
+    fields = dict(pairs)
+    require(len(fields) == len(pairs), "duplicate field")
+    return fields
 
+
+def rust_log(text, test, first_tag):
     lines = text.splitlines()
     outcomes = [line for line in lines if line.startswith("test result:")]
     require(len(outcomes) == 1, "expected one Rust test result")
@@ -66,10 +67,6 @@ def parse(text, context, limit):
         outcome and math.isfinite(float(outcome[1])),
         "expected one successful timed Rust test",
     )
-    phases = {}
-    record = None
-    pid = None
-    test = "gpu_matched_512k" if context != limit else "gpu_context_boundary"
     prefix = f"test gpu_tests::{test} ... "
     starts = [line for line in lines if line.startswith("test ") and " ... " in line]
     require(len(starts) == 1 and starts[0].startswith(prefix), "wrong Rust test")
@@ -79,25 +76,101 @@ def parse(text, context, limit):
         and lines.index("ok") < lines.index(outcomes[0]),
         "missing Rust test completion",
     )
-    done = False
-    started = False
+    start, end = lines.index(starts[0]), lines.index("ok")
+    require(start < end, "early Rust test completion")
+    # libtest can print the status prefix beside the first stderr record.
+    lines[start] = lines[start].removeprefix(prefix)
+    require(
+        not lines[start] or lines[start].startswith(first_tag + " "),
+        "unexpected Rust test prefix",
+    )
+    for i, line in enumerate(lines):
+        if line.partition(" ")[0] in ("archive", "memory", "boundary"):
+            require(start <= i < end, "record outside Rust test")
+    return lines[start:end], float(outcome[1])
+
+
+def raw_tokens(ids):
+    require(
+        isinstance(ids, list)
+        and len(ids) == 32
+        and all(type(i) is int and 0 <= i < 262144 and i != 2 for i in ids),
+        "invalid raw tokens",
+    )
+    return ids
+
+
+def parse_depths(text, context, pieces):
+    lines, _ = rust_log(text, "gpu_archive_depths", "archive")
+    cases = [
+        (10, "LIME-29184"),
+        (50, "RUBY-63502"),
+        (90, "JADE-35761"),
+        (99, "GOLD-80496"),
+    ]
+    rows = []
     for line in lines:
-        if line.startswith("test result:"):
-            done = True
-        # With one test thread, libtest may print its status prefix on
-        # the same line as the first stderr sample.
-        if line.startswith(prefix):
-            started = True
-            line = line.removeprefix(prefix)
-            require(
-                not line or line.startswith("memory "), "unexpected Rust test prefix"
-            )
-        if line == "ok":
-            require(record is not None, "early Rust test completion")
         tag, _, payload = line.partition(" ")
+        require(tag not in ("boundary", "memory"), "mixed retrieval evidence")
+        if tag != "archive":
+            continue
+        require(len(rows) < len(cases), "extra archive record")
+        depth, code = cases[len(rows)]
+        row = json.loads(payload, object_pairs_hook=unique)
+        require(
+            isinstance(row, dict)
+            and row.keys()
+            == {
+                "pid",
+                "context",
+                "depth_pct",
+                "position",
+                "expected",
+                "ids",
+                "replay_ids",
+                "answer",
+                "hit",
+            },
+            "unexpected archive fields",
+        )
+        require(
+            all(
+                type(row[k]) is int for k in ("pid", "context", "depth_pct", "position")
+            )
+            and row["pid"] > 0
+            and (not rows or row["pid"] == rows[0]["pid"])
+            and row["context"] == context
+            and row["depth_pct"] == depth
+            and row["position"] == context * depth // 100
+            and row["expected"] == code,
+            "wrong archive position, process or code",
+        )
+        ids = raw_tokens(row["ids"])
+        require(ids == raw_tokens(row["replay_ids"]), "prefix replay mismatch")
+        answer = visible(ids, pieces)
+        require(
+            row["hit"] is True
+            and answer == row["answer"]
+            and re.match(r"\s*" + re.escape(code) + r"(?![\w-])", answer),
+            "incorrect decoded archive answer",
+        )
+        rows.append(row)
+    require(len(rows) == len(cases), "missing archive depth")
+    return rows
+
+
+def parse(text, context, limit):
+    test = "gpu_matched_512k" if context != limit else "gpu_context_boundary"
+    lines, duration = rust_log(text, test, "memory")
+    phases = {}
+    record = None
+    pid = None
+    for line in lines:
+        tag, _, payload = line.partition(" ")
+        require(tag != "archive", "unexpected archive evidence")
         if tag not in ("memory", "boundary"):
             continue
-        require(started and not done and record is None, "misordered boundary evidence")
+        require(record is None, "misordered boundary evidence")
         row = json.loads(payload, object_pairs_hook=unique)
         require(isinstance(row, dict), "malformed reading")
         if pid is None:
@@ -175,7 +248,7 @@ def parse(text, context, limit):
     # Rust's test harness prints elapsed time rounded to centiseconds. All
     # phases run sequentially within the test, with probing overhead between them.
     require(
-        sum(p["elapsed_s"] for p in phases.values()) <= float(outcome[1]) + 0.01,
+        sum(p["elapsed_s"] for p in phases.values()) <= duration + 0.01,
         "phase times exceed test duration",
     )
     require(
@@ -185,13 +258,7 @@ def parse(text, context, limit):
         and record.get("sessions") == 2,
         "unexpected test dimensions",
     )
-    ids = record.get("ids")
-    require(
-        isinstance(ids, list)
-        and len(ids) == 32
-        and all(type(i) is int and 0 <= i < 262144 and i != 2 for i in ids),
-        "invalid raw tokens",
-    )
+    ids = raw_tokens(record.get("ids"))
     answer = record.get("answer")
     require(
         isinstance(answer, str) and re.match(r"\s*BLUE-48217(?![\w-])", answer),
@@ -430,6 +497,67 @@ def self_test():
     test.assertEqual(visible([0, 1], {0: b"\xff", 1: b"x"}), "\ufffdx")
     with test.assertRaisesRegex(ValueError, "tokenizer"):
         tekken(Path(__file__))
+
+    def archive(context):
+        rows = []
+        for i, (depth, code) in enumerate(
+            [
+                (10, "LIME-29184"),
+                (50, "RUBY-63502"),
+                (90, "JADE-35761"),
+                (99, "GOLD-80496"),
+            ]
+        ):
+            sample_pieces[1100 + i] = code.encode()
+            ids = [1100 + i] + [1025] * 31
+            row = dict(
+                pid=125,
+                context=context,
+                depth_pct=depth,
+                position=context * depth // 100,
+                expected=code,
+                ids=ids,
+                replay_ids=ids,
+                answer=code,
+                hit=True,
+            )
+            rows.append("archive " + json.dumps(row))
+        return "test gpu_tests::gpu_archive_depths ... " + "\n".join(
+            rows + ["ok", base.splitlines()[-1]]
+        )
+
+    for size in (LONG, PAGED):
+        good = archive(size)
+
+        def check(text):
+            return parse_depths(text, size, sample_pieces)
+
+        test.assertEqual(len(check(good)), 4)
+        test.assertEqual(
+            check(good.replace(" ... archive", " ... \narchive")), check(good)
+        )
+        lines = good.splitlines()
+        for bad in (
+            archive(LONG if size == PAGED else PAGED),
+            good.replace('"position": ', '"position": 3, "position": ', 1),
+            good.replace('"depth_pct": 90', '"depth_pct": 50'),
+            good.replace('"pid": 125', '"pid": 126', 1),
+            good.replace("LIME-29184", "LIME-291840"),
+            good.replace('"answer": "GOLD-80496"', '"answer": "GOLD-80496!"'),
+            good.replace('"hit": true', '"hit": 1'),
+            good.replace('"ids": [1100', '"ids": [1101'),
+            good.replace('"replay_ids": [1100', '"replay_ids": [1101'),
+            good.replace("1025, 1025", "1025, 2"),
+            good.replace("1 passed", "0 passed"),
+            good.replace("gpu_archive_depths", "gpu_context_boundary"),
+            "\n".join(lines[:1] + lines[2:]),
+            "\n".join(lines[:1] + lines[1:2] + lines[1:]),
+            "\n".join(lines[0:1] + [lines[2], lines[1]] + lines[3:]),
+            good + "\n" + lines[1],
+            good + "\n" + good,
+        ):
+            with test.assertRaises(ValueError):
+                check(bad)
     print("context comparison self-test passed")
 
 
@@ -437,6 +565,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--self-test", action="store_true")
+    mode.add_argument("--depths", nargs=2, type=Path, metavar=("LONG", "FULL"))
     mode.add_argument(
         "--compare", nargs=3, type=Path, metavar=("LONG", "MATCHED", "FULL")
     )
@@ -450,9 +579,16 @@ if __name__ == "__main__":
             if path is None and os.environ.get("NANO_TEST_DIR"):
                 path = Path(os.environ["NANO_TEST_DIR"]) / "tekken.json"
             require(path is not None, "provide --tekken, TEKKEN_JSON or NANO_TEST_DIR")
-            report = compare(
-                *(log.read_text() for log in args.compare), pieces=tekken(path)
-            )
+            pieces = tekken(path)
+            if args.depths:
+                report = {
+                    "long_512k": parse_depths(args.depths[0].read_text(), LONG, pieces),
+                    "paged_1m": parse_depths(args.depths[1].read_text(), PAGED, pieces),
+                }
+            else:
+                report = compare(
+                    *(log.read_text() for log in args.compare), pieces=pieces
+                )
             report["tekken_sha256"] = TEKKEN_SHA256
             print(json.dumps(report, indent=2, allow_nan=False))
         except (OSError, ValueError, OverflowError) as error:

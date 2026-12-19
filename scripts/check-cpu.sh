@@ -7,5 +7,6 @@ for client in agents compatibility performance prefix_bench sparkmodelbench agen
 done
 python3 tools/bench_sweep.py --self-test
 python3 tools/plot_bench.py --self-test
+python3 -B -m unittest tests.test_fidelity_compare
 shellcheck scripts/*.sh scripts/nosia-nano install.sh check.sh tests/*.sh
 bash tests/install.sh

@@ -178,6 +178,11 @@ impl Metrics {
         );
         metric!(
             gauge,
+            "nosia_prefix_tail_enabled",
+            u8::from(settings.prefix == crate::PrefixPolicy::Tail)
+        );
+        metric!(
+            gauge,
             "nosia_prefix_snapshot_bytes_per_session",
             settings.banks() * crate::engine::snapshot_bytes()
         );
@@ -185,6 +190,11 @@ impl Metrics {
             gauge,
             "nosia_constrained_mtp_enabled",
             u8::from(settings.pairs)
+        );
+        metric!(
+            gauge,
+            "nosia_split_mtp_enabled",
+            u8::from(settings.split_mtp)
         );
         metric!(
             gauge,
@@ -480,6 +490,8 @@ mod tests {
             }
         }
         assert!(text.contains("nosia_prefix_snapshots_per_session 6\n"));
+        assert!(text.contains("nosia_prefix_tail_enabled 0\n"));
+        assert_eq!(text.matches("\nnosia_split_mtp_enabled 0\n").count(), 1);
         assert_eq!(text.matches("\nnosia_gb10_kernels_enabled 0\n").count(), 1);
         assert_eq!(text.matches("\nnosia_shared_int4_enabled 0\n").count(), 1);
         assert_eq!(text.matches("\nnosia_gb10_pipeline_enabled 0\n").count(), 1);

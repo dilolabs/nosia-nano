@@ -347,7 +347,7 @@ fn handle(
                 ),
                 "POST /tokenize" | "POST /v1/tokenize" => {
                     let req: Request = serde_json::from_slice(&body)?;
-                    let ids = req.tokens(tok, req.chat.has_messages())?;
+                    let ids = req.tokens(tok, req.chat.has_messages(), &mut vec![])?;
                     return http.json(
                         "200 OK",
                         json!({"count":ids.len(), "tokens":ids, "max_model_len":CONTEXT}),
@@ -454,14 +454,19 @@ struct Request {
 }
 
 impl Request {
-    fn tokens(&self, tok: &Tekken, chat: bool) -> Result<Vec<u32>> {
+    fn tokens(
+        &self,
+        tok: &Tekken,
+        chat: bool,
+        images: &mut Vec<crate::images::Image>,
+    ) -> Result<Vec<u32>> {
         ensure!(
             self.model.as_deref().is_none_or(|name| name == MODEL),
             "this endpoint serves only {MODEL}"
         );
         if chat {
             ensure!(self.prompt.is_none(), "expected messages only");
-            return self.chat.encode(tok);
+            return self.chat.encode_with_images(tok, images);
         }
         ensure!(!self.chat.has_messages(), "expected prompt only");
         match self.prompt.as_ref().context("missing prompt")? {
@@ -575,7 +580,9 @@ impl Request {
             n == 1 || http.responses.is_none(),
             "Responses supports a single output"
         );
-        let ids: Arc<[u32]> = self.tokens(tok, chat)?.into();
+        let mut images = vec![];
+        let ids: Arc<[u32]> = self.tokens(tok, chat, &mut images)?.into();
+        let images: Option<Arc<[_]>> = (!images.is_empty()).then(|| images.into());
         let limit = self
             .max_completion_tokens
             .or(self.max_tokens)
@@ -625,6 +632,7 @@ impl Request {
             requests.push(scheduler::Request {
                 prompt: scheduler::Prompt {
                     ids: ids.clone(),
+                    images: images.clone().map(scheduler::Attachments::new),
                     cache_salt: salt.clone(),
                     client: None,
                 },
@@ -643,6 +651,7 @@ impl Request {
                 reason: None,
             });
         }
+        drop(images);
         http.error_status = "503 Service Unavailable";
         let output = queue.submit_prepared(requests, |requests| {
             http.error_status = "400 Bad Request";
@@ -1631,6 +1640,7 @@ mod tests {
                     .map(|_| scheduler::Request {
                         prompt: scheduler::Prompt {
                             ids: vec![1, 1000].into(),
+                            images: None,
                             cache_salt: None,
                             client: None,
                         },
@@ -1806,6 +1816,7 @@ mod tests {
             .submit(scheduler::Request {
                 prompt: scheduler::Prompt {
                     ids: Arc::from([1]),
+                    images: None,
                     cache_salt: None,
                     client: None,
                 },

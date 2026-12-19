@@ -7,7 +7,7 @@ x-read-only-file: &file
 
 services:
   nano:
-    image: nosia-nano:8.0.0-${NANO_PROFILE:-512k}
+    image: ${NANO_IMAGE_PREFIX:-nosia-nano:9.0.0}-${NANO_PROFILE:-512k}
     platform: linux/arm64
     build:
       context: .
@@ -39,6 +39,7 @@ services:
       - NANO_GB10_DECODE_ATTENTION
       - NANO_KV_CACHE
       - NANO_CONSTRAINED_MTP
+      - NANO_SPLIT_MTP
       - NANO_SPARSE_DRAFT
       - NANO_PREFIX_POLICY
       - NANO_API_KEY_FILE=/run/secrets/api-key
