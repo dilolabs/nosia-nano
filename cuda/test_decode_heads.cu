@@ -177,6 +177,10 @@ void test_nvfp4(Test &t) {
                 int lens[2] = {dense ? width : WINDOW + 1, dense ? WINDOW : t.capacity};
                 for (int length : lens) {
                     for (bool multi : {false, true}) {
+                        // Ragged rows use lane positions; a single device
+                        // position describes only contiguous rows.
+                        if (ragged && !multi)
+                            continue;
                         positions<<<width, 128>>>(oracle, t.ids, t.position, t.lanes, length,
                                                  width, t.capacity, ragged);
                         positions<<<width, 128>>>(reinterpret_cast<BF *>(nv), t.ids, t.position,

@@ -20,6 +20,20 @@
   dequantize-to-BF16 reads instead of Q8 dot-product and FP4 paths.
 - Add `scripts/start-engine.sh` to start, stop, restart, check or show logs
   for the native paged engine with port, bind, session and cache options.
+- Add `tools/bench_sweep.py` and `tools/plot_bench.py` for the ds4-dfm-rs HVQ
+  style context sweep and graphs. Three fresh-process 2K-64K sweeps per cache
+  mode measured E4M3 at 4,760.4 prefill and 52.02 decode tok/s against NVFP4
+  at 3,538.0 and 34.03, while the 1M cache is 3.478x smaller. The documented
+  `throughput-attention` fast switches measured 4,956.1 and 55.68 for E4M3
+  and 3,618.3 and 35.26 for NVFP4 in one fresh process per mode, with the
+  same 0.481 MTP acceptance. The mode stays opt-in with E4M3 default because
+  NVFP4 is slower in this engine. The raw data, metadata and graphs are kept
+  under `tools/benchmarks/nvfp4-gb10-2026-12-19/`.
+- Keep `scripts/check-cpu.sh` clean under shellcheck 0.9.0 by rewriting two
+  misleading conditionals in `install.sh` and `scripts/start-engine.sh`, and
+  skip the single-position ragged combination in the NVFP4 decode-head test
+  that the device API does not support. The paged memcheck and initcheck
+  suites pass with zero errors.
 
 ## 8.0.0 — Experimental context candidate
 

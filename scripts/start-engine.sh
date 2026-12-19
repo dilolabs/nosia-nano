@@ -78,7 +78,9 @@ while (( $# )); do
     esac
 done
 
-[[ $port =~ ^[1-9][0-9]{0,4}$ ]] && (( port <= 65535 )) || die "invalid port: $port"
+if [[ ! $port =~ ^[1-9][0-9]{0,4}$ ]] || (( port > 65535 )); then
+    die "invalid port: $port"
+fi
 [[ $sessions =~ ^[1-9][0-9]*$ ]] || die "invalid sessions: $sessions"
 case $kv in e4m3|nvfp4) ;; *) die "invalid kv cache mode: $kv (expected e4m3 or nvfp4)" ;; esac
 [[ -n $engine ]] || engine=$root/target/release/nosia-nano
@@ -103,8 +105,8 @@ running_pid() {
 health_url="http://127.0.0.1:$port/health"
 
 wait_for_health() {
-    local pid=$1 i
-    for i in $(seq 1 120); do
+    local pid=$1
+    for _ in $(seq 1 120); do
         if ! kill -0 "$pid" 2>/dev/null; then
             echo "start-engine: engine exited during startup" >&2
             tail -n 20 "$log" >&2 || true
@@ -159,14 +161,14 @@ start() {
 }
 
 stop() {
-    local pid i
+    local pid
     if ! pid=$(running_pid); then
         rm -f -- "$pidfile"
         echo "not running"
         return 0
     fi
     kill -TERM "$pid" 2>/dev/null || true
-    for i in $(seq 1 60); do
+    for _ in $(seq 1 60); do
         if ! kill -0 "$pid" 2>/dev/null; then
             rm -f -- "$pidfile"
             echo "stopped pid $pid"
