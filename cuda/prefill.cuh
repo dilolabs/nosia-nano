@@ -280,9 +280,51 @@ __device__ inline void unpack_group(const uint8_t *ptr, int sub, uint8_t *dst) {
     memcpy(dst, &p, 16);
 }
 
+// Transpose four packed bytes from each of four row pairs into one word per pair.
+__device__ __forceinline__ void w2_words(unsigned (&v)[4]) {
+    unsigned a = __byte_perm(v[0], v[1], 0x5140), b = __byte_perm(v[0], v[1], 0x7362);
+    unsigned c = __byte_perm(v[2], v[3], 0x5140), d = __byte_perm(v[2], v[3], 0x7362);
+    v[0] = __byte_perm(a, c, 0x5410);
+    v[1] = __byte_perm(a, c, 0x7632);
+    v[2] = __byte_perm(b, d, 0x5410);
+    v[3] = __byte_perm(b, d, 0x7632);
+}
+
+template <bool Mx>
+__device__ __forceinline__ void w2_fragments(const uint8_t *w, uint4 &a, uint4 &b) {
+    // Pad the four planes for the different BF16 and MXFP4 group strides.
+    __shared__ uint2 tile[4][Mx ? 148 : 145];
+    int t = threadIdx.x, pair = t / 4, sub = t % 4;
+    auto src = reinterpret_cast<const unsigned *>(w);
+    unsigned lo[4], hi[4];
+#pragma unroll
+    for (int p = 0; p < 4; p++) {
+        unsigned even = src[2 * p * (sparse_w2::panel_bytes / 4) + t];
+        unsigned odd = src[(2 * p + 1) * (sparse_w2::panel_bytes / 4) + t];
+        lo[p] = (even & 0x0f0f0f0fu) | ((odd & 0x0f0f0f0fu) << 4);
+        hi[p] = ((even & 0xf0f0f0f0u) >> 4) | (odd & 0xf0f0f0f0u);
+    }
+    w2_words(lo);
+    w2_words(hi);
+    __syncthreads();
+#pragma unroll
+    for (int p = 0; p < 4; p++)
+        tile[p][t % 8 * 18 + t / 8] = make_uint2(lo[p], hi[p]);
+    __syncthreads();
+#pragma unroll
+    for (int p = 0; p < 4; p++) {
+        int group = Mx ? p * 4 + sub : sub * 4 + p;
+        uint2 words = tile[pair % 4][pair / 4 * 18 + group];
+        lo[p] = words.x;
+        hi[p] = words.y;
+    }
+    memcpy(&a, lo, 16);
+    memcpy(&b, hi, 16);
+}
+
 // Each warp multiplies 16 weight rows by two groups of 8 activations.
 // Both groups reuse the dequantized weights, with no change in K order.
-template <bool Second>
+template <bool Second, bool Columns = false>
 __global__ void grouped_mv(const uint8_t *w, const uint8_t *scales, const BF *x,
                            const Groups *groups, BF *out, int rows, int cols) {
     if (blockIdx.y >= groups->size)
@@ -298,7 +340,7 @@ __global__ void grouped_mv(const uint8_t *w, const uint8_t *scales, const BF *x,
         int slot = r + 8 * j < g.count ? groups->slots[g.begin + r + 8 * j] : 0;
         inputs[j] = x + (Second ? slot : slot / 10) * cols;
     }
-    w += size_t(index - r) * (cols / 2) + r * 64;
+    w += Columns ? size_t(index - row % 64) * (cols / 2) : size_t(index - r) * (cols / 2) + r * 64;
     scales += (index - r) * (cols / 32) + r * 4;
     float v[2][4] = {};
     // Four consecutive lanes cover 128 coordinates. Give each lane a
@@ -309,8 +351,15 @@ __global__ void grouped_mv(const uint8_t *w, const uint8_t *scales, const BF *x,
         int base = i + sub * 32;
         float s0 = ue8m0(scales[i / 4 + sub]), s1 = ue8m0(scales[8 * (cols / 32) + i / 4 + sub]);
         alignas(16) uint8_t lo[16], hi[16];
-        unpack_group(w + i * 4 + sub * 16, sub, lo);
-        unpack_group(w + i * 4 + sub * 16 + 4 * cols, sub, hi);
+        if constexpr (Columns) {
+            uint4 a, b;
+            w2_fragments<false>(w + i * 4, a, b);
+            memcpy(lo, &a, 16);
+            memcpy(hi, &b, 16);
+        } else {
+            unpack_group(w + i * 4 + sub * 16, sub, lo);
+            unpack_group(w + i * 4 + sub * 16 + 4 * cols, sub, hi);
+        }
         alignas(16) unsigned in[2][16];
 #pragma unroll
         for (int j = 0; j < 2; j++)
@@ -371,7 +420,8 @@ __device__ inline uint4 expert_fragment(const uint8_t *ptr) {
     return p;
 }
 
-template <bool Second, bool Fixed = false, int width = 16, bool Linear = false, bool Vector = false>
+template <bool Second, bool Fixed = false, int width = 16, bool Linear = false, bool Vector = false,
+          bool Columns = false>
 __global__ void grouped_fp4(const uint8_t *w, const uint8_t *scales, const uint8_t *x,
                             const Groups *groups, std::conditional_t<Second, BF, uint8_t> *out,
                             int rows, int cols) {
@@ -396,7 +446,7 @@ __global__ void grouped_fp4(const uint8_t *w, const uint8_t *scales, const uint8
         int slot = r + 8 * j < g.count ? (Second && Linear ? offset : groups->slots[offset]) : 0;
         inputs[j] = x + (Second ? slot : slot / 10) * expert_pitch(cols);
     }
-    w += size_t(index - r) * (cols / 2) + r * 64;
+    w += Columns ? size_t(index - row % 64) * (cols / 2) : size_t(index - r) * (cols / 2) + r * 64;
     scales += (index - r) * (cols / 32) + r * 4;
     float v[width / 8][4] = {};
 #pragma unroll 2
@@ -410,7 +460,13 @@ __global__ void grouped_fp4(const uint8_t *w, const uint8_t *scales, const uint8
             memcpy(&sa, __builtin_assume_aligned(factor, 4), 4);
         else
             memcpy(&sa, factor, 4);
-        auto a = expert_fragment(w + q), b = expert_fragment(w + q + 4 * cols);
+        uint4 a, b;
+        if constexpr (Columns)
+            w2_fragments<true>(w + i * 4, a, b);
+        else {
+            a = expert_fragment(w + q);
+            b = expert_fragment(w + q + 4 * cols);
+        }
 #pragma unroll
         for (int j = 0; j < width / 8; j++) {
             uint4 u;
@@ -512,6 +568,7 @@ constexpr int width(int v) { return v == 3 || v == 4 ? 32 : 16; }
 constexpr bool linear(int v) { return v == 7 || v == 9; }
 constexpr bool vector(int v) { return v == 8 || v == 9; }
 
+template <bool Columns = false>
 inline void project(int v, int n, const uint8_t *w1, const uint8_t *s1, const uint8_t *w2,
                     const uint8_t *s2, const uint8_t *x, const Groups *groups, uint8_t *mid,
                     BF *y) {
@@ -521,7 +578,7 @@ inline void project(int v, int n, const uint8_t *w1, const uint8_t *s1, const ui
         grouped_fp4<false, decltype(fixed)::value, decltype(count)::value, decltype(ordered)::value>
             <<<up, 128>>>(w1, s1, x, groups, mid, 4096, 768);
         grouped_fp4<true, decltype(fixed)::value, decltype(count)::value, decltype(ordered)::value,
-                    decltype(packed)::value><<<down, 128>>>(w2, s2, mid, groups, y, 768, 4096);
+                    decltype(packed)::value, Columns><<<down, 128>>>(w2, s2, mid, groups, y, 768, 4096);
     };
     constexpr std::false_type off;
     constexpr std::true_type on;

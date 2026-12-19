@@ -108,6 +108,10 @@ unsafe extern "C" {
         gb10_projections: bool,
         gb10_decode_attention: bool,
         nvfp4_cache: bool,
+        pdl: bool,
+        expert_reuse: bool,
+        expert_rows: bool,
+        sparse_w2: bool,
     ) -> *const c_char;
     #[cfg(test)]
     fn nc_trials(
@@ -121,6 +125,9 @@ unsafe extern "C" {
         gb10_fusion: bool,
         gb10_projections: bool,
         gb10_decode_attention: bool,
+        expert_reuse: bool,
+        expert_rows: bool,
+        sparse_w2: bool,
     ) -> *const c_char;
     #[cfg(test)]
     fn nc_group_trial(handle: *mut c_void, variant: i32) -> *const c_char;
@@ -411,6 +418,9 @@ impl Engine {
                 settings.gb10_fusion,
                 settings.gb10_projections,
                 settings.gb10_decode_attention,
+                settings.expert_reuse,
+                settings.expert_rows,
+                settings.sparse_w2,
             ))
         }
     }
@@ -536,6 +546,10 @@ impl Engine {
                 crate::tuning().gb10_projections,
                 crate::tuning().gb10_decode_attention,
                 kv_nvfp4,
+                crate::tuning().pdl,
+                crate::tuning().expert_reuse,
+                crate::tuning().expert_rows,
+                crate::tuning().sparse_w2,
             ))?;
             plan.upload(|offset, bytes| {
                 check(nc_copy(engine.0, offset, bytes.as_ptr(), bytes.len()))

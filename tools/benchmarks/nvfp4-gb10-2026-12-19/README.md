@@ -1,100 +1,137 @@
-# Nosia Nano NVFP4 KV cache on one DGX Spark: 2K-64K, December 19
+# Nosia Nano GB10 live service benchmark on NVFP4, December 19, 2026
 
-Three fresh `nosia-nano` processes per cache mode on one DGX Spark GB10. Every
-request prefills the whole prompt and generates 128 greedy tokens with the
-automatic MTP policy. Rates are the server scheduler timers.
+Measured through the HTTP `serve` path on one NVIDIA DGX Spark GB10
+(`sm_121a`, compute capability 12.1, driver 580.196.07, CUDA 13.0, nvcc
+13.0.88, Rust 1.98.1) with Nosia Nano 9.0.0, the NemoChonk Nano 95B-A7B
+checkpoint revision `9cd610c3f4de49ebdaed5ca745acee74757713d6`, and the
+paged-context two-session build at 1,048,576 positions. Source commit:
+`80e30e4281e35da9fc0750312499d7815c54b97c`. Engine binary SHA-256:
+`15cdc7ca0eddf272dc8f0d9c4fafbdcb1ea1ffc33bdfa27ee979473e882446e9`.
 
-![Nosia Nano E4M3 and NVFP4 cache prefill and decode on one DGX Spark](throughput.png)
+This record replaces the earlier cache-mode comparison. It uses NVFP4 KV
+cache for every profile and compares the best measured decode profile with
+the suggested max-prefill profile on the same engine, binary and checkpoint.
+The only switch difference is `NANO_GB10_SPARSE_W2`.
 
-| Variant | Runs | Prefill tok/s | Decode tok/s |
-|---|---:|---:|---:|
-| E4M3 cache | 3 | 4,760.4 | 52.02 |
-| NVFP4 cache | 3 | 3,538.0 | 34.03 |
+![Nosia Nano GB10 service throughput on NVFP4](throughput.png)
 
-Summary cells are the median of run means over 32 frontiers. The three run
-means span 26.4 tok/s prefill and 0.35 tok/s decode for E4M3, and 15.8 tok/s
-prefill and 0.03 tok/s decode for NVFP4. All samples and metadata are retained
-in `e4m3-1.csv` through `nvfp4-3.csv` and their `meta.json` sidecars.
-[All frontier samples](tables.md), the [summary](summary.json) and the
-[SVG](throughput.svg) are retained.
-
-| Frontier | Input tokens | Prefill E4M3 | Prefill NVFP4 | Decode E4M3 | Decode NVFP4 |
-|---:|---:|---:|---:|---:|---:|
-| 2K | 2,048 | 5,241.8 | 5,069.0 | 51.76 | 33.63 |
-| 8K | 8,192 | 4,983.5 | 3,893.4 | 52.63 | 32.31 |
-| 16K | 16,384 | 4,968.1 | 3,716.5 | 51.78 | 38.76 |
-| 32K | 32,768 | 4,740.3 | 3,449.5 | 50.74 | 31.84 |
-| 64K | 65,536 | 4,417.6 | 3,111.5 | 55.68 | 34.76 |
-
-Cells are per-frontier medians of three fresh processes. MTP totals per mode
-over the three runs were 5,178 proposed and 2,493 accepted for E4M3, and 5,103
-proposed and 2,457 accepted for NVFP4 (both 0.481).
+SVG: [throughput.svg](throughput.svg).
 
 ## Conditions
 
-- One NVIDIA DGX Spark GB10 (`sm_121a`), driver 580.196.07,
-  CUDA 13.0 (nvcc 13.0.88), Rust 1.98.1, Cargo 1.98.1. Request SM clocks
-  ranged 2,171-2,190 MHz with a median of 2,190 MHz.
-- Engine binary `target/release/nosia-nano` built with `--features paged-context`
-  from commit `cd2e399f3b4f009c885b6109355caf23a52b0c0f`, SHA-256
-  `9adf9c58ccda105babff304756f54f0583ad80f7f7e1ac40b2152ace5c98162c`.
-  Checkpoint revision `9cd610c3f4de49ebdaed5ca745acee74757713d6`.
-- Launch flags: `NANO_SESSIONS=2`, `NANO_BIND=0.0.0.0`, port 8024,
-  release FP4 and MTP defaults. Both modes used the same binary, checkpoint,
-  sessions and optional switches. Only `NANO_KV_CACHE` changed between E4M3
-  and NVFP4. Optional GB10 switches and constraints were off.
-- `tools/bench_sweep.py` in attach mode: one fresh server process per run,
-  three interleaved runs per mode. Each process ran an unrecorded 2,512-token
-  warmup request and then 32 frontiers from 2,048 to 65,536 tokens in
-  2,048-token steps. The prompt is the matching token slice of
-  `promessi_sposi.txt` (1,329,139 bytes, SHA-256
-  `f53e0d80cb2d4492d24ebd63c7000c397b16ae70f9bf09b3763e5d8323ec209f`,
-  360,825 Tekken tokens). Every request used `temperature=0`, `ignore_eos`,
-  128 output tokens and a fresh cache salt; every request reported zero
-  cached prompt tokens.
-- Prefill tok/s is prompt tokens divided by
-  `vllm:request_prefill_time_seconds_sum`; decode tok/s is 127 divided by
-  `vllm:request_decode_time_seconds_sum`, matching the HTTP benchmarks in
-  `BENCHMARK.md`.
+- One fresh `serve` process per profile, bound to loopback during measurement
+  so each sweep is single-client. Each process received one unrecorded
+  2,512-token warmup request and then one greedy request per frontier.
+- 32 frontiers from 2,048 to 65,536 tokens in 2,048-token steps, 128 greedy
+  tokens per request, fresh cache salt per request, zero cached prompt tokens,
+  and full usage/token/timing validation by `tools/bench_sweep.py`.
+- Built-in deterministic tide-log corpus: SHA-256
+  `8c9b0c83863be52beee50dbcd3952b96975c72d23345eb685e1859acfabd004e`,
+  126,924 tokens available.
+- Two sessions, six prefix snapshots per session, 1,048,576 context positions,
+  automatic MTP policy on the server, and SM clock readings of 2,184 to 2,190
+  MHz across the recorded requests.
+- Both profiles set `NANO_KV_CACHE=nvfp4`, `NANO_NATIVE_EXPERT=1`,
+  `NANO_GB10_PROJECTIONS=1`, `NANO_GB10_KERNELS=1`, `NANO_SHARED_INT4=1`,
+  `NANO_GB10_PIPELINE=1`, `NANO_GB10_FUSION=1`,
+  `NANO_GB10_DECODE_ATTENTION=1`, `NANO_FUSED_PREFILL=1`, `NANO_PDL=0`.
+  Paired rows, expert reuse and all other unmeasured switches are off.
+- Best decode profile: `NANO_GB10_SPARSE_W2=1`.
+- Max-prefill profile: `NANO_GB10_SPARSE_W2` unset (`nosia_gb10_sparse_w2_enabled=0`).
+- Metadata sidecars `best-1.meta.json` and `prefill-1.meta.json` record the
+  actual `/metrics` switches; the only difference is sparse W2.
 
-## Reading the curves
+## Results
 
-- E4M3 prefill falls from 5,241.8 tok/s at 2K to 4,417.6 at 64K. NVFP4 falls
-  from 5,069.0 to 3,111.5. The median run means are 4,760.4 against 3,538.0
-  tok/s (`-25.7%` for NVFP4).
-- E4M3 decode is 52.02 tok/s median run mean against 34.03 for NVFP4
-  (`-34.6%`). The per-frontier MTP dip at 52K in the NVFP4 curve and the
-  14K spike in E4M3 follow accepted draft counts; both modes have the same
-  0.481 acceptance overall.
-- The gains are in memory, not speed. The 1M cache reservation falls from
-  12,079,595,520 to 3,472,883,712 bytes per session (3.478x), and the
-  calculated two-session startup requirement falls from 100,348,915,328 to
-  83,135,491,712 bytes. NVFP4 paged tiles hold 131,072 rows in 434,110,464
-  bytes (414 MiB) instead of 8,192 rows. The speed cost is the intentional
-  BF16 dequantize-on-load deviation from the llama.cpp FP4/Q8 dot-product
-  paths; the mode remains opt-in with E4M3 as the default.
+Summary cells are the median of run means over the 32 frontiers from
+`tools/plot_bench.py` (`tables.md` and `summary.json`; one run per profile).
 
-## Fast profile
+| Variant | Runs | Prefill tok/s | Decode tok/s |
+|---|---:|---:|---:|
+| Best decode: NVFP4 + sparse W2 | 1 | 4,850.5 | 103.61 |
+| Max prefill: NVFP4 fast (sparse W2 off) | 1 | 4,949.6 | 96.48 |
 
-The documented `throughput-attention` switches were measured in one fresh
-process per cache mode in [the fast profile record](fast/README.md), with the
-same engine automatic adaptive MTP policy. E4M3 measured 4,956.1 prefill and
-55.68 decode tokens/s; NVFP4 measured 3,618.3 and 35.26. This is +3.9% prefill
-and +7.0% decode for E4M3, and +2.2% and +3.6% for NVFP4 over the default
-profile. NVFP4 remains slower than E4M3 and keeps the 3.478x cache memory gain;
-MTP acceptance stays at 0.481 in both profiles.
+The best decode profile gives +7.39% decode throughput over the max-prefill
+profile at -2.00% full-prompt prefill throughput. Both profiles produced the
+same MTP totals across the sweep: 3,671 proposed and 2,861 accepted.
 
-## Validation
+Representative frontier values:
 
-`tools/bench_sweep.py` rejects a busy server, an unexpected cache mode, a
-cache hit, a token-count mismatch or a non-greedy finish. All 192 measured
-rows (`2 modes x 3 runs x 32 frontiers`) passed: exact prompt and completion
-tokens, zero cached tokens, one request per scheduler timer interval and
-consistent timing inequalities. `tools/plot_bench.py --data
-tools/benchmarks/nvfp4-gb10-2026-12-19 --png` validated equal frontiers and prompt
-counts, wrote `summary.json` and `tables.md`, and rendered the comparison
-graph. The offline self-tests of both tools run in `scripts/check-cpu.sh`.
+| Frontier | Input tokens | Best decode prefill | Max prefill prefill | Best decode gen | Max prefill gen | Best first token s | Max prefill first token s |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 2K | 2,048 | 5,011.26 | 5,089.52 | 117.50 | 108.04 | 0.409 | 0.403 |
+| 8K | 8,192 | 4,976.61 | 5,102.91 | 105.93 | 98.17 | 1.646 | 1.606 |
+| 16K | 16,384 | 4,996.86 | 5,094.89 | 104.64 | 96.81 | 3.279 | 3.216 |
+| 32K | 32,768 | 4,878.76 | 4,972.58 | 99.45 | 92.74 | 6.717 | 6.590 |
+| 64K | 65,536 | 4,570.61 | 4,670.37 | 93.55 | 86.88 | 14.339 | 14.032 |
 
-Plot: `python3 tools/plot_bench.py --data
-tools/benchmarks/nvfp4-gb10-2026-12-19 --png` (matplotlib 3.11.2 for PNG; the
-SVG needs only the standard library).
+Per-frontier medians and min-max cells are in [tables.md](tables.md);
+machine-readable values are in [best-1.csv](best-1.csv) and
+[prefill-1.csv](prefill-1.csv), with summary statistics in
+[summary.json](summary.json).
+
+## Fixed MTP 3 best-settings comparison
+
+The live HTTP service benchmark above uses the server's automatic MTP policy
+with maximum draft depth 3 at 1,048,576 context positions. The fixed MTP 3
+comparison that selected sparse W2 as the best decode setting, measured on
+the 270,336-position CLI build, is retained with its graphs in
+[the decode benchmark record](../gb10-decode-2026-12-19/README.md):
+[decode.svg](../gb10-decode-2026-12-19/decode.svg) and
+[prefill.svg](../gb10-decode-2026-12-19/prefill.svg). There, fixed MTP 3
+`sparse-w2` measured 70.18, 77.47 and 69.50 decode tok/s on the tide, code
+and prose cases against 65.80, 72.44 and 64.27 for fast.
+
+## Settings and recommendation
+
+Use `NANO_KV_CACHE=nvfp4` with the fast decode switches and
+`NANO_GB10_SPARSE_W2=1` for maximum decode throughput (`best-1.csv`).
+For the suggested max-prefill profile on NVFP4, use the same block with
+`NANO_GB10_SPARSE_W2` unset (`prefill-1.csv`): full-prompt prefill is 2.00%
+higher and decode is 7.39% lower in this benchmark. Both profiles keep MTP
+at the server default policy. `tools/benchmarks/gb10-decode-2026-12-19/best-settings.sh`
+exports the shared block; unset `NANO_GB10_SPARSE_W2` after sourcing it for
+the max-prefill suggestion.
+
+## Reproducing the benchmark
+
+Start an idle authenticated Nosia Nano 9.0.0 paged-context server on the
+checkpoint with the profile settings and two sessions. The sweep requires an
+idle server and rejects busy servers, cache hits, token mismatches or timing
+inconsistencies.
+
+```sh
+export NANO_BASE_URL=http://127.0.0.1:8024/v1
+export NANO_API_KEY_FILE="$HOME/.config/nosia-nano/api-key"
+
+python3 tools/bench_sweep.py --expect-cache nvfp4 --label best-nvfp4 \
+  --commit 80e30e4281e35da9fc0750312499d7815c54b97c \
+  --checkpoint 9cd610c3f4de49ebdaed5ca745acee74757713d6 \
+  --flags "release, FP4, MTP, paged-context, sessions=2, NVFP4, sparse-W2, fast" \
+  --output tools/benchmarks/nvfp4-gb10-2026-12-19/best-1.csv \
+  --meta tools/benchmarks/nvfp4-gb10-2026-12-19/best-1.meta.json
+
+# Restart serve with NANO_GB10_SPARSE_W2 unset, then repeat with label prefill-nvfp4:
+python3 tools/bench_sweep.py --expect-cache nvfp4 --label prefill-nvfp4 \
+  --commit 80e30e4281e35da9fc0750312499d7815c54b97c \
+  --checkpoint 9cd610c3f4de49ebdaed5ca745acee74757713d6 \
+  --flags "release, FP4, MTP, paged-context, sessions=2, NVFP4, fast, sparse-W2 off" \
+  --output tools/benchmarks/nvfp4-gb10-2026-12-19/prefill-1.csv \
+  --meta tools/benchmarks/nvfp4-gb10-2026-12-19/prefill-1.meta.json
+
+python3 tools/plot_bench.py --data tools/benchmarks/nvfp4-gb10-2026-12-19 --png
+```
+
+`plot_bench.py` reads `plot.json` for titles, labels, colors and footer lines,
+writes `summary.json`, `tables.md` and `throughput.svg`; `--png` requires
+matplotlib and writes `throughput.png`. The committed PNG was rasterized from
+`throughput.svg`.
+
+## Limits
+
+These are single-client measurements over a deterministic synthetic corpus
+with one fresh serve process per profile, one run per profile, 2K-64K in 2K
+steps, and 128 greedy tokens. They do not qualify concurrent sessions, longer
+prompts, other workloads, profiler counters or full endurance. The two
+profiles differ only in `NANO_GB10_SPARSE_W2`; the source default remains
+E4M3 and NVFP4 is selected explicitly by `NANO_KV_CACHE=nvfp4`.

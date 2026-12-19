@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="760" viewBox="0 0 1120 760" role="img" aria-label="GB10 first-token latency on NVFP4 (lower is better)">
+<rect width="1120" height="760" fill="#ffffff"/>
+<text x="96" y="48" font-family="Arial, Helvetica, sans-serif" font-size="25" font-weight="700" fill="#1f2933">GB10 first-token latency on NVFP4 (lower is better)</text>
+<text x="96" y="76" font-family="Arial, Helvetica, sans-serif" font-size="15" fill="#64748b">Same runs; log scale across prompt lengths</text>
+<line x1="96" y1="644.00" x2="1072" y2="644.00" stroke="#e2e8f0" stroke-width="1"/>
+<text x="84" y="649.00" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="13" fill="#64748b">10</text>
+<line x1="96" y1="565.43" x2="1072" y2="565.43" stroke="#e2e8f0" stroke-width="1"/>
+<text x="84" y="570.43" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="13" fill="#64748b">20</text>
+<line x1="96" y1="461.57" x2="1072" y2="461.57" stroke="#e2e8f0" stroke-width="1"/>
+<text x="84" y="466.57" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="13" fill="#64748b">50</text>
+<line x1="96" y1="383.00" x2="1072" y2="383.00" stroke="#e2e8f0" stroke-width="1"/>
+<text x="84" y="388.00" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="13" fill="#64748b">100</text>
+<line x1="96" y1="304.43" x2="1072" y2="304.43" stroke="#e2e8f0" stroke-width="1"/>
+<text x="84" y="309.43" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="13" fill="#64748b">200</text>
+<line x1="96" y1="200.57" x2="1072" y2="200.57" stroke="#e2e8f0" stroke-width="1"/>
+<text x="84" y="205.57" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="13" fill="#64748b">500</text>
+<line x1="96" y1="122.00" x2="1072" y2="122.00" stroke="#e2e8f0" stroke-width="1"/>
+<text x="84" y="127.00" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="13" fill="#64748b">1000</text>
+<line x1="96" y1="644" x2="1072" y2="644" stroke="#334155" stroke-width="1.5"/>
+<line x1="96" y1="122" x2="96" y2="644" stroke="#334155" stroke-width="1.5"/>
+<text x="26" y="383.0" transform="rotate(-90 26 383.0)" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="14" fill="#1f2933">First-token ms</text>
+<rect x="138.29" y="142.96" width="74.92" height="501.04" fill="#687789" rx="2"/>
+<text x="175.75" y="135.96" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="12" fill="#1f2933">831</text>
+<rect x="221.21" y="138.27" width="74.92" height="505.73" fill="#9aa5b1" rx="2"/>
+<text x="258.67" y="131.27" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="12" fill="#1f2933">866</text>
+<rect x="304.12" y="139.97" width="74.92" height="504.03" fill="#087f8c" rx="2"/>
+<text x="341.58" y="132.97" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="12" fill="#1f2933">853</text>
+<text x="258.67" y="672" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="15" fill="#1f2933">tide</text>
+<rect x="463.63" y="364.72" width="74.92" height="279.28" fill="#687789" rx="2"/>
+<text x="501.08" y="357.72" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="12" fill="#1f2933">118</text>
+<rect x="546.54" y="364.43" width="74.92" height="279.57" fill="#9aa5b1" rx="2"/>
+<text x="584.00" y="357.43" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="12" fill="#1f2933">118</text>
+<rect x="629.46" y="364.33" width="74.92" height="279.67" fill="#087f8c" rx="2"/>
+<text x="666.92" y="357.33" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="12" fill="#1f2933">118</text>
+<text x="584.00" y="672" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="15" fill="#1f2933">code</text>
+<rect x="788.96" y="364.82" width="74.92" height="279.18" fill="#687789" rx="2"/>
+<text x="826.42" y="357.82" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="12" fill="#1f2933">117</text>
+<rect x="871.88" y="363.95" width="74.92" height="280.05" fill="#9aa5b1" rx="2"/>
+<text x="909.33" y="356.95" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="12" fill="#1f2933">118</text>
+<rect x="954.79" y="363.86" width="74.92" height="280.14" fill="#087f8c" rx="2"/>
+<text x="992.25" y="356.86" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="12" fill="#1f2933">118</text>
+<text x="909.33" y="672" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="15" fill="#1f2933">prose</text>
+<rect x="96" y="684" width="14" height="14" fill="#687789" rx="2"/>
+<text x="116" y="696" font-family="Arial, Helvetica, sans-serif" font-size="13" fill="#1f2933">fast</text>
+<rect x="186" y="684" width="14" height="14" fill="#9aa5b1" rx="2"/>
+<text x="206" y="696" font-family="Arial, Helvetica, sans-serif" font-size="13" fill="#1f2933">prior-sparse</text>
+<rect x="348" y="684" width="14" height="14" fill="#087f8c" rx="2"/>
+<text x="368" y="696" font-family="Arial, Helvetica, sans-serif" font-size="13" fill="#1f2933">sparse-w2</text>
+<text x="96" y="732" font-family="Arial, Helvetica, sans-serif" font-size="12" fill="#64748b">Source: decode.csv. Lower is better. fast (sparse W2 off) is the max-prefill suggestion on NVFP4; sparse-w2 is the best decode setting.</text>
+</svg>

@@ -1,6 +1,39 @@
 # Nosia Nano releases
 
 ## 9.0.0 — 270K and 512K candidate
+- Add `tools/bench_streams.py` and the
+  `tools/benchmarks/gb10-two-stream-2026-12-19/` live two-stream coding
+  benchmark. On the 9.0.0 paged-context 1,048,576-position NVFP4 sparse-W2
+  server, one stream measured 102.21 decode tok/s; two concurrent streams
+  measured 71.65 per stream and 142.54 aggregate decode tok/s (1.39x
+  aggregate speedup, 140.71 aggregate end-to-end tok/s), with a 153.06 ms
+  median first-token latency across two streams. Records include CSV, JSON,
+  SVG and PNG graphs.
+
+- Add opt-in `NANO_PDL=1` graph edge rewrite with programmatic dependent
+  launch registration for decode kernels; keep PDL off by default. The
+  single-client GB10 comparison measured +0.76% target-only and +0.16%
+  adaptive MTP, below the 3% criterion.
+- Add opt-in GB10 decode switches `NANO_NATIVE_EXPERT=1`,
+  `NANO_GB10_PROJECTIONS=1`, `NANO_GB10_KERNELS=1`, `NANO_SHARED_INT4=1`,
+  `NANO_GB10_PIPELINE=1`, `NANO_GB10_FUSION=1`,
+  `NANO_GB10_DECODE_ATTENTION=1` and `NANO_FUSED_PREFILL=1`; the fast
+  profile gained +6.45% target-only and +8.77%/+7.89%/+8.36% on the tide,
+  code and prose adaptive-MTP cases. Keep paired rows and cross-token reuse
+  off: both were measured and neither cleared the 5% screen.
+- Improve the NVFP4 cache decoder and add opt-in in-place sparse W2
+  (`NANO_GB10_SPARSE_W2=1`) with GB10 expert kernels and a packed four-row
+  verifier. The fifth GB10 run measured +6.64% tide, +6.95% code and +8.14%
+  prose on NVFP4 against the fast profile with a +6.52% repeatability floor,
+  a 97.38% L1TEX global-load-sector reduction, 140.31 us four-row W2 kernel
+  time, and identical memory budgets. First-token latency is reported
+  separately; the max-prefill suggestion on NVFP4 leaves sparse W2 off.
+- Add `tools/plot_decode.py` and the
+  `tools/benchmarks/gb10-decode-2026-12-19/` record with all five GB10
+  decode experiments, raw CSV, settings, budgets, correctness and profiler
+  evidence. `tools/plot_decode.py` renders bar graphs from a decode CSV.
+  `tools/README.md` documents every benchmark tool and how to reproduce
+  each measurement.
 
 - Add `NANO_KV_CACHE=nvfp4` alongside the default `e4m3` cache. Pack 16-value
   sub-blocks with UE4M3 scales and E2M1 nibbles in 36 bytes, following the
@@ -20,15 +53,15 @@
   dequantize-to-BF16 reads instead of Q8 dot-product and FP4 paths.
 - Add `scripts/start-engine.sh` to start, stop, restart, check or show logs
   for the native paged engine with port, bind, session and cache options.
-- Add `tools/bench_sweep.py` and `tools/plot_bench.py` for the ds4-dfm-rs HVQ
-  style context sweep and graphs. Three fresh-process 2K-64K sweeps per cache
-  mode measured E4M3 at 4,760.4 prefill and 52.02 decode tok/s against NVFP4
-  at 3,538.0 and 34.03, while the 1M cache is 3.478x smaller. The documented
-  `throughput-attention` fast switches measured 4,956.1 and 55.68 for E4M3
-  and 3,618.3 and 35.26 for NVFP4 in one fresh process per mode, with the
-  same 0.481 MTP acceptance. The mode stays opt-in with E4M3 default because
-  NVFP4 is slower in this engine. The raw data, metadata and graphs are kept
-  under `tools/benchmarks/nvfp4-gb10-2026-12-19/`.
+- Add `tools/bench_sweep.py` and `tools/plot_bench.py` for live HTTP
+  context sweeps and throughput graphs. The current 9.0.0 service benchmark
+  at 1,048,576 paged context, two sessions and `NANO_KV_CACHE=nvfp4` covers
+  32 frontiers from 2K to 64K: best decode (`NANO_GB10_SPARSE_W2=1`)
+  measured 4,850.5 prefill and 103.61 decode tok/s; the max-prefill profile
+  (sparse W2 off) measured 4,949.6 and 96.48. The mode stays opt-in with
+  E4M3 default because the cache layout is selected explicitly. Raw CSV,
+  metadata, summary, tables and the throughput graph are kept under
+  `tools/benchmarks/nvfp4-gb10-2026-12-19/`.
 - Keep `scripts/check-cpu.sh` clean under shellcheck 0.9.0 by rewriting two
   misleading conditionals in `install.sh` and `scripts/start-engine.sh`, and
   skip the single-position ragged combination in the NVFP4 decode-head test

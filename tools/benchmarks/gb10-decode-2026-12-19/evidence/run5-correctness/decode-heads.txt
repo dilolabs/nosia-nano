@@ -1,0 +1,2 @@
+Decode heads: 2 widths, 3 lengths, 10 modes; scores and outputs exact
+Decode heads NVFP4: device positions, lanes, ragged batches and graphs exact

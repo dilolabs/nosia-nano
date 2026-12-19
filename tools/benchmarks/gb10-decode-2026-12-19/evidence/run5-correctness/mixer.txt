@@ -1,0 +1,1 @@
+Mixer: 13 batch layouts, 1 layers; exact QKV, gate, dt, beta, history and snapshots

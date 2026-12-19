@@ -1,0 +1,41 @@
+{
+  "fast": {
+    "context": 270336,
+    "sessions": 2,
+    "snapshots_per_session": 6,
+    "experimental": false,
+    "budget": {
+      "fixed_bytes": 70571623040,
+      "session_bytes": 802191360,
+      "cache_bytes": 1790705664,
+      "margin_bytes": 4294967296,
+      "required_bytes": 77459487360
+    }
+  },
+  "prior-sparse": {
+    "context": 270336,
+    "sessions": 2,
+    "snapshots_per_session": 6,
+    "experimental": false,
+    "budget": {
+      "fixed_bytes": 70571623040,
+      "session_bytes": 802191360,
+      "cache_bytes": 1790705664,
+      "margin_bytes": 4294967296,
+      "required_bytes": 77459487360
+    }
+  },
+  "sparse-w2": {
+    "context": 270336,
+    "sessions": 2,
+    "snapshots_per_session": 6,
+    "experimental": false,
+    "budget": {
+      "fixed_bytes": 70571623040,
+      "session_bytes": 802191360,
+      "cache_bytes": 1790705664,
+      "margin_bytes": 4294967296,
+      "required_bytes": 77459487360
+    }
+  }
+}

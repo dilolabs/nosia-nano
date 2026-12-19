@@ -1,0 +1,1 @@
+PDL graph edge rewrite: 1 programmatic edge on compute capability 12; execution and ordinary edges OK

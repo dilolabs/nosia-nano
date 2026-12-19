@@ -71,7 +71,7 @@ __global__ void shared_project(const uint8_t *__restrict__ packed, const BF *__r
 
 template <int Batch>
 inline void decode(bool enabled, char kind, int slot, Matrix w, const int8_t *x, const float *xs,
-                   float *out, int rows, int width) {
+                   float *out, int rows, int width, bool pdl = false) {
     if constexpr (Batch >= 3) {
         if (shared_mode<Batch>(enabled, kind, slot, rows, width)) {
             if (width == D)
@@ -83,6 +83,6 @@ inline void decode(bool enabled, char kind, int slot, Matrix w, const int8_t *x,
             return;
         }
     }
-    gemv<false, Batch>(w, x, xs, out, rows, width);
+    gemv<false, Batch>(w, x, xs, out, rows, width, pdl);
 }
 } // namespace low

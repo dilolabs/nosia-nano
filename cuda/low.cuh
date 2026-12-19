@@ -1,4 +1,5 @@
 #pragma once
+#include "graph.cuh"
 #include "q8.cuh"
 
 // Signed INT4 weights, one BF16 multiplier per 32 consecutive columns.
@@ -74,7 +75,7 @@ __device__ inline int dot8(unsigned w, int x0, int x1, int sum) {
     return __dp4a(b, x1, __dp4a(a, x0, sum));
 }
 
-template <bool Full, int Batch, int Width>
+template <bool Full, int Batch, int Width, bool Pdl = false>
 __global__ void project(const uint8_t *__restrict__ data, const BF *__restrict__ scales,
                         const int8_t *__restrict__ x, const float *__restrict__ xs,
                         float *__restrict__ out, int rows, int cols) {
@@ -95,6 +96,12 @@ __global__ void project(const uint8_t *__restrict__ data, const BF *__restrict__
             continue;
         uint4 w = __ldcs(weights + i / 32);
         float scale = float(scales[i / 32]);
+        // Only immutable weights may be read before the activation producer finishes.
+        if constexpr (Pdl) {
+            static_assert(Width == D && D % 1024 == 0);
+            if (base == 0)
+                nano_pdl_wait();
+        }
 #pragma unroll
         for (int k = 0; k < Batch; ++k) {
             const int8_t *p = x + k * cols + i;
@@ -117,12 +124,21 @@ __global__ void project(const uint8_t *__restrict__ data, const BF *__restrict__
 }
 
 template <bool Full, int Batch>
-inline void gemv(Matrix w, const int8_t *x, const float *xs, float *out, int rows, int cols) {
+inline void gemv(Matrix w, const int8_t *x, const float *xs, float *out, int rows, int cols,
+                 bool pdl = false) {
     static_assert(Batch >= 1 && Batch <= 8);
     if (!rows)
         return;
     int warps = rows < 512 ? 1 : rows >= 8192 ? 8 : 4;
     int grid = (rows + warps - 1) / warps;
+    if constexpr (!Full) {
+        if (pdl && cols == D) {
+            nano_pdl_register(reinterpret_cast<const void *>(project<false, Batch, D, true>));
+            project<false, Batch, D, true>
+                <<<grid, warps * 32, 0, cudaStreamPerThread>>>(w.data, w.scales, x, xs, out, rows, cols);
+            return;
+        }
+    }
     auto launch = [&](auto width) {
         project<Full, Batch, decltype(width)::value>
             <<<grid, warps * 32, 0, cudaStreamPerThread>>>(w.data, w.scales, x, xs, out, rows, cols);

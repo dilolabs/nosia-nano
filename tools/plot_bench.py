@@ -1,17 +1,16 @@
 #!/usr/bin/env python3
-"""Plot Nosia Nano context sweeps in the ds4-dfm-rs HVQ benchmark style.
+"""Plot Nosia Nano context sweeps with dual prefill and decode panels.
 
 Two modes:
 
   --single sweep.csv
-      Dual-axis SVG with prefill and generation throughput, following
-      ds4-dfm-rs speed-bench/plot_speed.py.
+      Dual-axis SVG with prefill and generation throughput.
 
   --data DIR
       Campaign mode for DIR holding e4m3-N.csv and nvfp4-N.csv (or any
       --left-prefix/--right-prefix pair). Validates frontiers, writes
       summary.json and tables.md, and renders a two-panel SVG with median
-      curves and min-max bands, following docs/benchmarks/plot-ds41-64k.py.
+      curves and min-max bands.
 
 Only the Python standard library is required. --png optionally writes a PNG
 when matplotlib is installed. --self-test runs offline with synthetic data.

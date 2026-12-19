@@ -1,0 +1,4 @@
+GPU: NVIDIA GB10, 12.1, 580.196.07
+d8e526a2336d458ed0f8a662ceccfafaa8773454d0a6e910ab3c38c621450d4a  target/spark/nosia-nano
+80e30e4281e35da9fc0750312499d7815c54b97c
+a47aeed5c3366b5a7ad9e5ae79eee69f59ae98685a679c845df71ab2026cfe6d  target/spark/nosia-nano-previous

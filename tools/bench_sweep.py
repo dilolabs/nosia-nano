@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run a full-prefill context sweep against a running Nosia Nano server.
 
-The sweep follows the ds4-dfm-rs speed-bench/ds41_spark_sweep.sh protocol:
+The sweep follows a fixed full-prefill context sweep protocol:
 one greedy request per context frontier, fresh cache salt, zero cached prompt
 tokens, scheduler timers for prefill and decode rates, and a CSV whose columns
 feed the plotting tools. A sidecar meta JSON records conditions without

@@ -58,6 +58,9 @@ struct Tuning {
     fast_top_k: bool,
     fused_prefill: bool,
     native_expert: bool,
+    expert_reuse: bool,
+    expert_rows: bool,
+    sparse_w2: bool,
     gb10_kernels: bool,
     shared_int4: bool,
     gb10_pipeline: bool,
@@ -65,6 +68,7 @@ struct Tuning {
     gb10_projections: bool,
     gb10_first_pair: bool,
     gb10_decode_attention: bool,
+    pdl: bool,
     parallel: bool,
     prefix: PrefixPolicy,
     kv_nvfp4: bool,
@@ -88,6 +92,22 @@ impl Tuning {
             _ => bail!("expected 0 or 1 for {name}"),
         };
         let pairs = flag("NANO_CONSTRAINED_MTP")?;
+        let native_expert = flag("NANO_NATIVE_EXPERT")?;
+        let expert_reuse = flag("NANO_GB10_EXPERT_REUSE")?;
+        let expert_rows = flag("NANO_GB10_EXPERT_ROWS")?;
+        let sparse_w2 = flag("NANO_GB10_SPARSE_W2")?;
+        ensure!(
+            !sparse_w2 || (native_expert && !expert_reuse && !expert_rows),
+            "NANO_GB10_SPARSE_W2 requires native experts without expert reuse or paired rows"
+        );
+        ensure!(
+            !expert_rows || (native_expert && !expert_reuse),
+            "NANO_GB10_EXPERT_ROWS requires NANO_NATIVE_EXPERT=1 and NANO_GB10_EXPERT_REUSE=0"
+        );
+        ensure!(
+            !expert_reuse || native_expert,
+            "NANO_GB10_EXPERT_REUSE requires NANO_NATIVE_EXPERT=1"
+        );
         let sparse_draft = flag("NANO_SPARSE_DRAFT")?;
         ensure!(
             !sparse_draft || pairs,
@@ -111,7 +131,10 @@ impl Tuning {
             partial: flag("NANO_PARTIAL_TOP_K")?,
             fast_top_k: flag("NANO_FAST_TOP_K")?,
             fused_prefill: flag("NANO_FUSED_PREFILL")?,
-            native_expert: flag("NANO_NATIVE_EXPERT")?,
+            native_expert,
+            expert_reuse,
+            expert_rows,
+            sparse_w2,
             gb10_kernels: flag("NANO_GB10_KERNELS")?,
             shared_int4: flag("NANO_SHARED_INT4")?,
             gb10_pipeline: flag("NANO_GB10_PIPELINE")?,
@@ -119,6 +142,7 @@ impl Tuning {
             gb10_projections: flag("NANO_GB10_PROJECTIONS")?,
             gb10_first_pair: flag("NANO_GB10_FIRST_PAIR")?,
             gb10_decode_attention: flag("NANO_GB10_DECODE_ATTENTION")?,
+            pdl: flag("NANO_PDL")?,
             parallel: flag("NANO_PARALLEL_MASKS")?,
             prefix: match read("NANO_PREFIX_POLICY").as_deref() {
                 None | Some("adaptive") => PrefixPolicy::Adaptive,
@@ -812,6 +836,23 @@ mod tests {
     }
 
     #[test]
+    fn pdl_is_an_explicit_graph_rewrite_option() -> Result<()> {
+        let parse = |s: &str| Tuning::parse(|k| (k == "NANO_PDL").then(|| s.to_owned()));
+        assert_eq!(parse("0")?, Tuning::default());
+        assert_eq!(
+            parse("1")?,
+            Tuning {
+                pdl: true,
+                ..Default::default()
+            }
+        );
+        for bad in ["", "2", "true", "-1", " 1"] {
+            assert!(parse(bad).is_err(), "accepted {bad:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn kv_cache_mode_is_validated_and_sizes_match() -> Result<()> {
         let parse = |v: Option<&str>| {
             Tuning::parse(|k| {
@@ -844,6 +885,7 @@ mod tests {
                 match k {
                     "NANO_PREFIX_POLICY" => "last",
                     "NANO_KV_CACHE" => "nvfp4",
+                    "NANO_GB10_EXPERT_ROWS" | "NANO_GB10_SPARSE_W2" => "0",
                     _ => "1",
                 }
                 .to_owned(),
@@ -853,7 +895,23 @@ mod tests {
         assert_eq!(all.prefix, PrefixPolicy::Last);
         assert!(all.fused_prefill);
         assert!(all.native_expert);
+        assert!(all.expert_reuse);
+        let sparse = |k: &str| matches!(k, "NANO_GB10_SPARSE_W2" | "NANO_NATIVE_EXPERT");
+        assert!(Tuning::parse(|k| sparse(k).then(|| "1".into()))?.sparse_w2);
+        assert!(Tuning::parse(|k| (k == "NANO_GB10_SPARSE_W2").then(|| "1".into())).is_err());
+        for conflict in ["NANO_GB10_EXPERT_ROWS", "NANO_GB10_EXPERT_REUSE"] {
+            assert!(Tuning::parse(|k| (sparse(k) || k == conflict).then(|| "1".into())).is_err());
+        }
+        assert!(Tuning::parse(|k| (k == "NANO_GB10_EXPERT_ROWS").then(|| "1".into())).is_err());
+        let rows = |k: &str| matches!(k, "NANO_GB10_EXPERT_ROWS" | "NANO_NATIVE_EXPERT");
+        assert!(Tuning::parse(|k| rows(k).then(|| "1".into()))?.expert_rows);
+        assert!(
+            Tuning::parse(|k| (rows(k) || k == "NANO_GB10_EXPERT_REUSE").then(|| "1".into()))
+                .is_err()
+        );
+        assert!(Tuning::parse(|k| (k == "NANO_GB10_EXPERT_REUSE").then(|| "1".into())).is_err());
         assert!(all.kv_nvfp4);
+        assert!(all.pdl);
         assert!(all.sparse_draft && !tuning().sparse_draft);
         assert!(Tuning::parse(|k| (k == "NANO_SPARSE_DRAFT").then(|| "1".into())).is_err());
         assert!(Tuning::parse(|k| (k == "NANO_SPARSE_DRAFT").then(|| "2".into())).is_err());

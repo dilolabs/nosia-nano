@@ -1,0 +1,1 @@
+test_nvfp4: layout 36 bytes, scales 256, E2M1 codes 16, random rows exact

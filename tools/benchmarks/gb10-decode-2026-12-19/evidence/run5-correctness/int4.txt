@@ -1,0 +1,3 @@
+Weight relative RMSE: Q4 0.08222, peak/7 0.09696
+Synthetic 1024x3072 FP32 outputs vs BF16 weights x FP32 inputs, relative RMSE: Q4 0.07977, Q8 0.00868
+INT4 OK: CPU decode, FP64 dots, BF16, guards, CUDA graph, bitwise batches 1..8

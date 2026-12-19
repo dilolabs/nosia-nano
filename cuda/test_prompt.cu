@@ -172,6 +172,19 @@ template <bool Second> void check_mxfp4() {
             <<<dim3(2, group_limit(n)), 128>>>(w, scales, data, groups, compact, rows, cols);
         assert(cudaDeviceSynchronize() == cudaSuccess);
         assert(!memcmp(compact, expected, 10 * n * rows * sizeof(BF)));
+        sparse_w2::pack<<<dim3(10 * rows / 64, cols / 128), 256>>>(w);
+        for (bool mx : {false, true}) {
+            assert(!cudaMemset(compact, 255, 10 * n * rows * sizeof(BF)));
+            if (mx)
+                grouped_fp4<true, false, 16, false, false, true>
+                    <<<dim3(2, group_limit(n)), 128>>>(w, scales, data, groups, compact, rows, cols);
+            else
+                grouped_mv<true, true>
+                    <<<dim3(2, group_limit(n)), 128>>>(w, scales, x, groups, compact, rows, cols);
+            assert(!cudaDeviceSynchronize());
+            assert(!memcmp(compact, expected, 10 * n * rows * sizeof(BF)));
+        }
+        puts("In-place W2: BF16 and MXFP4 prefill bitwise equal");
     } else {
         auto ref = allocate<uint8_t>(10 * n * expert_pitch(rows));
         auto packed = allocate<uint8_t>(10 * n * expert_pitch(rows));
