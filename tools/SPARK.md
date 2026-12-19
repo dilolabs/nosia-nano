@@ -1,6 +1,6 @@
 # DGX Spark GB10 decode experiments
 
-## Fourth Spark run
+## Fifth Spark run
 
 Run on the idle GB10 with Python 3.10+, Rust, CUDA 13 and cuBLAS 13. Use a
 fresh checkout and the existing checkpoint. Set `MODEL_DIR` to its absolute
@@ -12,10 +12,10 @@ set -euo pipefail
 export MODEL_DIR=/absolute/path/to/NemoChonk-Nano
 export CUDA_HOME=${CUDA_HOME:-/usr/local/cuda}
 export PATH="$CUDA_HOME/bin:$PATH"
-git clone --branch feature/pdl-edge-rewrite-optimize https://github.com/JLFN/nosia-nano.git nosia-spark-nvfp4
-cd nosia-spark-nvfp4
+git clone --branch feature/pdl-edge-rewrite-optimize https://github.com/JLFN/nosia-nano.git nosia-spark-w2
+cd nosia-spark-w2
 git rev-parse HEAD
-git worktree add --detach ../nosia-spark-previous 363d1e1351d3a827841b25966b582b51b093bd66
+git worktree add --detach ../nosia-spark-previous 0515622379bc6b580648e56d7b7a8e80c531899d
 mkdir -p target/spark
 export CARGO_TARGET_DIR="$PWD/target"
 cargo build --locked --release --manifest-path ../nosia-spark-previous/Cargo.toml --target-dir target/previous
@@ -40,15 +40,42 @@ attention window. This does not establish full-capacity performance.
 
 | Execution order | Binary | Change |
 |---|---|---|
-| 1, 6 — previous | `nosia-nano-previous` | Previous fast settings with NVFP4 |
-| 2, 5 — fast | `nosia-nano` | New NVFP4 conversions |
-| 3, 4 — sparse-w2 | `nosia-nano` | Also set `NANO_GB10_SPARSE_W2=1` |
+| 1, 6 — fast | `nosia-nano` | NVFP4 with native W2 |
+| 2, 5 — prior-sparse | `nosia-nano-previous` | Original sparse W2 from `0515622` |
+| 3, 4 — sparse-w2 | `nosia-nano` | Revised sparse W2 |
 
-Read `decode/report.md` for the overall comparison and `decode/w2-only.md`
-for the incremental W2 effect. Check first-token and full-request times as
-well as decode tok/s. Keep sparse W2 off unless it clears 5% against the new
-fast profile across all six workload/pass comparisons with no full-request
-regression. Report any slowdown in prefill. Keep paired rows and reuse off.
+Both sparse profiles set `NANO_GB10_SPARSE_W2=1`. Read `decode/report.md`
+for the comparison with fast and `decode/vs-prior-sparse.md` to isolate the
+revision. Report first-token and full-request times as well as decode tok/s.
+The screen passes if revised sparse W2 gains at least 5% against fast in
+all six workload/pass comparisons and no workload's median full-request
+time increases. Report any prefill slowdown separately. Keep sparse W2,
+paired rows and reuse off in the service pending review.
+
+### What to measure
+
+The [decode kernel](../cuda/ops.cuh) stages the 8 KiB of scales for 64
+outputs once per block. Each warp reads eight activations in two aligned
+loads and still skips weight reads for exact zeros. The scale layout,
+in-place weights, dot order and context budget are unchanged.
+
+In the local `sm_121a` cross-build, the two halves of the loop together
+use four 128-bit activation loads instead of 16 scalar loads. Global scale
+reads move outside the loop. Register use fell from 40 to 38 per thread,
+and shared memory rose from 5,376 to 13,696 bytes per block. The extra
+barrier and shared memory could offset the savings.
+
+For the same 28 launches, the predicted L1TEX total is about 25.3 million
+sectors, down from 118.2 million. This assumes unchanged weight and route
+reads. Per block, scale requests drop from 4,096 to 256 sectors and
+activation requests from 4,096 to 1,024 across 480 blocks per launch.
+Use the counters to check this estimate. Only clean timings establish speed.
+
+[Prefill](../cuda/prefill.cuh) now assembles four row pairs at a time
+with register byte permutations before exchanging complete words in
+shared memory. The compiled BF16 W2 kernel went from 32 shared loads to
+four 64-bit shared loads per stripe. Check both prefill formats for exact
+outputs and compare the grouped W2 time in `trace/kernels.md`.
 
 ### Compact context and weight storage
 
@@ -63,7 +90,7 @@ agree. These figures cover the context cache alone.
 | 524,288 | 1,736,441,856 | 1.617 |
 | 1,048,576 | 3,472,883,712 | 3.234 |
 
-`decode/budgets.json` compares the two current profiles using the engine's
+`decode/budgets.json` compares all three profiles using the engine's
 two-session budget command. It must report identical totals and exactly
 3,312 bytes per position per session. The timed batch uses one session.
 The budget estimates allocations. It does not measure peak physical memory.
@@ -82,23 +109,17 @@ from exponent and mantissa bits and uses a register byte lookup for E2M1.
 `test_nvfp4` covers all 256 scale bytes × 16 codes plus a mixed block.
 `test_prompt` checks both W2 prefill paths and NVFP4 attention.
 `test_decode_heads` checks compact attention against decoded cache values.
-`test_expert_decode` compares W2 bitwise at five activation densities.
-
-The local ARM64 release and CUDA fixtures cross-compiled for `sm_121a`.
-In the same build before and after the cache edit, `cuobjdump -sass`
-showed 3,264 → 1,544 static instructions in `mix_nvfp4<false,32,1>` and
-944 → 528 in `score_nvfp4<false,4>`. The new W2 kernel used 40 registers
-with no local memory and 16 predicated weight loads in the loop body.
-GPU correctness, wall time and memory traffic still require the Spark.
-The Rust test executable also cross-compiled. The Python comparison and
-performance self-checks, 31 Spark model benchmark tests and ShellCheck passed locally.
+`test_expert_decode` compares W2 bitwise at five activation densities
+for batches 1 through 8. The local ARM64 release and both changed CUDA
+fixtures cross-compiled. GPU correctness and timings require the Spark.
 
 ### Profiler outputs
 
 Inspect `trace/kernels.md` for NVFP4 attention and the four-row W2 time.
 Compare equal launch counts. The [Nsight Compute CLI](https://docs.nvidia.com/nsight-compute/NsightComputeCli/index.html)
-run samples the first 28 verifier W2 launches per current profile on the real
-tide prompt. The baseline filter skips three native draft launches. Check
+run samples the first 28 verifier W2 launches per profile on the real
+tide prompt. The fast filter skips three native draft launches. The CSV
+reader checks the four-row grid and 28 distinct launch IDs. Check
 `counters/report.md`, the raw CSVs and `ncu.log`. Replay and cache flushing
 can affect counters. Only the clean runs determine throughput.
 
@@ -109,6 +130,35 @@ counter access and `ncu` on PATH. Set `run` to the new receipt directory.
 export LD_LIBRARY_PATH="$CUDA_HOME/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 python3 tools/spark_decode.py --w2-counters --model "$MODEL_DIR" --output "$run/counters-retry"
 ```
+
+## Fourth Spark run
+
+Receipt `receipts/spark-20261219T200310Z/` compared `0515622` against
+`363d1e1` on GB10 with driver 580.196.07. Replaying all 72 responses
+reproduced both reports with matching IDs, draft counts and fixed MTP 3.
+Both current profiles budgeted 895,352,832 bytes per NVFP4 session at
+270,336 positions and 77,459,487,360 bytes total for two sessions.
+
+| Workload | NVFP4 fast vs previous | Sparse vs fast | First token change vs fast | Full request saved vs fast |
+|---|---:|---:|---:|---:|
+| Tide | +43.25% | +4.45% | +37.5 ms | 45.7 ms |
+| Code | +2.83% | +4.21% | +0.2 ms | 70.9 ms |
+| Prose | +3.12% | +5.13% | +1.2 ms | 94.7 ms |
+
+Keep the NVFP4 decoder. The `mix_nvfp4` trace fell from 892.90 to
+118.65 ms over 623 launches. Sparse W2 cleared 5% against the old engine
+but its smallest gain against fast was 3.98%, so it remains opt-in.
+Across 1,540 four-row verifier launches W2 fell from 211.29 to 163.37 µs
+per launch. The 56 grouped BF16 W2 prefill launches rose from 203.48 to
+215.64 ms. These summed kernel times do not explain all of the first-token
+change.
+
+Nsight Compute 2025.3.1 on this GB10 rejected `dram__bytes_read.sum`.
+The two `counters-retry/*.csv` files contain 964,239,360 and 118,156,992
+L1TEX global load sectors across 28 launches, a reduction of 87.75%.
+The collector now requests only that supported metric. Sectors include
+cache hits, so DRAM read volume remains unknown. The Spark required
+counter access for this step.
 
 ## Third Spark run
 

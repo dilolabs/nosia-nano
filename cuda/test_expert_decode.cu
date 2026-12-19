@@ -95,11 +95,8 @@ struct Test {
         }
     }
 
-    void compare_sparse() {
-        constexpr int slots = 40, count = slots * 768;
-        auto *columns = allocate<uint8_t>(weights);
-        assert(!cudaMemcpy(columns, w + weights, weights, cudaMemcpyDeviceToDevice));
-        sparse_w2::pack<<<dim3(32 * sparse_w2::tiles, 32), 256>>>(columns);
+    void compare_sparse(const uint8_t *columns, int batch) {
+        int slots = batch * 10, count = slots * 768;
         std::vector<float> input(slots * 4096), expected(count), actual(count);
         auto *z = y + input.size();
         for (int density : {0, 1, 25, 50, 100}) {
@@ -117,8 +114,16 @@ struct Test {
             assert(!cudaMemcpy(actual.data(), z, count * sizeof(float), cudaMemcpyDeviceToHost));
             assert(!memcmp(expected.data(), actual.data(), count * sizeof(float)));
         }
+    }
+
+    void compare_sparse() {
+        auto *columns = allocate<uint8_t>(weights);
+        assert(!cudaMemcpy(columns, w + weights, weights, cudaMemcpyDeviceToDevice));
+        sparse_w2::pack<<<dim3(32 * sparse_w2::tiles, 32), 256>>>(columns);
+        for (int batch = 1; batch <= 8; ++batch)
+            compare_sparse(columns, batch);
         assert(!cudaFree(columns));
-        puts("Sparse W2: bitwise equal for four rows at 0, 1, 25, 50 and 100 percent density");
+        puts("Sparse W2: bitwise equal for rows 1..8 at 0, 1, 25, 50 and 100 percent density");
     }
 
     float time(int batch, Kernel kernel) {

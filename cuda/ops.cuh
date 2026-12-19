@@ -1078,7 +1078,13 @@ __global__ void project(const uint8_t *__restrict__ packed, const uint8_t *__res
     int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     int tile = expert * tiles + blockIdx.x, row = lane / 8 * 16 + lane % 8;
     auto w = packed + tile * 64 * (cols / 2) + lane;
-    scales += (tile * 64 + row / 8 * 8) * (cols / 32) + row % 8 * 4;
+    // Load each scale once. The padding puts successive row pairs on different banks.
+    constexpr int panel = cols / 4;
+    __shared__ __align__(16) uint8_t factors[8][panel + 16];
+    int t = threadIdx.x;
+    memcpy(__builtin_assume_aligned(factors[t / 64] + t % 64 * 16, 16),
+           __builtin_assume_aligned(scales + tile * 8 * panel + t * 16, 16), 16);
+    __syncthreads();
     x += slot * cols;
     float2 acc[2] = {};
 #pragma unroll 1
@@ -1086,12 +1092,14 @@ __global__ void project(const uint8_t *__restrict__ packed, const uint8_t *__res
 #pragma unroll
         for (int h = 0; h < 2; h++) {
             int k = base + (warp + 16 * h) * 8;
-            int scale = k / 128 * 32 + k / 32 % 4;
-            float lo = ue8m0(scales[scale]), hi = ue8m0(scales[scale + cols / 4]);
+            int scale = k / 128 * 32 + k / 32 % 4 + row % 8 * 4;
+            float lo = ue8m0(factors[row / 8][scale]), hi = ue8m0(factors[row / 8 + 1][scale]);
+            alignas(16) float act[8];
+            memcpy(act, __builtin_assume_aligned(x + k, 16), sizeof(act));
             float2 dot = {};
 #pragma unroll
             for (int j = 0; j < 8; j++) {
-                float a = x[k + j];
+                float a = act[j];
                 if (a != 0.f) {
                     float2 f = native_pair(w[k * 4 + j * panel_bytes]);
                     dot.x = fmaf(f.x, a, dot.x);

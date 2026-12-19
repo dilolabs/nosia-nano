@@ -33,8 +33,9 @@ PROFILES = {
 }
 ROW_PROFILES = {"fast": FAST, "rows": FAST + ("GB10_EXPERT_ROWS",)}
 NVFP4 = FAST + ("KV_CACHE=nvfp4",)
-W2_PROFILES = {"fast": NVFP4, "sparse-w2": NVFP4 + ("GB10_SPARSE_W2",)}
-NVFP4_PROFILES = {"previous": NVFP4, **W2_PROFILES}
+SPARSE = NVFP4 + ("GB10_SPARSE_W2",)
+SPARSE_PROFILES = {"prior-sparse": SPARSE, "sparse-w2": SPARSE}
+NVFP4_PROFILES = {"fast": NVFP4, **SPARSE_PROFILES}
 MTP3 = {case: ("mtp3", prompt) for case, (_, prompt) in CASES.items() if case != "target"}
 
 
@@ -63,6 +64,7 @@ def validate(rows, reference, cases):
 def report(runs, profiles):
     baseline = next(iter(profiles))
     gains = {name: [] for name in profiles}
+    slower = []
     lines = ["# Spark decode comparison", "",
              "Greedy IDs and draft counts matched within each workload. "
              + ("The target and MTP tide outputs also matched." if baseline == "stock"
@@ -84,6 +86,8 @@ def report(runs, profiles):
             rows = samples[0] + samples[1]
             rates[profile] = median(r["decode_tok_s"] for r in rows)
             times[profile] = median(r["total_s"] for r in rows)
+            if profile == "sparse-w2" and times[profile] > times[baseline]:
+                slower.append(case)
             gain = rates[profile] / rates[baseline] - 1
             first = median(r["first_token_s"] for r in rows)
             lines.append(
@@ -104,6 +108,10 @@ def report(runs, profiles):
     lines.extend(f"- {name} {min(values):+.2%}" for name, values in gains.items())
     lines += ["", f"**{best}** cleared 5% in every comparison." if floor >= .05
               else "No candidate cleared 5% in every comparison."]
+    if profiles == NVFP4_PROFILES:
+        passed = min(gains["sparse-w2"]) >= .05 and not slower
+        lines += ["", f"Revised sparse W2 vs fast: **{'PASS' if passed else 'HOLD'}**. "
+                  f"Full-request regressions: {', '.join(slower) or 'none'}."]
     lines += ["", "## Settings", "", "All inherited `NANO_*` settings were cleared. PDL stayed off.", ""]
     for name, flags in profiles.items():
         lines.append(f"- {name} " + (" ".join(f"`{k}={v}`" for k, v in settings(flags).items()) or "(defaults)"))
@@ -129,18 +137,26 @@ def trace_summary(path, w2=None):
             """, (W2_KERNELS[w2][0],)).fetchone()
             if not launches:
                 raise ValueError(f"{path}: missing four-row W2 launches")
+            prefill, prompt_ns = db.execute("""
+                SELECT count(*), sum(k.end-k.start)
+                FROM CUPTI_ACTIVITY_KIND_KERNEL k JOIN StringIds m ON k.mangledName=m.id
+                WHERE instr(m.value, '_Z10grouped_mvILb1E')=1 OR instr(m.value, '_Z11grouped_fp4ILb1E')=1
+            """).fetchone()
+            if not prefill:
+                raise ValueError(f"{path}: missing grouped W2 prefill launches")
     total = sum(ns for _, _, ns in rows)
     if not total:
         raise ValueError(f"{path}: missing graph node activities")
     lines = [f"| `{name}` | {n} | {ns/1e6:.2f} | {ns/total:.1%} |" for name, n, ns in rows[:12]]
     if w2 is not None:
         lines += ["", f"Four-row verifier W2 only: {launches} launches, {elapsed/1e6:.2f} ms "
-                  f"({elapsed/launches/1e3:.2f} µs per launch)."]
+                  f"({elapsed/launches/1e3:.2f} µs per launch).",
+                  "", f"Grouped W2 prefill: {prefill} launches, {prompt_ns/1e6:.2f} ms."]
     return lines
 
 
 def binary(engine, name):
-    return (engine.with_name("nosia-nano-previous") if name == "previous" else engine).resolve()
+    return (engine.with_name("nosia-nano-previous") if name == "prior-sparse" else engine).resolve()
 
 
 def trace(engine, model, out, fixed_profiles):
@@ -164,7 +180,7 @@ def trace(engine, model, out, fixed_profiles):
         subprocess.run(["nsys", "export", "--type=sqlite", "-o", db,
                         path.with_suffix(".nsys-rep")], check=True)
         lines += ["", f"## {name}", "", "| Kernel | Launches | ms | Share |", "|---|---:|---:|---:|"]
-        w2 = name if profiles == NVFP4_PROFILES and name in W2_PROFILES else None
+        w2 = name if profiles == NVFP4_PROFILES else None
         lines.extend(trace_summary(db, w2))
     (out / "kernels.md").write_text("\n".join(lines) + "\n")
 
@@ -180,35 +196,39 @@ def environment(flags):
 
 def w2_budget(engine, model, out):
     budgets = {}
-    for name, flags in W2_PROFILES.items():
-        result = subprocess.run([engine.resolve(), model, "budget"], check=True, text=True,
+    for name, flags in NVFP4_PROFILES.items():
+        result = subprocess.run([binary(engine, name), model, "budget"], check=True, text=True,
                                 stdout=subprocess.PIPE, env=environment(flags) | {"NANO_SESSIONS": "2"})
         budgets[name] = json.loads(result.stdout)
     (out / "budgets.json").write_text(json.dumps(budgets, indent=2) + "\n")
     fast = budgets["fast"]
-    if fast != budgets["sparse-w2"]:
+    if any(b != fast for b in budgets.values()):
         raise ValueError("sparse W2 changed the engine memory budget")
     if fast["sessions"] != 2 or fast["budget"]["cache_bytes"] != 2 * fast["context"] * 3312:
         raise ValueError("expected an NVFP4 cache of 3312 bytes per position per session")
     return (f"\nNVFP4 cache at {fast['context']:,} positions: "
-            f"{fast['budget']['cache_bytes']//2:,} bytes per session. Both two-session budgets "
+            f"{fast['budget']['cache_bytes']//2:,} bytes per session. All two-session budgets "
             "matched (see `budgets.json`). Timing uses one session.\n")
 
 
 # The native symbol also runs on the three drafts before the first full verifier.
-W2_KERNELS = {"fast": ("_Z9expert_mvILb1ELb1ELb0EE", 3),
-              "sparse-w2": ("_ZN9sparse_w27projectE", 0)}
-W2_METRICS = ("dram__bytes_read.sum", "l1tex__t_sectors_pipe_lsu_mem_global_op_ld.sum")
+W2_KERNELS = {"fast": ("_Z9expert_mvILb1ELb1ELb0EE", 3, "(4,40,24)"),
+              **{name: ("_ZN9sparse_w27projectE", 0, "(12,40,1)") for name in SPARSE_PROFILES}}
+W2_SECTORS = "l1tex__t_sectors_pipe_lsu_mem_global_op_ld.sum"
 
 
-def w2_totals(lines):
+def w2_sectors(lines, grid):
     rows = [r for r in csv.DictReader(lines) if r["ID"]]
-    if len(rows) != 28:
-        raise ValueError(f"expected 28 W2 layers, found {len(rows)}")
-    totals = [sum(float(r[key].replace(",", "")) for r in rows) for key in W2_METRICS]
-    if not all(math.isfinite(v) and v > 0 for v in totals):
-        raise ValueError("invalid W2 counters")
-    return totals
+    if len(rows) != 28 or len({r["ID"] for r in rows}) != 28:
+        raise ValueError(f"expected 28 distinct W2 launches, found {len(rows)} rows")
+    if any(r.get("Grid Size", "").replace(" ", "") != grid for r in rows):
+        raise ValueError(f"expected four-row W2 grid {grid}")
+    if W2_SECTORS not in rows[0]:
+        raise ValueError(f"missing counter {W2_SECTORS}")
+    values = [float(r[W2_SECTORS].replace(",", "")) for r in rows]
+    if not all(v.is_integer() and v > 0 for v in values):
+        raise ValueError("invalid W2 sector counts")
+    return int(sum(values))
 
 
 def w2_counters(engine, model, out):
@@ -216,15 +236,16 @@ def w2_counters(engine, model, out):
     request = json.dumps(dict(mode="mtp3", prompt=TIDE, max_tokens=TOKENS, temperature=0)) + "\n"
     reference = {}
     summary = ["# First four-row verifier, 28 W2 launches", "",
-               "| Profile | DRAM read MiB | Global load sectors |",
+               "L1TEX counts 32-byte global load sectors, including cache hits. DRAM traffic is unknown.", "",
+               "| Profile | Global load sectors | Change vs fast |",
                "|---|---:|---:|"]
-    for name, flags in W2_PROFILES.items():
-        symbol, skip = W2_KERNELS[name]
+    for name, flags in NVFP4_PROFILES.items():
+        symbol, skip, grid = W2_KERNELS[name]
         path = out / name
         cmd = ["ncu", "--clock-control", "none", "--kernel-name-base", "mangled",
                "--kernel-name", "regex:^" + symbol, "--launch-skip", str(skip), "--launch-count", "28",
-               "--metrics", ",".join(W2_METRICS),
-               "-o", path, engine.resolve(), model, "batch"]
+               "--metrics", W2_SECTORS,
+               "-o", path, binary(engine, name), model, "batch"]
         result = subprocess.run(cmd, check=True, input=request, text=True,
                                 stdout=subprocess.PIPE, env=environment(flags))
         outputs = [json.loads(line) for line in result.stdout.splitlines() if line.startswith("{")]
@@ -235,8 +256,10 @@ def w2_counters(engine, model, out):
             subprocess.run(["ncu", "--import", path.with_suffix(".ncu-rep"), "--page", "raw",
                             "--csv"], stdout=data, check=True)
         with path.with_suffix(".csv").open(newline="") as data:
-            read, sectors = w2_totals(data)
-        summary.append(f"| {name} | {read/2**20:.2f} | {sectors:.0f} |")
+            sectors = w2_sectors(data, grid)
+        if name == "fast":
+            baseline = sectors
+        summary.append(f"| {name} | {sectors:,} | {sectors / baseline - 1:+.2%} |")
     (out / "report.md").write_text("\n".join(summary) + "\n")
 
 
@@ -267,7 +290,7 @@ def compare(engine, model, out, fixed_profiles):
         log = path.with_suffix(".log").read_text()
         if (("shared expert weights enabled" in log) != (name == "reuse")
                 or ("two output rows per expert warp enabled" in log) != (name == "rows")
-                or ("sparse W2 enabled" in log) != (name == "sparse-w2")):
+                or ("sparse W2 enabled" in log) != (name in SPARSE_PROFILES)):
             raise ValueError(f"{name}: unexpected expert kernel configuration")
         rows = [json.loads(line) for line in path.with_suffix(".jsonl").read_text().splitlines()]
         runs.append((name, validate(rows, reference, cases)))
@@ -275,16 +298,21 @@ def compare(engine, model, out, fixed_profiles):
     for path, digest in sorted(digests.items()):
         summary += f"\n{path.name} SHA-256 `{digest}`\n"
     if profiles == NVFP4_PROFILES:
-        (out / "w2-only.md").write_text(report(runs, W2_PROFILES))
+        (out / "vs-prior-sparse.md").write_text(report(runs, SPARSE_PROFILES))
     (out / "report.md").write_text(summary)
     print(summary)
 
 
 def self_test():
-    counters = [",".join(("ID", *W2_METRICS)), ",byte,sector"] + [
-        f'{i},"1,024",32' for i in range(28)
-    ]
-    assert w2_totals(counters) == [28 * 1024, 28 * 32]
+    counters = [f"ID,Grid Size,{W2_SECTORS}", ",,sector"] + [
+        f'{i},"(12, 40, 1)","1,024.000000"' for i in range(28)]
+    assert w2_sectors(counters, W2_KERNELS["sparse-w2"][2]) == 28 * 1024
+    try:
+        w2_sectors(counters, W2_KERNELS["fast"][2])
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("incorrect verifier grid accepted")
     assert all(environment(flags)["NANO_KV_CACHE"] == "nvfp4" for flags in NVFP4_PROFILES.values())
     rows = [dict(mode=mode, prompt_tokens=2117, token_ids=[5] * TOKENS, accepted=0,
                  proposed=0, first_token_s=1, total_s=3.54, prompt_tok_s=2117, decode_tok_s=50)
@@ -310,11 +338,13 @@ def self_test():
     faster = validate([dict(r, total_s=1 + 127/55, decode_tok_s=55) for r in fixed], ref, MTP3)
     runs = [("fast", base), ("rows", faster)]
     assert "**rows** cleared 5%" in report(runs + runs[::-1], ROW_PROFILES)
-    runs = [("fast", base), ("sparse-w2", faster)]
-    assert "**sparse-w2** cleared 5%" in report(runs + runs[::-1], W2_PROFILES)
-    runs.insert(0, ("previous", base))
-    assert "**sparse-w2** cleared 5%" in report(runs + runs[::-1], NVFP4_PROFILES)
-    assert "**sparse-w2** cleared 5%" in report(runs + runs[::-1], W2_PROFILES)
+    runs = [("fast", base), ("prior-sparse", base), ("sparse-w2", faster)]
+    assert "**PASS**" in report(runs + runs[::-1], NVFP4_PROFILES)
+    assert "**sparse-w2** cleared 5%" in report(runs + runs[::-1], SPARSE_PROFILES)
+    slower = validate([dict(r, first_token_s=2, total_s=2 + 127/55, decode_tok_s=55)
+                       for r in fixed], ref, MTP3)
+    runs[-1] = ("sparse-w2", slower)
+    assert "**HOLD**" in report(runs + runs[::-1], NVFP4_PROFILES)
     fixed[0]["depths"] = [0, 1, 0, 30, 1, 0]
     try:
         validate(fixed, ref, MTP3)

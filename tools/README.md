@@ -1,8 +1,8 @@
 # Benchmark tools
 
-Follow the [fourth Spark run](SPARK.md#fourth-spark-run) to build the previous
-and current engines from Git, then compare fixed MTP3 with compact NVFP4
-context. `--sparse-w2` also checks the memory budgets and profiles real W2 loads.
+Follow the [fifth Spark run](SPARK.md#fifth-spark-run) to build both engines
+from Git and compare native, prior sparse and revised sparse W2 at fixed MTP3
+with NVFP4 context. `--sparse-w2` checks the budgets and profiles W2 loads.
 
 For the [second Spark run](SPARK.md#second-spark-run), use
 `MODEL_DIR=/path/to/checkpoint bash tools/check-spark.sh --decode`.

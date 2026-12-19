@@ -280,27 +280,43 @@ __device__ inline void unpack_group(const uint8_t *ptr, int sub, uint8_t *dst) {
     memcpy(dst, &p, 16);
 }
 
-// Rebuild the two MMA fragments from a single 64 x 128 W2 tile in shared memory.
+// Transpose four packed bytes from each of four row pairs into one word per pair.
+__device__ __forceinline__ void w2_words(unsigned (&v)[4]) {
+    unsigned a = __byte_perm(v[0], v[1], 0x5140), b = __byte_perm(v[0], v[1], 0x7362);
+    unsigned c = __byte_perm(v[2], v[3], 0x5140), d = __byte_perm(v[2], v[3], 0x7362);
+    v[0] = __byte_perm(a, c, 0x5410);
+    v[1] = __byte_perm(a, c, 0x7632);
+    v[2] = __byte_perm(b, d, 0x5410);
+    v[3] = __byte_perm(b, d, 0x7632);
+}
+
 template <bool Mx>
 __device__ __forceinline__ void w2_fragments(const uint8_t *w, uint4 &a, uint4 &b) {
-    __shared__ unsigned tile[8][16][9];
-    int t = threadIdx.x, pair = t / 32 * 8 + t % 32 / 4, sub = t % 4;
+    // Pad the four planes for the different BF16 and MXFP4 group strides.
+    __shared__ uint2 tile[4][Mx ? 148 : 145];
+    int t = threadIdx.x, pair = t / 4, sub = t % 4;
     auto src = reinterpret_cast<const unsigned *>(w);
+    unsigned lo[4], hi[4];
+#pragma unroll
+    for (int p = 0; p < 4; p++) {
+        unsigned even = src[2 * p * (sparse_w2::panel_bytes / 4) + t];
+        unsigned odd = src[(2 * p + 1) * (sparse_w2::panel_bytes / 4) + t];
+        lo[p] = (even & 0x0f0f0f0fu) | ((odd & 0x0f0f0f0fu) << 4);
+        hi[p] = ((even & 0xf0f0f0f0u) >> 4) | (odd & 0xf0f0f0f0u);
+    }
+    w2_words(lo);
+    w2_words(hi);
     __syncthreads();
 #pragma unroll
-    for (int j = 0; j < 8; j++)
-        tile[j][t / 8][t % 8] = src[j * (sparse_w2::panel_bytes / 4) + t];
+    for (int p = 0; p < 4; p++)
+        tile[p][t % 8 * 18 + t / 8] = make_uint2(lo[p], hi[p]);
     __syncthreads();
-    unsigned lo[4]{}, hi[4]{};
 #pragma unroll
     for (int p = 0; p < 4; p++) {
         int group = Mx ? p * 4 + sub : sub * 4 + p;
-#pragma unroll
-        for (int j = 0; j < 8; j++) {
-            unsigned v = tile[j][group][pair / 4] >> (pair % 4 * 8);
-            lo[p] |= (v & 15) << (j * 4);
-            hi[p] |= ((v >> 4) & 15) << (j * 4);
-        }
+        uint2 words = tile[pair % 4][pair / 4 * 18 + group];
+        lo[p] = words.x;
+        hi[p] = words.y;
     }
     memcpy(&a, lo, 16);
     memcpy(&b, hi, 16);
