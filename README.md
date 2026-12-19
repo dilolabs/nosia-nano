@@ -581,8 +581,11 @@ scratch even with the flag off. The number of sessions stays at eight.
 
 Authenticated metrics expose `nosia_group_prefill_enabled` and
 `nosia_wide_mtp_enabled`. Check `nosia_group_prefill_batches_total` and
-`nosia_wide_mtp_steps_total` for actual use. Both experiments require
-full-model numerical and performance validation before deployment.
+`nosia_wide_mtp_steps_total` for actual use. In the [270K qualification](BENCHMARK.md#eight-client-qualification-30c3c4c),
+the two options together reduced median first-token latency at eight clients
+from 1.185 to 0.517 s. In a separate test with all eight jobs already queued,
+grouping increased the wait for the first two clients. Both options remain
+off by default.
 
 The sparse draft scores just the current grammar's candidates with the Q8
 draft classifier, using the target's position, seed and vocabulary IDs for
@@ -1036,6 +1039,12 @@ Decode reached 96.471 tokens/s. Eight simultaneous clients reached
 186.391 aggregate tokens/s, with all streams still reasoning at the
 256-token limit. A separate test with 96 visible tokens per client
 measured 153.955 tokens/s. Quality remained at 10/12.
+
+With grouped prefill and adaptive eight-session MTP, the [later `30c3c4c`
+run](BENCHMARK.md#eight-client-qualification-30c3c4c) reached 196.484 aggregate
+tokens/s during reasoning and 173.712 tokens/s in the private visible-text
+test. Single-stream decode fell to 95.709 tokens/s. Cold 32K measured
+5,840.681 tokens/s and Quality remained at 10/12.
 
 `decode-attention` enables `NANO_GB10_DECODE_ATTENTION=1` alone.
 `throughput-attention` and `throughput-attention-sparse` add it to the

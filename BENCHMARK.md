@@ -2,22 +2,98 @@
 
 ## SparkModelBench v2 with vision (2026-12-19)
 
-The latest measured candidate is **`36631e0940a3`**. All four standard runs used a
+The latest measured candidate is **`30c3c4cccfe0`**. All five standard runs used a
 single GB10, 270,336 positions × 8 sessions, FP4 + MTP, six snapshots,
-`throughput-attention-sparse` and low reasoning effort. The historical
-V9 run predates vision. Each column represents one complete seven-lane run.
+`throughput-attention-sparse` and low reasoning effort. `30c3c4c` also enabled
+`NANO_GROUP_PREFILL=1` and `NANO_WIDE_MTP=1`, with `NANO_SPLIT_MTP=0`.
+The historical V9 run predates vision. Each column represents one complete
+seven-lane run.
 
-| Metric | V9 `6ec0d56` | `bcebbd2` | `384980d` | `36631e0` | Target |
-|---|---:|---:|---:|---:|---:|
-| Decode, geometric mean (tokens/s) | 96.506 | 96.147 | 96.834 | 96.471 | ≥100 |
-| Cold 32K prefill (tokens/s) | 5,202.028 | 5,459.499 | 5,737.733 | **5,842.544** | ≥5,800 |
-| Eight clients, aggregate (tokens/s) | 186.076 | 186.426 | 186.736 | 186.391 | 220–240 |
-| Quality | 10/12 | 10/12 | 10/12 | 10/12 | 12/12 |
-| SparkIndex 2.1, evaluated separately | 86.8 | 87.1 | 87.4 | 87.5 | >90 |
+| Metric | V9 `6ec0d56` | `bcebbd2` | `384980d` | `36631e0` | `30c3c4c` | Target |
+|---|---:|---:|---:|---:|---:|---:|
+| Decode, geometric mean (tokens/s) | 96.506 | 96.147 | 96.834 | 96.471 | 95.709 | ≥100 |
+| Cold 32K prefill (tokens/s) | 5,202.028 | 5,459.499 | 5,737.733 | **5,842.544** | **5,840.681** | ≥5,800 |
+| Eight clients, aggregate (tokens/s) | 186.076 | 186.426 | 186.736 | 186.391 | **196.484** | 220–240 |
+| Quality | 10/12 | 10/12 | 10/12 | 10/12 | 10/12 | 12/12 |
+| SparkIndex 2.1, historical snapshot `830aff7`, separate projections | 86.8 | 87.1 | 87.4 | 87.5 | 87.7 | >90 |
 
-SparkIndex uses relative references. Scoring all four together gives
+SparkIndex uses relative references. Scoring the first four together gives
 86.7, 87.0, 87.3 and 87.5. The first three together scored 86.8, 87.0
-and 87.4. All scores are local estimates. No result was submitted.
+and 87.4. The December 19 snapshot `3876718` gives **87.9 → 88.1** for
+`36631e0` and `30c3c4c`, adding each run separately after reproducing the
+public board byte for byte. Holding the public references fixed gives
+87.8 → 88.0. All scores are local estimates. No result was submitted.
+
+### Eight-client qualification: `30c3c4c`
+
+Eight-client throughput improved **5.41%**. All three rounds were faster
+than the corresponding rounds on `36631e0`: 199.943, 196.484 and 195.682
+tokens/s. The median round took 10.423235 s for 2,048 tokens, 183 ms over
+the first milestone of 200 tokens/s. Reaching 220 or 240 would require
+saving 1.114 or 1.890 s per median round.
+
+| Clients | Aggregate tokens/s, before → after | Median TTFT (s) | Decode tokens/s per stream |
+|---:|---:|---:|---:|
+| 1 | 76.800 → 76.685 | 0.176 → 0.176 | 80.785 → 80.648 |
+| 2 | 104.350 → 104.235 | 0.321 → 0.230 | 56.255 → 56.045 |
+| 4 | 140.942 → 145.061 | 0.604 → 0.391 | 39.162 → 39.338 |
+| 8 | 186.391 → 196.484 | 1.185 → 0.517 | 25.968 → 25.754 |
+
+The eight-client gain came from the earlier first SSE content. All 45
+streams reached the 256-token limit during reasoning with no visible text.
+In each eight-client round, wall time minus median first-token latency
+increased, by 244, 27 and 127 ms. This estimate includes client and server
+overhead. Even subtracting the entire initial wait would give at most
+210.56 tokens/s across these rounds. Counters recorded ten grouped prefills
+and 27 wide verification steps over the full suite. These totals cannot
+isolate the two options or identify the fallback step in a given round.
+
+The 232 standard requests completed without errors, rejections or
+cancellations. MTP accepted 47,050 of 69,772 proposals. Relative to
+`36631e0`, output hashes matched for 15 generations (40,539 tokens), 45
+concurrent streams and 15 cold prefills. All 15 replays matched. Maximum
+absolute NLL difference was zero over 47 segments and 52,384 tokens.
+Needles passed 24/24. All three C4 rounds completed, median 25.248 s.
+Quality failed the same checks on `statement-redact` and `payment-recovery`.
+The two Go tasks diverged after `run_tests` reported different durations;
+both passed in five fewer turns combined.
+
+Single-stream generation fell 0.79%, with 14 of 15 runs slower. Cold 32K
+reached 5,839.266, 5,840.681 and 5,843.123 tokens/s. Two of 780 GPU samples
+reported software thermal slowdown during the 32K interval. None did so
+during decode or concurrency. Peak temperature was 87 °C.
+
+#### Private controls
+
+The earlier `104ddfc` failed the cold FP32 logit comparison. Projecting
+each prompt at its own dense matrix size while sharing FP4 packing and
+routed expert projections restored bitwise parity. `30c3c4c` passed
+20,971,520 logit comparisons including replays, draft K/V and DSA key
+checks, and 384 stream checks on the full model.
+
+With eight jobs already queued and 96 visible tokens each, four alternating
+timed rounds per configuration gave these median end-to-end scheduler rates:
+
+| Admission | Ordinary | Split 4+4 | Forced native (test only) | Adaptive |
+|---|---:|---:|---:|---:|
+| Individual | 151.445 | 128.386 | 160.300 | 155.343 |
+| Grouped | 171.676 | 139.242 | 183.298 | 173.868 |
+
+Grouping improved all 16 comparisons at equal decoder settings. In ordinary
+mode the first two clients waited longer (292 ms each vs 104 and 208 ms);
+the last client waited 292 vs 834 ms. Split MTP needed 488 engine calls
+vs 380 ordinary calls. Forced native needed 259, adaptive 348. Adaptive
+used 17 wide steps per timed batch before falling back.
+
+In a separate HTTP container, the 32 visible outputs and usage matched.
+Median throughput after warmup rose 12.83%, from 153.955 to 173.712
+tokens/s. Vision, OCR, streaming, JSON and tools passed. The original
+512K × 4 vision service was healthy after 29 min 51 s of maintenance.
+
+Standard `raw/result.json` SHA-256:
+`d5e020086504091567e69f89b98f6cb22b0c69d974780f126f539ced4d56cfa2`.
+On the measurement host, `python3 -B receipts/segments_report.py verify`
+replays the comparison and verifies the local evidence offline.
 
 ### Third candidate: `36631e0`
 
