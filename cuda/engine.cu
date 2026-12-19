@@ -35,7 +35,10 @@ struct Layer {
     uint64_t w[20];
 };
 static_assert(sizeof(Layer) == 168);
-constexpr size_t cache_bytes(int capacity) { return size_t(capacity) * 9 * 640 * sizeof(BF); }
+constexpr size_t cache_bytes(int capacity, bool use_nvfp4 = false) {
+    return use_nvfp4 ? size_t(capacity) * 9 * (::nvfp4::KV_ROW_BYTES + ::nvfp4::KEY_STRIDE)
+                     : size_t(capacity) * 9 * 640 * sizeof(BF);
+}
 constexpr int LP_TILE = 256;
 constexpr size_t SCRATCH_BYTES =
     std::max(size_t(SELECT_BYTES), LP_TILE *size_t(VOCAB) * sizeof(float));
@@ -100,7 +103,8 @@ static_assert(sizeof(Snapshot) <= (32ULL << 20));
 #ifdef NANO_PAGED_CONTEXT
 static constexpr size_t MAX_SESSIONS = 2;
 extern "C" size_t nc_paged_bytes() { return PagedCache::total_bytes(); }
-static_assert(cache_bytes(CONTEXT) == PagedCache::bytes);
+static_assert(cache_bytes(CONTEXT, false) == PagedCache::bytes_for(false));
+static_assert(cache_bytes(CONTEXT, true) == PagedCache::bytes_for(true));
 #else
 static constexpr size_t MAX_SESSIONS = SLOTS;
 #endif
@@ -118,6 +122,7 @@ struct Session {
     cudaGraphExec_t graphs[GRAPH_SETS][GRAPHS + 1]{};
     int capacity = 0, pos = 0, allow = 0, exact = 0, cloned = 0, prompt_length = 0;
     bool ready = false;
+    bool nvfp4 = false;
     Filter filter = Filter::Off;
     int bank(size_t length) const {
         for (int i = 0; i < banks; ++i)
@@ -125,9 +130,15 @@ struct Session {
                 return i;
         return -1;
     }
-    BF *keys() const { return data + kv_offset(9, capacity); }
+    BF *keys() const {
+        if (nvfp4)
+            return reinterpret_cast<BF *>(reinterpret_cast<uint8_t *>(data) +
+                                          size_t(9) * capacity * ::nvfp4::KV_ROW_BYTES);
+        return data + kv_offset(9, capacity);
+    }
     Lane lane() const {
-        return {ws->recurrent_state, ws->history, data, keys(), ws, capacity, pos, allow};
+        return {ws->recurrent_state, ws->history, data, keys(), ws, capacity, pos, allow,
+                int(nvfp4)};
     }
 };
 // matvec reads the final normalized row with aligned vector loads.
@@ -310,6 +321,7 @@ struct Engine {
     BF *cache = nullptr;
     BF *keys = nullptr;
     int capacity = CONTEXT;
+    bool nvfp4 = false;
     Session sessions[SLOTS];
     size_t session_limit = MAX_SESSIONS;
 #ifdef NANO_PAGED_CONTEXT
@@ -507,13 +519,20 @@ struct Engine {
                     const int *index, bool query, const Lane *lanes = nullptr) {
         int n = g.n;
         BF *bank = keys + slot * capacity * 128;
+        uint8_t *bank_bytes =
+            reinterpret_cast<uint8_t *>(keys) + size_t(slot) * capacity * ::nvfp4::KEY_STRIDE;
+        const void *key_bank = nvfp4 ? static_cast<const void *>(bank_bytes)
+                                     : static_cast<const void *>(bank);
         auto *read = slot == 8 ? nullptr : weight(w[0]);
         if constexpr (Capacity == CHUNK) {
             norm<D><<<n, 256>>>(streams, read, weight(w[1]), dsa->normed);
             g.project(weight(w[12]), nullptr, 128, D, false, dsa->projected, dsa->normed);
             index_norm<128>
                 <<<n, 128>>>(dsa->projected, weight(w[13]), weight(w[14]), dsa->projected);
-            index_fp8<<<n, 128>>>(dsa->projected, bank, position, index);
+            if (nvfp4)
+                write_index_nvfp4(dsa->projected, bank_bytes, n, position, index, nullptr, slot);
+            else
+                index_fp8<<<n, 128>>>(dsa->projected, bank, position, index);
             if (!query || (!position && n <= WINDOW))
                 return;
             // The first window remains dense. Compute queries and the causal
@@ -530,8 +549,8 @@ struct Engine {
             if (g.status != CUBLAS_STATUS_SUCCESS)
                 return;
             index_fp8<<<4 * n, 128>>>(dsa->query, dsa->query, 0, nullptr);
-            select_dsa(dsa->query, bank, dsa->weights, dsa->selected, scratch, n, position + skip,
-                       index, lanes, slot, pipeline);
+            select_dsa(dsa->query, key_bank, dsa->weights, dsa->selected, scratch, n,
+                       position + skip, index, lanes, slot, pipeline, nvfp4);
             return;
         } else {
             // These scratch rows are dead at attention entry. The main
@@ -539,7 +558,10 @@ struct Engine {
             norm<D><<<n, 256>>>(streams, read, weight(w[1]), r->ff);
             matvec<<<dim3(16, n), 256>>>(weight(w[12]), r->ff, r->mixed, 128, D);
             index_norm<128><<<n, 128>>>(r->mixed, weight(w[13]), weight(w[14]), r->mixed);
-            index_fp8<<<n, 128>>>(r->mixed, bank, position, index, lanes, slot);
+            if (nvfp4)
+                write_index_nvfp4(r->mixed, bank_bytes, n, position, index, lanes, slot);
+            else
+                index_fp8<<<n, 128>>>(r->mixed, bank, position, index, lanes, slot);
             if (!query || dense_only)
                 return;
             matvec<<<dim3(1, n), 256>>>(weight(w[19]), r->ff, r->mixed, 4, D);
@@ -548,8 +570,8 @@ struct Engine {
             matvec<<<dim3(64, n), 256>>>(weight(w[17]), r->ff, r->mixed, 512, D);
             index_fp8<<<4 * n, 128>>>(r->mixed, dsa->query, 0, nullptr);
         }
-        select_dsa(dsa->query, bank, dsa->weights, dsa->selected, scratch, n, position, index,
-                   lanes, slot);
+        select_dsa(dsa->query, key_bank, dsa->weights, dsa->selected, scratch, n, position, index,
+                   lanes, slot, false, nvfp4);
     }
 
     cublasStatus_t score_rows(const BF *streams, const uint32_t *next, int count) {
@@ -591,8 +613,14 @@ struct Engine {
             matvec<<<dim3(32, n), 256>>>(weight(w[5]), r->x, r->k, 256, D);
             matvec<<<dim3(32, n), 256>>>(weight(w[6]), r->x, r->v, 256, D);
         }
-        cache_rows<<<dim3(4, n), 128>>>(r->k, r->v, cache + kv_offset(8, capacity), position, index,
-                                        lanes, 8);
+        if (nvfp4) {
+            uint8_t *kv_layer = reinterpret_cast<uint8_t *>(cache) +
+                                size_t(8) * capacity * ::nvfp4::KV_ROW_BYTES;
+            write_cache_rows_nvfp4(r->k, r->v, kv_layer, n, position, index, lanes, 8);
+        } else {
+            cache_rows<<<dim3(4, n), 128>>>(r->k, r->v, cache + kv_offset(8, capacity), position,
+                                            index, lanes, 8);
+        }
         return gemm.status;
     }
 
@@ -640,14 +668,27 @@ struct Engine {
             matvec<<<dim3(D / 8, Batch), 256>>>(weight(w[14]), r->latent, r->extra, D, 768);
     }
 
-    void attend_step(const float *query, const BF *kv, float *out, int n, const int *index,
-                     const Lane *lanes = nullptr, int slot = 0) {
-        if (gb10_decode_attention && (index || lanes))
-            decode_heads::launch(decode_heads::mode(dense_only, n), dense_only, query, kv, out,
-                                 prompt->scores, n, index, dsa->selected, lanes, slot);
+    uint8_t *nv_layer(int slot) const {
+        return reinterpret_cast<uint8_t *>(cache) +
+               size_t(slot) * capacity * ::nvfp4::KV_ROW_BYTES;
+    }
+
+    void attend_step(const float *query, const BF *kv, const uint8_t *kv_nv, float *out, int n,
+                     const int *index, const Lane *lanes = nullptr, int slot = 0) {
+        if (gb10_decode_attention && (index || lanes)) {
+            if (nvfp4)
+                decode_heads::launch_nvfp4(decode_heads::mode(dense_only, n), dense_only, query,
+                                           kv_nv, out, prompt->scores, n, index, dsa->selected,
+                                           lanes, slot);
+            else
+                decode_heads::launch(decode_heads::mode(dense_only, n), dense_only, query, kv, out,
+                                     prompt->scores, n, index, dsa->selected, lanes, slot);
+        } else if (nvfp4)
+            decode_attention_nvfp4(query, kv_nv, out, prompt->scores, n, position + 1, index,
+                                   dsa->selected, lanes, slot);
         else
-            decode_attention(query, kv, out, prompt->scores, n, position + 1, index, dsa->selected,
-                             lanes, slot);
+            decode_attention(query, kv, out, prompt->scores, n, position + 1, index,
+                             dsa->selected, lanes, slot);
     }
 
     void propose(int i, bool sparse = false) {
@@ -655,7 +696,8 @@ struct Engine {
         auto *index = s->step.draft_position + i;
         draft_cache<1>(r, s->step.ids + i, s->last, 1, index, true);
         compressed_mv(packed[72][4], r->x, r->q, 4096, D);
-        attend_step(r->q, cache + kv_offset(8, capacity), r->mixed, 1, index);
+        attend_step(r->q, nvfp4 ? nullptr : cache + kv_offset(8, capacity),
+                    nvfp4 ? nv_layer(8) : nullptr, r->mixed, 1, index);
         compressed_mv<1, true>(packed[72][7], r->mixed, r->update, D, 4096);
 
         auto *w = layer[73].w;
@@ -970,29 +1012,51 @@ struct Engine {
                     project(4, r->q, 4096);
                 project(5, r->k, 256);
                 project(6, r->v, 256);
-                auto *kv = cache + kv_offset(l.slot, capacity);
-                cache_rows<<<dim3(4, n), 128>>>(r->k, r->v, kv, position, index, lanes, l.slot);
+                BF *kv = nvfp4 ? nullptr : cache + kv_offset(l.slot, capacity);
+                uint8_t *kv_nv = nvfp4 ? nv_layer(l.slot) : nullptr;
+                if (nvfp4) {
+                    write_cache_rows_nvfp4(r->k, r->v, kv_nv, n, position, index, lanes,
+                                           l.slot);
+                } else {
+                    cache_rows<<<dim3(4, n), 128>>>(r->k, r->v, kv, position, index, lanes,
+                                                    l.slot);
+                }
                 if (fast) {
                     // K and V are cached, so Q can keep the BF16 projection buffer.
                     project(4, nullptr, 4096);
-                    if (position)
-                        fast_attend(gemm, kv, dsa->selected, gb10_kernels,
-                                    stage_queries(pipeline, position + n));
-                    else if (n == CHUNK)
-                        first_pair_attention(gemm, kv, dsa->selected, gb10_kernels, pipeline);
-                    else
-                        gemm.attend(prompt->result, kv, prompt->input);
+                    if (nvfp4) {
+                        if (position)
+                            fast_attend<true>(gemm, kv_nv, dsa->selected, gb10_kernels,
+                                              stage_queries(pipeline, position + n));
+                        else if (n == CHUNK)
+                            first_pair_attention<true>(gemm, kv_nv, dsa->selected, gb10_kernels,
+                                                       pipeline);
+                        else
+                            gemm.attend(prompt->result, kv_nv, prompt->input);
+                    } else {
+                        if (position)
+                            fast_attend(gemm, kv, dsa->selected, gb10_kernels,
+                                        stage_queries(pipeline, position + n));
+                        else if (n == CHUNK)
+                            first_pair_attention(gemm, kv, dsa->selected, gb10_kernels, pipeline);
+                        else
+                            gemm.attend(prompt->result, kv, prompt->input);
+                    }
                     width = 4096;
                     gemm.low_input =
                         gb10_kernels && n >= 2048
                             ? packing::launch<2, true, false>(prompt->input, prompt->low, n, width)
                             : pack_fp4<4, true>(prompt->input, prompt->low, n, width);
                 } else {
-                    if constexpr (block)
-                        attention<4><<<dim3(4, n), 256>>>(r->q, kv, r->mixed, position + 1, index,
-                                                          dsa->selected);
-                    else
-                        attend_step(r->q, kv, r->mixed, n, index, lanes, l.slot);
+                    if constexpr (block) {
+                        if (nvfp4)
+                            attention_nvfp4<4><<<dim3(4, n), 256>>>(
+                                r->q, kv_nv, r->mixed, position + 1, index, dsa->selected);
+                        else
+                            attention<4><<<dim3(4, n), 256>>>(r->q, kv, r->mixed, position + 1,
+                                                              index, dsa->selected);
+                    } else
+                        attend_step(r->q, kv, kv_nv, r->mixed, n, index, lanes, l.slot);
                     input(r->mixed, 4096, true);
                 }
                 project(7, r->update, D);
@@ -1083,10 +1147,11 @@ struct MemoryBudget {
 };
 static_assert(sizeof(MemoryBudget) == 40);
 
-static MemoryBudget memory_budget(size_t bytes, size_t extra, size_t fp4, size_t sessions, int banks) {
+static MemoryBudget memory_budget(size_t bytes, size_t extra, size_t fp4, size_t sessions, int banks,
+                                  bool use_nvfp4) {
     size_t fixed = bytes + sizeof(Prompt) + extra + fp4 + sizeof(IndexBuffers) + SCRATCH_BYTES;
     size_t session = sessions * (sizeof(Workspace) + banks * sizeof(Snapshot) + CONTEXT * sizeof(uint32_t));
-    size_t cache = sessions * cache_bytes(CONTEXT);
+    size_t cache = sessions * cache_bytes(CONTEXT, use_nvfp4);
     constexpr size_t margin = 4ULL << 30;
     return {fixed, session, cache, margin, fixed + session + cache + margin};
 }
@@ -1095,18 +1160,19 @@ static MemoryBudget memory_budget(size_t bytes, size_t extra, size_t fp4, size_t
 // Host-only estimate from validated tensor metadata. Neither sizing pass
 // launches a kernel before the corresponding destination has been allocated.
 extern "C" const char *nc_memory_budget(size_t bytes, const Layer *layers, size_t sessions, int banks,
-                                        MemoryBudget *out) {
+                                        bool use_nvfp4, MemoryBudget *out) {
     if (!sessions || sessions > MAX_SESSIONS || (banks != 2 && banks != SNAPSHOTS))
         return "invalid cache configuration";
     Engine sizes{};
     std::memcpy(sizes.layer, layers, sizeof(sizes.layer));
-    *out = memory_budget(bytes, sizes.layout(), sizes.dense_layout(), sessions, banks);
+    *out = memory_budget(bytes, sizes.layout(), sizes.dense_layout(), sessions, banks, use_nvfp4);
     return nullptr;
 }
 
-static const char *init_pages(Session &seq) {
-    if (auto *error = seq.pages.open())
+static const char *init_pages(Session &seq, bool use_nvfp4 = false) {
+    if (auto *error = seq.pages.open(use_nvfp4))
         return error;
+    seq.nvfp4 = use_nvfp4;
     seq.capacity = CONTEXT; // Fixed virtual stride, independent of mapped rows.
     seq.data = seq.pages.data();
     return nullptr;
@@ -1136,7 +1202,7 @@ extern "C" const char *nc_open(Engine **handle, size_t bytes, const Layer *layer
                                const uint64_t *top, size_t context, size_t reserved, int banks,
                                bool fast_top_k, bool fused_prefill, bool native_expert,
                                bool gb10_kernels, bool shared_int4, bool pipeline, bool gb10_fusion,
-                               bool gb10_projections, bool gb10_decode_attention) {
+                               bool gb10_projections, bool gb10_decode_attention, bool use_nvfp4) {
     if (context != CONTEXT || !reserved || reserved > MAX_SESSIONS ||
         (banks != 2 && banks != SNAPSHOTS))
         return "invalid cache configuration";
@@ -1162,6 +1228,7 @@ extern "C" const char *nc_open(Engine **handle, size_t bytes, const Layer *layer
     e->gb10_fusion = gb10_fusion;
     e->gb10_projections = gb10_projections;
     e->gb10_decode_attention = gb10_decode_attention;
+    e->nvfp4 = use_nvfp4;
     std::memcpy(e->layer, layers, sizeof(e->layer));
     std::memcpy(e->top, top, sizeof(e->top));
     size_t extra = e->layout();
@@ -1170,7 +1237,7 @@ extern "C" const char *nc_open(Engine **handle, size_t bytes, const Layer *layer
     auto fp4 = e->dense_layout();
     for (auto &seq : e->sessions)
         seq.banks = banks;
-    size_t required = memory_budget(bytes, extra, fp4, reserved, banks).required_bytes;
+    size_t required = memory_budget(bytes, extra, fp4, reserved, banks, e->nvfp4).required_bytes;
     if (free < required) {
         if (FILE *info = fopen("/proc/meminfo", "r")) {
             char line[256];
@@ -1189,12 +1256,13 @@ extern "C" const char *nc_open(Engine **handle, size_t bytes, const Layer *layer
     for (size_t i = 0; i < reserved; ++i) {
         auto &seq = e->sessions[i];
         seq.capacity = CONTEXT;
+        seq.nvfp4 = e->nvfp4;
         TRY(cudaMalloc(&seq.ws, sizeof(Workspace)));
 #ifdef NANO_PAGED_CONTEXT
-        if (auto *error = init_pages(seq))
+        if (auto *error = init_pages(seq, e->nvfp4))
             return error;
 #else
-        TRY(cudaMalloc(&seq.data, cache_bytes(CONTEXT)));
+        TRY(cudaMalloc(&seq.data, cache_bytes(CONTEXT, e->nvfp4)));
 #endif
         if (reserved > 1)
             TRY(cudaMalloc(&seq.saved, seq.banks * sizeof(Snapshot)));
@@ -1407,16 +1475,30 @@ static const char *reserve(Session &seq, int needed, int keep) {
     int capacity = std::min(CONTEXT, std::max({16384, 2 * seq.capacity, needed + 8192}));
     capacity = (capacity + 2047) / 2048 * 2048;
     BF *data = nullptr;
-    TRY(cudaMalloc(&data, cache_bytes(capacity)));
+    TRY(cudaMalloc(&data, cache_bytes(capacity, seq.nvfp4)));
     if (keep) {
         // The last MTP pair may be absent and is reconstructed before use.
-        auto rc = cudaMemcpy2D(data, capacity * 512 * sizeof(BF), seq.data,
-                               seq.capacity * 512 * sizeof(BF), keep * 512 * sizeof(BF), 9,
-                               cudaMemcpyDeviceToDevice);
-        if (!rc)
-            rc = cudaMemcpy2D(data + kv_offset(9, capacity), capacity * 128 * sizeof(BF), seq.keys(),
-                              seq.capacity * 128 * sizeof(BF), keep * 128 * sizeof(BF), 9,
+        cudaError_t rc;
+        if (seq.nvfp4) {
+            auto *dst = reinterpret_cast<uint8_t *>(data);
+            auto *src = reinterpret_cast<uint8_t *>(seq.data);
+            constexpr size_t kv = ::nvfp4::KV_ROW_BYTES, key = ::nvfp4::KEY_STRIDE;
+            rc = cudaMemcpy2D(dst, size_t(capacity) * kv, src, size_t(seq.capacity) * kv,
+                              size_t(keep) * kv, 9, cudaMemcpyDeviceToDevice);
+            if (!rc)
+                rc = cudaMemcpy2D(dst + size_t(9) * capacity * kv, size_t(capacity) * key,
+                                  src + size_t(9) * seq.capacity * kv,
+                                  size_t(seq.capacity) * key, size_t(keep) * key, 9,
+                                  cudaMemcpyDeviceToDevice);
+        } else {
+            rc = cudaMemcpy2D(data, capacity * 512 * sizeof(BF), seq.data,
+                              seq.capacity * 512 * sizeof(BF), keep * 512 * sizeof(BF), 9,
                               cudaMemcpyDeviceToDevice);
+            if (!rc)
+                rc = cudaMemcpy2D(data + kv_offset(9, capacity), capacity * 128 * sizeof(BF),
+                                  seq.keys(), seq.capacity * 128 * sizeof(BF),
+                                  keep * 128 * sizeof(BF), 9, cudaMemcpyDeviceToDevice);
+        }
         if (rc) {
             cudaFree(data);
             return cudaGetErrorString(rc);
@@ -1727,11 +1809,27 @@ extern "C" const char *nc_clone_prefix(Engine *e, size_t from, size_t to, size_t
     }
     auto copy = [&](BF *out, const BF *in, size_t cols) -> cudaError_t {
 #ifdef NANO_PAGED_CONTEXT
-        size_t width = cols * sizeof(BF) / sizeof(uint4);
+        size_t row_bytes = e->nvfp4 ? (cols == 512 ? ::nvfp4::KV_ROW_BYTES : ::nvfp4::KEY_STRIDE)
+                                    : cols * sizeof(BF);
+        size_t width = row_bytes / sizeof(uint4);
         copy_prefix_rows<<<dim3((length * width + 255) / 256, 9), 256>>>(
             reinterpret_cast<uint4 *>(out), reinterpret_cast<const uint4 *>(in), length, width);
         return cudaGetLastError();
 #else
+        if (e->nvfp4) {
+            size_t row_bytes = cols == 512 ? ::nvfp4::KV_ROW_BYTES : ::nvfp4::KEY_STRIDE;
+            auto *out_bytes = reinterpret_cast<uint8_t *>(out);
+            auto *in_bytes = reinterpret_cast<const uint8_t *>(in);
+            auto rc = cudaMemcpy2DAsync(out_bytes, size_t(dst.capacity) * row_bytes, in_bytes,
+                                        size_t(src.capacity) * row_bytes, length * row_bytes, 8,
+                                        cudaMemcpyDeviceToDevice, cudaStreamPerThread);
+            if (rc || length == 1)
+                return rc;
+            return cudaMemcpyAsync(out_bytes + size_t(8) * dst.capacity * row_bytes,
+                                   in_bytes + size_t(8) * src.capacity * row_bytes,
+                                   (length - 1) * row_bytes, cudaMemcpyDeviceToDevice,
+                                   cudaStreamPerThread);
+        }
         size_t dp = dst.capacity * cols * sizeof(BF), sp = src.capacity * cols * sizeof(BF);
         auto rc = cudaMemcpy2DAsync(out, dp, in, sp, length * cols * sizeof(BF), 8,
                                     cudaMemcpyDeviceToDevice, cudaStreamPerThread);

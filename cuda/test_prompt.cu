@@ -1,4 +1,5 @@
 #include "prefill.cuh"
+#include "test_kv_nvfp4.cuh"
 #include <cassert>
 #include <cmath>
 #include <cstdio>
@@ -109,6 +110,29 @@ void check_attention(int n) {
     assert(gemm.status == CUBLAS_STATUS_SUCCESS);
     assert(cudaDeviceSynchronize() == cudaSuccess);
     assert(!memcmp(ref, actual, sizeof(float) * 4096 * start));
+    // NVFP4 cache: both scalar attention and dense cuBLAS scratch paths.
+    for (int i = 0; i < n * 512; i++)
+        kv[i] = float(BF(((i * 13 + i / 31) % 97 - 48) * 0.03125f));
+    auto *nv = allocate<uint8_t>(size_t(n) * ::nvfp4::KV_ROW_BYTES);
+    auto *oracle = allocate<BF>(size_t(n) * 512);
+    quantize_contiguous_rows(kv, nv, n);
+    int count = n * 512;
+    dequantize_kv_nvfp4<<<(count + 255) / 256, 256>>>(nv, oracle, count);
+    assert(cudaDeviceSynchronize() == cudaSuccess);
+    attention<4><<<dim3(4, n), 256>>>(q, oracle, ref, 1);
+    attention_nvfp4<4><<<dim3(4, n), 256>>>(q, nv, actual, 1);
+    assert(cudaDeviceSynchronize() == cudaSuccess);
+    assert(!memcmp(ref, actual, sizeof(float) * n * 4096));
+    cast_rows<<<n * 16, 256>>>(q, p->result, n * 4096);
+    gemm.attend(p->result, oracle, p->input);
+    cast_rows<<<n * 16, 256>>>(p->input, ref, n * 4096);
+    gemm.attend(p->result, nv, p->input);
+    cast_rows<<<n * 16, 256>>>(p->input, actual, n * 4096);
+    assert(gemm.status == CUBLAS_STATUS_SUCCESS);
+    assert(cudaDeviceSynchronize() == cudaSuccess);
+    assert(!memcmp(ref, actual, sizeof(float) * n * 4096));
+    assert(cudaFree(oracle) == cudaSuccess);
+    assert(cudaFree(nv) == cudaSuccess);
     assert(cublasDestroy(handle) == CUBLAS_STATUS_SUCCESS);
     for (auto ptr : {kv, q, ref, actual})
         cudaFree(ptr);

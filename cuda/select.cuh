@@ -139,6 +139,94 @@ __global__ void score(const BF *__restrict__ query, const BF *__restrict__ keys,
     }
 }
 
+// NVFP4 index key variant: keys are 80-byte rows of two 64-element blocks.
+// Scores use the dequantized BF16 key values, matching the legacy kernel.
+template <bool Decode>
+__global__ void score_nvfp4(const BF *__restrict__ query, const uint8_t *__restrict__ keys,
+                            const BF *__restrict__ weights, Workspace *ws, int n, int start,
+                            const int *position, const Lane *lanes = nullptr, int layer = 0) {
+    int dest = lanes ? blockIdx.y : 0;
+    if (lanes) {
+        start = lanes[dest].position;
+        n = 1;
+        query += dest * 512;
+        weights += dest * 4;
+        keys = reinterpret_cast<const uint8_t *>(lanes[dest].keys) +
+               size_t(layer) * lanes[dest].capacity * ::nvfp4::KEY_STRIDE;
+    }
+    if (position)
+        start = *position;
+    int length = start + n;
+    int t = threadIdx.x, warp = t / 32, r = t / 4 % 8, sub = t % 4;
+    int first = Decode ? 0 : blockIdx.x * 16;
+    int base = Decode ? (blockIdx.x * 4 + warp) * 32 : blockIdx.y * 64;
+    if (length <= WINDOW || base >= min(length, start + first + 16))
+        return;
+    __shared__ uint4 cache[Decode ? 1 : 128 * 16];
+    if constexpr (!Decode) {
+#pragma unroll
+        for (int i = t; i < 128 * 16; i += 128) {
+            int row = i / 16, col = i % 16;
+            int q = first + row / 32 * 8 + row % 8;
+            int head = min(q, n - 1) * 4 + row / 8 % 4;
+            if (row < 64)
+                cache[slot(row, col)] = load8(query + head * 128 + col * 8);
+            else
+                cache[slot(row, col)] = nvfp4_kv_load8_u4(
+                    keys + min(base + row - 64, length - 1) * ::nvfp4::KEY_STRIDE, col * 8);
+        }
+        __syncthreads();
+    }
+    int row = first + (Decode ? 0 : warp / 2 * 8) + r;
+    int key = base + (Decode ? 0 : warp % 2 * 32);
+    float acc[2][4][4] = {};
+#pragma unroll
+    for (int p = 0; p < 4; p++) {
+        int col = p * 4 + sub;
+        uint4 q[4], k[4];
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+            if constexpr (Decode) {
+                q[i] = load8(query + (min(row, n - 1) * 4 + i) * 128 + col * 8);
+                k[i] = nvfp4_kv_load8_u4(
+                    keys + min(key + i * 8 + r, length - 1) * ::nvfp4::KEY_STRIDE, col * 8);
+            } else {
+                q[i] = cache[slot(warp / 2 * 32 + r + i * 8, col)];
+                k[i] = cache[slot(64 + warp % 2 * 32 + r + i * 8, col)];
+            }
+        }
+#pragma unroll
+        for (int h = 0; h < 2; h++) {
+            uint4 a = q[2 * h], b = q[2 * h + 1];
+#pragma unroll
+            for (int i = 0; i < 4; i++) {
+                mma(acc[h][i], a.x, b.x, a.y, b.y, k[i].x, k[i].y);
+                mma(acc[h][i], a.z, b.z, a.w, b.w, k[i].z, k[i].w);
+            }
+        }
+    }
+    if (row >= n || start + row < WINDOW)
+        return;
+    float w[4];
+#pragma unroll
+    for (int h = 0; h < 4; h++)
+        w[h] = float(weights[row * 4 + h]);
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+        unsigned pair[2];
+#pragma unroll
+        for (int j = 0; j < 2; j++) {
+            float s = 0;
+#pragma unroll
+            for (int h = 0; h < 4; h++)
+                s = fmaf(w[h], fmaxf(acc[h / 2][i][2 * (h % 2) + j], 0.f), s);
+            pair[j] = ordered(s);
+        }
+        auto *dst = ws->scores[dest + row] + key + i * 8 + sub * 2;
+        memcpy(__builtin_assume_aligned(dst, 8), pair, 8);
+    }
+}
+
 // Exclusive block prefix sum. Only one partial sum per warp goes through
 // shared memory. The caller synchronizes before reusing the same storage.
 template <int Threads> __device__ inline int prefix(int x, int *partial) {
@@ -435,9 +523,10 @@ constexpr size_t SELECT_BYTES = sizeof(dsa::Workspace);
 // Query and key rows are 16-byte aligned. Dense rows (prefix <= WINDOW)
 // leave output untouched. Sparse rows return absolute indices in ascending
 // order, with smaller indices winning ties. The scratch buffer is stream-local.
-inline void select_dsa(const BF *query, const BF *keys, const BF *weights, int *output,
+inline void select_dsa(const BF *query, const void *keys, const BF *weights, int *output,
                        void *scratch, int n, int start, const int *position,
-                       const Lane *lanes = nullptr, int layer = 0, bool cached = false) {
+                       const Lane *lanes = nullptr, int layer = 0, bool cached = false,
+                       bool nvfp4 = false) {
     if (!position && !lanes && start + n <= WINDOW)
         return;
     auto *ws = static_cast<dsa::Workspace *>(scratch);
@@ -448,16 +537,25 @@ inline void select_dsa(const BF *query, const BF *keys, const BF *weights, int *
         int first = start + offset;
         bool prune = rows > 8 && first >= dsa::prune_start;
         if (rows <= 8) {
-            dsa::score<true><<<dim3((length + 127) / 128, lanes ? rows : 1), 128>>>(
-                q, keys, w, ws, rows, first, position, lanes, layer);
+            if (nvfp4)
+                dsa::score_nvfp4<true><<<dim3((length + 127) / 128, lanes ? rows : 1), 128>>>(
+                    q, static_cast<const uint8_t *>(keys), w, ws, rows, first, position, lanes,
+                    layer);
+            else
+                dsa::score<true><<<dim3((length + 127) / 128, lanes ? rows : 1), 128>>>(
+                    q, static_cast<const BF *>(keys), w, ws, rows, first, position, lanes, layer);
             for (int shift : {21, 10, 0}) {
                 dsa::decode_hist<<<dim3(dsa::parts, rows), dsa::threads>>>(ws, first, position,
                                                                            shift, lanes);
                 dsa::decode_cut<<<rows, dsa::threads>>>(ws, first, position, shift, lanes);
             }
         } else {
-            dsa::score<false><<<dim3((rows + 15) / 16, (length + 63) / 64), 128>>>(
-                q, keys, w, ws, rows, first, nullptr);
+            if (nvfp4)
+                dsa::score_nvfp4<false><<<dim3((rows + 15) / 16, (length + 63) / 64), 128>>>(
+                    q, static_cast<const uint8_t *>(keys), w, ws, rows, first, nullptr);
+            else
+                dsa::score<false><<<dim3((rows + 15) / 16, (length + 63) / 64), 128>>>(
+                    q, static_cast<const BF *>(keys), w, ws, rows, first, nullptr);
             if (prune) {
                 dsa::estimate<<<rows, dsa::threads>>>(ws, first);
                 dsa::prune<<<rows, dsa::warps * 32>>>(ws, first);

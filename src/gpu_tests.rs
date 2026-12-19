@@ -186,7 +186,10 @@ fn context_run(limit: usize) -> Result<()> {
     })?;
     assert_eq!([first, fork], [expected[0]; 2]);
     #[cfg(feature = "paged-context")]
-    assert_eq!(crate::engine::paged_bytes(), 2 * limit * 9 * 640 * 2);
+    assert_eq!(
+        crate::engine::paged_bytes(),
+        2 * crate::engine::kv_cache_bytes(limit, crate::tuning().kv_nvfp4)
+    );
     let mut got = [vec![first], vec![fork]];
     let mut drafts = 0;
     let mut accepted = 0;
@@ -213,7 +216,10 @@ fn context_run(limit: usize) -> Result<()> {
     #[cfg(feature = "paged-context")]
     {
         engine.reclaim(1, false)?;
-        assert_eq!(crate::engine::paged_bytes(), limit * 9 * 640 * 2);
+        assert_eq!(
+            crate::engine::paged_bytes(),
+            crate::engine::kv_cache_bytes(limit, crate::tuning().kv_nvfp4)
+        );
         engine.reclaim(0, true)?;
         assert_eq!(start(&mut engine, 0, &ids, ids.len(), length)?, first);
         engine.reclaim(0, false)?;

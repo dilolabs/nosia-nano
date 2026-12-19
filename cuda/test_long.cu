@@ -2,6 +2,7 @@
 #define CHECK_SPARSE_REFERENCE
 #include "long.cuh"
 #include "sparse.cuh"
+#include "test_kv_nvfp4.cuh"
 #include <cassert>
 #include <cstdio>
 
@@ -85,6 +86,36 @@ int main() {
         assert(!memcmp(ref, p->input, bytes));
     }
     puts("Sparse attention: staged queries exact on both PV paths");
+    auto *nv = allocate<uint8_t>(2 * WINDOW * ::nvfp4::KV_ROW_BYTES);
+    auto *oracle = allocate<BF>(2 * WINDOW * 512);
+    auto *ref_nv = allocate<BF>(4096 * n);
+    auto *actual_nv = allocate<BF>(4096 * n);
+    quantize_contiguous_rows(compact, nv, 2 * WINDOW);
+    int count = 2 * WINDOW * 512;
+    dequantize_kv_nvfp4<<<(count + 255) / 256, 256>>>(nv, oracle, count);
+    assert(cudaDeviceSynchronize() == cudaSuccess);
+    for (int i = 0; i < n * 4096; ++i)
+        p->result[i] = BF(((i * 23 + i / 71) % 73 - 36) * 0.03125f);
+    for (bool buffered : {false, true}) {
+        for (bool staged : {false, true}) {
+            g.n = n;
+            g.status = CUBLAS_STATUS_SUCCESS;
+            fast_attend(g, oracle, indices, buffered, staged);
+            assert(g.status == CUBLAS_STATUS_SUCCESS);
+            assert(cudaMemcpy(ref_nv, p->input, bytes, cudaMemcpyDeviceToDevice) == cudaSuccess);
+            g.status = CUBLAS_STATUS_SUCCESS;
+            fast_attend<true>(g, nv, indices, buffered, staged);
+            assert(g.status == CUBLAS_STATUS_SUCCESS);
+            assert(cudaMemcpy(actual_nv, p->input, bytes, cudaMemcpyDeviceToDevice) ==
+                   cudaSuccess);
+            assert(!memcmp(ref_nv, actual_nv, bytes));
+        }
+    }
+    puts("Sparse attention NVFP4: sparse and staged queries exact on both PV paths");
+    cudaFree(actual_nv);
+    cudaFree(ref_nv);
+    cudaFree(oracle);
+    cudaFree(nv);
     cudaFree(ref);
     cudaFree(compact);
     auto logit = allocate<float>(n * VOCAB);

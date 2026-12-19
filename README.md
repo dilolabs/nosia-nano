@@ -193,17 +193,56 @@ NANO_PROFILE=1m-experimental docker compose build nano
 MODEL_DIR="$MODEL_DIR" bash tests/paged.sh
 ```
 
+The same engine can run directly without Docker. The binary takes the
+checkpoint directory as its first argument:
+
+```bash
+cargo build --release --frozen --features paged-context
+NANO_BIND=192.0.2.10 NANO_API_KEY_FILE="$HOME/.config/nosia-nano/api-key" \
+  NANO_SESSIONS=2 NANO_KV_CACHE=nvfp4 \
+  target/release/nosia-nano "$MODEL_DIR" serve 8024
+```
+
 The smoke test checks Compose, inspects the local checkpoint metadata and
 rejects three sessions before loading weights. It leaves the running API
-alone. See [the qualification protocol](BENCHMARK.md#80-experimental-context)
+alone. `scripts/start-engine.sh` starts the engine in the background and
+waits for `/health`, and also provides `stop`, `restart`, `status` and `logs`
+actions with `--port`, `--bind`, `--sessions`, `--kv-cache`, `--model` and
+`--key-file` options. See [the qualification protocol](BENCHMARK.md#80-experimental-context)
 before running inference. Keep production on a previously qualified build.
 
-Each session reserves a fixed 11.25 GiB virtual address range. K/V and DSA
-storage grows in blocks of 8,192 positions on the GB10. At idle, Nano frees
+Each session reserves a fixed virtual address range: 11.25 GiB for the
+default E4M3 cache or 3.234375 GiB with `NANO_KV_CACHE=nvfp4`. K/V and DSA
+storage grows in blocks on the GB10: 8,192 positions per mapping for E4M3
+and 131,072 positions per 414 MiB mapping for NVFP4. At idle, Nano frees
 complete blocks beyond the saved prompt. The startup check still budgets for
-full occupancy. `inspect` prints a JSON estimate for each session count.
-Other processes may allocate memory later, so admission cannot guarantee
-that every future allocation will succeed.
+full occupancy. `inspect` prints a JSON estimate for each session count,
+including the selected cache layout. Other processes may allocate memory
+later, so admission cannot guarantee that every future allocation will
+succeed.
+
+#### NVFP4 cache layout
+
+`NANO_KV_CACHE` selects `e4m3` (default) or `nvfp4` for K/V and DSA keys.
+The NVFP4 block is 36 bytes: four UE4M3 scales for the sixteen-element
+sub-blocks and 32 bytes of packed E2M1 nibbles, matching the reference
+`block_nvfp4` (`ggml-common.h:238-244`) and `kvalues_mxfp4`
+(`ggml-common.h:1156-1159`). Quantization and decode follow
+`quantize_row_nvfp4_ref` (`ggml-quants.c:381-414`) and the UE4M3 decode in
+`ggml-impl.h:555-600`. A layer and token uses 288 bytes for 256 K and 256 V
+values (four blocks each) and a DSA key uses 72 bytes in an 80-byte stride
+with eight trailing zero bytes: 368 bytes per layer and token, 3,312 bytes
+per token across nine layers. One 1M session uses 3,472,883,712 bytes
+instead of 12,079,595,520, a ratio of 3.478. An invalid value fails startup.
+
+Two deviations from the llama.cpp reference are intentional. One variable
+switches K/V, V and DSA keys together where the reference has separate
+`-ctk` and `-ctv` arguments; and this engine converts NVFP4 values to BF16
+when loading a tile or scratch, then runs its existing BF16 MMA, WMMA and
+cuBLAS paths instead of the reference's Q8 dot-product and FP4 paths. The
+scalar block quantizer, packed bytes and dequantized values match the
+reference oracle exactly. The `nosia_nvfp4_kv_enabled` gauge reports the
+active mode.
 
 If a failed request leaves unusable mappings, Nano resets that session.
 Failed cleanup is retried once before retiring the slot. When all sessions
@@ -424,6 +463,7 @@ change at a time on the same machine before using it for inference.
 | `NANO_GB10_DECODE_ATTENTION` | `0` | Limit the query grid and tune value loads for target and draft decode attention. Exported as `nosia_gb10_decode_attention_enabled`. |
 | `NANO_PARALLEL_MASKS` | `0` | Set `1` to prepare masks concurrently for two or more decoding grammars. Thread overhead can outweigh the saving. |
 | `NANO_PREFIX_POLICY` | `adaptive` | Use `last` to retain only the last aligned and exact checkpoints. This reduces the allocation from six banks to two per session. |
+| `NANO_KV_CACHE` | `e4m3` | Use `nvfp4` for packed 36-byte NVFP4 blocks in K/V and DSA storage instead of E4M3 rounded values stored as BF16. Exported as `nosia_nvfp4_kv_enabled`. |
 
 The grammar cache uses the complete serialized schema as its key, including
 property order. Schemas can contain private literals; leave the cache off
@@ -582,8 +622,8 @@ user identifiers, salts, tool arguments or credentials appear in labels.
 | `nosia_prefix_copy_seconds` | CUDA event time for cross-session K/V, index and snapshot copies; excludes allocation and host ID copying. |
 | `nosia_prefix_snapshots_per_session`, `nosia_prefix_snapshot_bytes_per_session` | Configured bank count and combined snapshot bytes per allocated slot. |
 | `nosia_grammar_cache_mib` | Configured grammar cache budget, 0 to 256 MiB. |
-| `nosia_constrained_mtp_enabled`, `nosia_parallel_masks_enabled`, `nosia_partial_top_k_enabled`, `nosia_fast_top_k_enabled`, `nosia_fused_prefill_enabled`, `nosia_native_expert_enabled` | Process settings, 0 or 1. |
-| `vllm:kv_cache_usage_perc`, `vllm:cache_config_info` | Used fraction (0–1) and aggregate logical capacity across independent slots. Reserved K/V and DSA bytes are reported only on the fully allocated 512K profile. |
+| `nosia_constrained_mtp_enabled`, `nosia_parallel_masks_enabled`, `nosia_partial_top_k_enabled`, `nosia_fast_top_k_enabled`, `nosia_fused_prefill_enabled`, `nosia_native_expert_enabled`, `nosia_nvfp4_kv_enabled` | Process settings, 0 or 1. |
+| `vllm:kv_cache_usage_perc`, `vllm:cache_config_info` | Used fraction (0–1) and aggregate logical capacity across independent slots. Reserved K/V and DSA bytes reflect the selected `NANO_KV_CACHE` layout and are reported only on the fully allocated 512K profile. |
 | `nosia_paged_cache_mapped_bytes`, `nosia_paged_cache_retired_sessions` | Physical cache mappings in bytes and slots withdrawn after cleanup failure. Experimental 1M build only. |
 
 Optional integration check: on an idle loopback server, set `NANO_BASE_URL`

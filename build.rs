@@ -10,6 +10,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=CUDA_HOME");
     println!("cargo:rerun-if-changed=cuda/engine.cu");
     println!("cargo:rerun-if-changed=cuda/ops.cuh");
+    println!("cargo:rerun-if-changed=cuda/kv.cuh");
     println!("cargo:rerun-if-changed=cuda/pages.cuh");
     println!("cargo:rerun-if-changed=cuda/prefill.cuh");
     println!("cargo:rerun-if-changed=cuda/fp4.cuh");

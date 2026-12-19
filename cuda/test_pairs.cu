@@ -4,7 +4,9 @@
 #include <cassert>
 
 int main() {
+  for (bool nvfp4 : {false, true}) {
     auto *e = new Engine;
+    e->nvfp4 = nvfp4;
     sampling::Options ordinary{};
     sampling::Options small{7, 0.7f, 0, 40, 0.9};
     sampling::Options large{7, 0.7f, 0, 65, 0.9};
@@ -29,11 +31,12 @@ int main() {
 #ifdef NANO_PAGED_CONTEXT
         assert(!cudaSetDevice(0));
         assert(!cudaFree(nullptr));
-        assert(!init_pages(seq));
+        assert(!init_pages(seq, nvfp4));
         assert(!seq.pages.grow(16));
 #else
+        seq.nvfp4 = nvfp4;
         seq.capacity = 16;
-        assert(!cudaMalloc(&seq.data, cache_bytes(seq.capacity)));
+        assert(!cudaMalloc(&seq.data, cache_bytes(seq.capacity, nvfp4)));
 #endif
         assert(!cudaMalloc(&seq.ws, sizeof(Workspace)));
         assert(!cudaMemset(seq.ws, 0, sizeof(Workspace)));
@@ -47,6 +50,7 @@ int main() {
     for (int i = 0; i < 4; ++i) {
         auto &seq = e->sessions[i / 2];
         step.lanes[i] = seq.lane();
+        assert(step.lanes[i].nvfp4 == int(nvfp4));
         step.lanes[i].position += i % 2;
         step.ids[i] = 16000 + i;
         float flag = i + 1;
@@ -83,5 +87,6 @@ int main() {
         }
     }
     nc_close(e);
+  }
     puts("Deferred pair proposals, independent commit lengths, recurrent rollback and history OK");
 }

@@ -130,7 +130,9 @@ fixtures and short runs exercise the collector and validator only.
 
 The [experimental 1M profile](README.md#experimental-1m-context) supports
 one or two sessions, paged K/V and DSA storage and at most six recurrent
-checkpoints per session. The [qualification protocol](BENCHMARK.md#80-experimental-context)
+checkpoints per session. The optional `NANO_KV_CACHE=nvfp4` layout packs K/V
+and DSA rows into NVFP4 blocks and reduces a 1M session cache from 11.25 GiB
+to 3.234375 GiB. The [qualification protocol](BENCHMARK.md#80-experimental-context)
 compares retrieval, token IDs, latency and sampled memory peaks during load,
 prefill, prefix copy and speculative decoding with the 512K profile.
 On the GB10, synthetic CUDA graph replays at the 1M boundary reproduced

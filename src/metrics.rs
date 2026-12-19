@@ -246,6 +246,7 @@ impl Metrics {
             "nosia_gb10_decode_attention_enabled",
             u8::from(settings.gb10_decode_attention)
         );
+        metric!(gauge, "nosia_nvfp4_kv_enabled", u8::from(settings.kv_nvfp4));
         PREFIX_COPY.write(&mut out, "prefix_copy");
         CUDA_UPLOAD.write(&mut out, "cuda_upload");
         crate::grammar::write_metrics(&mut out);
@@ -272,7 +273,12 @@ impl Metrics {
         .unwrap();
         // Only the long profile reserves all K/V and DSA banks up front.
         if cfg!(feature = "long-context") {
-            write!(out, ",kv_cache_memory_bytes=\"{}\"", capacity * 9 * 640 * 2).unwrap();
+            write!(
+                out,
+                ",kv_cache_memory_bytes=\"{}\"",
+                crate::engine::kv_cache_bytes(capacity, settings.kv_nvfp4)
+            )
+            .unwrap();
         }
         writeln!(out, "}} 1").unwrap();
         writeln!(out, "# TYPE nosia_requests_total counter").unwrap();
@@ -487,6 +493,7 @@ mod tests {
                 .count(),
             1
         );
+        assert_eq!(text.matches("\nnosia_nvfp4_kv_enabled 0\n").count(), 1);
         assert_eq!(
             text.matches("\nnosia_gb10_projections_enabled 0\n").count(),
             1

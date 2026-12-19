@@ -7,7 +7,8 @@
 // The scheduler alone changes mappings, always outside graph capture.
 class PagedCache {
     static constexpr int layers = 9, planes = 2 * layers;
-    static constexpr size_t kv = 512 * sizeof(BF), key = 128 * sizeof(BF);
+    size_t kv = 512 * sizeof(BF), key = 128 * sizeof(BF);
+    bool nvfp4_cache = false;
     CUdeviceptr base = 0;
     CUmemAllocationProp prop{};
     CUmemAccessDesc access{};
@@ -96,7 +97,12 @@ class PagedCache {
     bool fail_access = false;
     int test_offset = 0, fail_unmap_at = -1, fail_create_at = -1;
 #endif
-    static constexpr size_t bytes = layers * (kv + key) * CONTEXT;
+    static constexpr size_t bytes_for(bool use_nvfp4) {
+        const size_t kv_bytes = use_nvfp4 ? ::nvfp4::KV_ROW_BYTES : 512 * sizeof(BF);
+        const size_t key_bytes = use_nvfp4 ? ::nvfp4::KEY_STRIDE : 128 * sizeof(BF);
+        return layers * (kv_bytes + key_bytes) * CONTEXT;
+    }
+    size_t bytes() const { return layers * (kv + key) * CONTEXT; }
     PagedCache() = default;
     PagedCache(const PagedCache &) = delete;
     PagedCache &operator=(const PagedCache &) = delete;
@@ -107,13 +113,17 @@ class PagedCache {
             if (error)
                 error = unmap_to(0);
             if (!error)
-                cuMemAddressFree(base, bytes);
+                cuMemAddressFree(base, bytes());
         }
     }
 
-    const char *open() {
+    const char *open(bool use_nvfp4 = false) {
         if (base)
             return "duplicate virtual cache";
+        nvfp4_cache = use_nvfp4;
+        kv = use_nvfp4 ? ::nvfp4::KV_ROW_BYTES : 512 * sizeof(BF);
+        key = use_nvfp4 ? ::nvfp4::KEY_STRIDE : 128 * sizeof(BF);
+        rows = 8192;
         CUdevice device;
         auto rc = cuCtxGetDevice(&device);
         if (rc != CUDA_SUCCESS)
@@ -136,11 +146,15 @@ class PagedCache {
             return "unsupported virtual cache page size";
         while (rows * key % page)
             rows *= 2;
-        rc = cuMemAddressReserve(&base, bytes, 0, 0, 0);
+        rc = cuMemAddressReserve(&base, bytes(), 0, 0, 0);
         return rc == CUDA_SUCCESS ? nullptr : why(rc);
     }
 
     BF *data() const { return reinterpret_cast<BF *>(base); }
+    uint8_t *raw() const { return reinterpret_cast<uint8_t *>(base); }
+    bool is_nvfp4() const { return nvfp4_cache; }
+    size_t kv_stride() const { return kv; }
+    size_t key_stride() const { return key; }
     int tile() const { return rows; }
     int mapped() const { return count / planes * rows; }
     bool covers(int end) const { return base && !poisoned && end >= 0 && end <= mapped(); }

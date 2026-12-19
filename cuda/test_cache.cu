@@ -2,12 +2,327 @@
 // nvcc -gencode=arch=compute_121a,code=sm_121a -O3 -std=c++17
 //      --default-stream=per-thread cuda/test_cache.cu -lcublas -lcublasLt -o target/cache-test
 #include "engine.cu"
+#include "test_kv_nvfp4.cuh"
 #include <cassert>
+#include <vector>
 
 static void check_byte(const void *p, unsigned char expected) {
     unsigned char b;
     assert(!cudaMemcpy(&b, p, 1, cudaMemcpyDeviceToHost));
     assert(b == expected);
+}
+
+static void test_nvfp4_writers() {
+    constexpr int cap = 64, n = 3;
+    std::vector<float> kh(n * 256), vh(n * 256);
+    for (int i = 0; i < n * 256; i++) {
+        kh[i] = ((i * 17 % 97) - 48) * 0.03125f;
+        vh[i] = ((i * 23 % 101) - 50) * 0.015625f;
+    }
+    float *kd = nullptr, *vd = nullptr;
+    assert(!cudaMalloc(&kd, kh.size() * sizeof(float)));
+    assert(!cudaMalloc(&vd, vh.size() * sizeof(float)));
+    assert(!cudaMemcpy(kd, kh.data(), kh.size() * sizeof(float), cudaMemcpyHostToDevice));
+    assert(!cudaMemcpy(vd, vh.data(), vh.size() * sizeof(float), cudaMemcpyHostToDevice));
+    size_t total = cache_bytes(cap, true);
+    uint8_t *cache = nullptr;
+    assert(!cudaMalloc(&cache, total));
+    auto verify_kv = [&](int layer, int row, int source_row) {
+        std::vector<uint8_t> got(288);
+        assert(!cudaMemcpy(got.data(),
+                           cache + (size_t(layer) * cap + row) * ::nvfp4::KV_ROW_BYTES,
+                           got.size(), cudaMemcpyDeviceToHost));
+        for (int b = 0; b < ::nvfp4::KV_ROW_BLOCKS; ++b) {
+            float x[::nvfp4::QK];
+            for (int j = 0; j < ::nvfp4::QK; ++j)
+                x[j] = b < ::nvfp4::KV_BLOCKS
+                           ? kh[source_row * 256 + b * ::nvfp4::QK + j]
+                           : vh[source_row * 256 + (b - ::nvfp4::KV_BLOCKS) * ::nvfp4::QK + j];
+            ::nvfp4::Block ref;
+            ::nvfp4::quantize_block(x, &ref);
+            assert(!memcmp(&ref, got.data() + b * ::nvfp4::BLOCK_BYTES,
+                           ::nvfp4::BLOCK_BYTES));
+        }
+    };
+    auto check_byte_at = [&](int layer, int row, uint8_t expected) {
+        unsigned char b = 0;
+        assert(!cudaMemcpy(&b,
+                           cache + (size_t(layer) * cap + row) * ::nvfp4::KV_ROW_BYTES, 1,
+                           cudaMemcpyDeviceToHost));
+        assert(b == expected);
+    };
+    // Position from the start argument.
+    assert(!cudaMemset(cache, 0xa5, total));
+    write_cache_rows_nvfp4(kd, vd, cache + size_t(3) * cap * ::nvfp4::KV_ROW_BYTES, n, 5,
+                           nullptr, nullptr, 3);
+    assert(!cudaDeviceSynchronize());
+    for (int r = 0; r < n; ++r)
+        verify_kv(3, 5 + r, r);
+    check_byte_at(3, 4, 0xa5);
+    check_byte_at(3, 8, 0xa5);
+    // Device-side position pointer.
+    int *pos = nullptr;
+    assert(!cudaMalloc(&pos, sizeof(int)));
+    int start = 9;
+    assert(!cudaMemcpy(pos, &start, sizeof(int), cudaMemcpyHostToDevice));
+    assert(!cudaMemset(cache, 0xa5, total));
+    write_cache_rows_nvfp4(kd, vd, cache + size_t(3) * cap * ::nvfp4::KV_ROW_BYTES, n, 0, pos,
+                           nullptr, 3);
+    assert(!cudaDeviceSynchronize());
+    for (int r = 0; r < n; ++r)
+        verify_kv(3, 9 + r, r);
+    check_byte_at(3, 8, 0xa5);
+    check_byte_at(3, 12, 0xa5);
+    // Lane path with the layer-8 draft row adjustment.
+    Lane lanes[2]{};
+    for (int i = 0; i < 2; ++i) {
+        lanes[i].kv = reinterpret_cast<BF *>(cache);
+        lanes[i].capacity = cap;
+        lanes[i].position = i ? 18 : 15;
+        lanes[i].nvfp4 = 1;
+    }
+    Lane *dlanes = nullptr;
+    assert(!cudaMalloc(&dlanes, sizeof(lanes)));
+    assert(!cudaMemcpy(dlanes, lanes, sizeof(lanes), cudaMemcpyHostToDevice));
+    assert(!cudaMemset(cache, 0xa5, total));
+    write_cache_rows_nvfp4(kd, vd, nullptr, 2, 0, nullptr, dlanes, 8);
+    assert(!cudaDeviceSynchronize());
+    verify_kv(8, 14, 0);
+    verify_kv(8, 17, 1);
+    check_byte_at(8, 15, 0xa5);
+    // CUDA graph replay with a changing device position.
+    int *gpos = nullptr;
+    assert(!cudaMalloc(&gpos, sizeof(int)));
+    start = 20;
+    assert(!cudaMemcpy(gpos, &start, sizeof(int), cudaMemcpyHostToDevice));
+    assert(!cudaMemset(cache, 0xa5, total));
+    cudaGraph_t graph;
+    cudaGraphExec_t exec;
+    assert(!cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeThreadLocal));
+    write_cache_rows_nvfp4(kd, vd, cache + size_t(3) * cap * ::nvfp4::KV_ROW_BYTES, n, 0, gpos,
+                           nullptr, 3);
+    assert(!cudaStreamEndCapture(cudaStreamPerThread, &graph));
+    assert(!cudaGraphInstantiate(&exec, graph, 0));
+    assert(!cudaGraphDestroy(graph));
+    start = 25;
+    assert(!cudaMemcpy(gpos, &start, sizeof(int), cudaMemcpyHostToDevice));
+    assert(!cudaGraphLaunch(exec, cudaStreamPerThread));
+    assert(!cudaDeviceSynchronize());
+    for (int r = 0; r < n; ++r)
+        verify_kv(3, 25 + r, r);
+    assert(!cudaGraphExecDestroy(exec));
+
+    // DSA key writer: two blocks in 72 bytes with eight zero padding bytes.
+    size_t key_total = size_t(9) * cap * ::nvfp4::KEY_STRIDE;
+    uint8_t *keys = nullptr;
+    assert(!cudaMalloc(&keys, key_total));
+    std::vector<BF> bfh(n * 128);
+    std::vector<float> ffh(n * 128);
+    for (int i = 0; i < n * 128; i++) {
+        float value = ((i % 17) - 8) * 0.25f;
+        bfh[i] = BF(value);
+        ffh[i] = value;
+    }
+    BF *bd = nullptr;
+    float *fd = nullptr;
+    assert(!cudaMalloc(&bd, bfh.size() * sizeof(BF)));
+    assert(!cudaMalloc(&fd, ffh.size() * sizeof(float)));
+    assert(!cudaMemcpy(bd, bfh.data(), bfh.size() * sizeof(BF), cudaMemcpyHostToDevice));
+    assert(!cudaMemcpy(fd, ffh.data(), ffh.size() * sizeof(float), cudaMemcpyHostToDevice));
+    auto verify_key = [&](int layer, int row, int source_row, const std::vector<float> &src) {
+        std::vector<uint8_t> got(::nvfp4::KEY_STRIDE);
+        assert(!cudaMemcpy(got.data(),
+                           keys + (size_t(layer) * cap + row) * ::nvfp4::KEY_STRIDE,
+                           got.size(), cudaMemcpyDeviceToHost));
+        for (int part = 0; part < ::nvfp4::KEY_BLOCKS; ++part) {
+            float x[::nvfp4::QK];
+            for (int j = 0; j < ::nvfp4::QK; ++j)
+                x[j] = src[source_row * 128 + part * ::nvfp4::QK + j];
+            ::nvfp4::Block ref;
+            ::nvfp4::quantize_block(x, &ref);
+            assert(!memcmp(&ref, got.data() + part * ::nvfp4::BLOCK_BYTES,
+                           ::nvfp4::BLOCK_BYTES));
+        }
+        for (int j = ::nvfp4::KEY_ROW_BYTES; j < ::nvfp4::KEY_STRIDE; ++j)
+            assert(got[j] == 0);
+    };
+    assert(!cudaMemset(keys, 0xa5, key_total));
+    write_index_nvfp4(bd, keys + size_t(2) * cap * ::nvfp4::KEY_STRIDE, 2, 3, nullptr, nullptr,
+                      2);
+    assert(!cudaDeviceSynchronize());
+    verify_key(2, 3, 0, ffh);
+    verify_key(2, 4, 1, ffh);
+    unsigned char guard = 0;
+    assert(!cudaMemcpy(&guard, keys + (size_t(2) * cap + 2) * ::nvfp4::KEY_STRIDE, 1,
+                       cudaMemcpyDeviceToHost));
+    assert(guard == 0xa5);
+    assert(!cudaMemset(keys, 0xa5, key_total));
+    start = 7;
+    assert(!cudaMemcpy(pos, &start, sizeof(int), cudaMemcpyHostToDevice));
+    write_index_nvfp4(fd, keys + size_t(2) * cap * ::nvfp4::KEY_STRIDE, n, 0, pos, nullptr, 2);
+    assert(!cudaDeviceSynchronize());
+    for (int r = 0; r < n; ++r)
+        verify_key(2, 7 + r, r, ffh);
+    Lane klanes[2]{};
+    for (int i = 0; i < 2; ++i) {
+        klanes[i].keys = reinterpret_cast<BF *>(keys);
+        klanes[i].capacity = cap;
+        klanes[i].position = i ? 12 : 10;
+        klanes[i].nvfp4 = 1;
+    }
+    assert(!cudaMemcpy(dlanes, klanes, sizeof(klanes), cudaMemcpyHostToDevice));
+    assert(!cudaMemset(keys, 0xa5, key_total));
+    write_index_nvfp4(bd, nullptr, 2, 0, nullptr, dlanes, 8);
+    assert(!cudaDeviceSynchronize());
+    verify_key(8, 9, 0, ffh);
+    verify_key(8, 11, 1, ffh);
+    assert(!cudaMemset(keys, 0xa5, key_total));
+    start = 14;
+    assert(!cudaMemcpy(gpos, &start, sizeof(int), cudaMemcpyHostToDevice));
+    cudaGraph_t kgraph;
+    cudaGraphExec_t kexec;
+    assert(!cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeThreadLocal));
+    write_index_nvfp4(fd, keys + size_t(2) * cap * ::nvfp4::KEY_STRIDE, n, 0, gpos, nullptr, 2);
+    assert(!cudaStreamEndCapture(cudaStreamPerThread, &kgraph));
+    assert(!cudaGraphInstantiate(&kexec, kgraph, 0));
+    assert(!cudaGraphDestroy(kgraph));
+    start = 19;
+    assert(!cudaMemcpy(gpos, &start, sizeof(int), cudaMemcpyHostToDevice));
+    assert(!cudaGraphLaunch(kexec, cudaStreamPerThread));
+    assert(!cudaDeviceSynchronize());
+    for (int r = 0; r < n; ++r)
+        verify_key(2, 19 + r, r, ffh);
+    assert(!cudaGraphExecDestroy(kexec));
+    assert(!cudaFree(gpos));
+    assert(!cudaFree(dlanes));
+    assert(!cudaFree(fd));
+    assert(!cudaFree(bd));
+    assert(!cudaFree(keys));
+    assert(!cudaFree(cache));
+    assert(!cudaFree(pos));
+    assert(!cudaFree(vd));
+    assert(!cudaFree(kd));
+}
+
+static void test_nvfp4_cache() {
+    auto *e = new Engine;
+    e->nvfp4 = true;
+    Session &src = e->sessions[0], &dst = e->sessions[1];
+    constexpr int n = 5 * WINDOW + 5;
+#ifdef NANO_PAGED_CONTEXT
+    assert(!cudaSetDevice(0));
+    assert(!cudaFree(nullptr));
+    for (auto *s : {&src, &dst}) {
+        assert(!init_pages(*s, true));
+        assert(!reserve(*s, n, 0));
+        assert(s->capacity == CONTEXT && s->nvfp4);
+        assert(s->pages.mapped() == s->pages.tile());
+    }
+    assert(nc_paged_bytes() ==
+           size_t(2) * src.pages.tile() *
+               (9 * ::nvfp4::KV_ROW_BYTES + 9 * ::nvfp4::KEY_STRIDE));
+#else
+    src.capacity = 6 * WINDOW;
+    dst.capacity = 5 * WINDOW;
+    for (auto *s : {&src, &dst}) {
+        s->nvfp4 = true;
+        assert(!cudaMalloc(&s->data, cache_bytes(s->capacity, true)));
+        assert(!reserve(*s, n, 0));
+    }
+#endif
+    for (auto *s : {&src, &dst}) {
+        auto *base = reinterpret_cast<uint8_t *>(s->data);
+        auto *keys = reinterpret_cast<uint8_t *>(s->keys());
+        for (int layer = 0; layer < 9; ++layer) {
+            assert(!cudaMemset(base + size_t(layer) * s->capacity * ::nvfp4::KV_ROW_BYTES,
+                               22, size_t(n + 1) * ::nvfp4::KV_ROW_BYTES));
+            assert(!cudaMemset(keys + size_t(layer) * s->capacity * ::nvfp4::KEY_STRIDE, 22,
+                               size_t(n + 1) * ::nvfp4::KEY_STRIDE));
+        }
+    }
+    auto *src_base = reinterpret_cast<uint8_t *>(src.data);
+    auto *src_keys = reinterpret_cast<uint8_t *>(src.keys());
+    for (int layer = 0; layer < 9; ++layer) {
+        assert(!cudaMemset(src_base + size_t(layer) * src.capacity * ::nvfp4::KV_ROW_BYTES,
+                           1 + layer, size_t(n + 1) * ::nvfp4::KV_ROW_BYTES));
+        assert(!cudaMemset(src_keys + size_t(layer) * src.capacity * ::nvfp4::KEY_STRIDE,
+                           11 + layer, size_t(n + 1) * ::nvfp4::KEY_STRIDE));
+    }
+    std::vector<uint32_t> ids(n);
+    src.ids.reset(new uint32_t[CONTEXT]{});
+    assert(!cudaMemset(src.ws, 33, sizeof(Workspace)));
+    std::memcpy(src.ids.get(), ids.data(), ids.size() * sizeof(uint32_t));
+    src.exact = n;
+    src.pos = n + 4;
+    assert(nc_plan_checkpoints(src.lengths, SNAPSHOTS, 0, n));
+    for (int i = 0; i < SNAPSHOTS; ++i)
+        assert(!cudaMemset(src.saved + i, 1 + i, sizeof(Snapshot)));
+    src.ready = true;
+    float ms = -1;
+    assert(!nc_clone_prefix(e, 0, 1, n, n, &ms));
+    assert(ms >= 0 && !dst.ready);
+    auto *dst_base = reinterpret_cast<uint8_t *>(dst.data);
+    auto *dst_keys = reinterpret_cast<uint8_t *>(dst.keys());
+    std::vector<uint8_t> a, b;
+    for (int layer = 0; layer < 9; ++layer) {
+        int kept = n - (layer == 8);
+        for (int region = 0; region < 2; ++region) {
+            size_t width = region ? ::nvfp4::KEY_STRIDE : ::nvfp4::KV_ROW_BYTES;
+            const uint8_t *sp = region
+                                    ? src_keys + size_t(layer) * src.capacity * width
+                                    : src_base + size_t(layer) * src.capacity * width;
+            const uint8_t *dp = region
+                                    ? dst_keys + size_t(layer) * dst.capacity * width
+                                    : dst_base + size_t(layer) * dst.capacity * width;
+            a.resize(size_t(kept) * width);
+            b.resize(size_t(kept) * width);
+            assert(!cudaMemcpy(a.data(), sp, a.size(), cudaMemcpyDeviceToHost));
+            assert(!cudaMemcpy(b.data(), dp, b.size(), cudaMemcpyDeviceToHost));
+            assert(a == b);
+            unsigned char sentinel = 0;
+            assert(!cudaMemcpy(&sentinel, dp + size_t(kept) * width, 1,
+                               cudaMemcpyDeviceToHost));
+            assert(sentinel == 22);
+        }
+    }
+    nc_close(e);
+#ifdef NANO_PAGED_CONTEXT
+    assert(nc_paged_bytes() == 0);
+#endif
+#ifndef NANO_PAGED_CONTEXT
+    auto *g = new Engine;
+    Session &s = g->sessions[0];
+    s.nvfp4 = true;
+    s.capacity = 4096;
+    assert(!cudaMalloc(&s.data, cache_bytes(s.capacity, true)));
+    auto *base = reinterpret_cast<uint8_t *>(s.data);
+    for (int layer = 0; layer < 9; ++layer) {
+        assert(!cudaMemset(base + size_t(layer) * s.capacity * ::nvfp4::KV_ROW_BYTES,
+                           30 + layer, 100 * ::nvfp4::KV_ROW_BYTES));
+        assert(!cudaMemset(reinterpret_cast<uint8_t *>(s.keys()) +
+                               size_t(layer) * s.capacity * ::nvfp4::KEY_STRIDE,
+                           50 + layer, 100 * ::nvfp4::KEY_STRIDE));
+    }
+    assert(!reserve(s, 8192, 100));
+    assert(s.capacity >= 8192);
+    base = reinterpret_cast<uint8_t *>(s.data);
+    for (int layer = 0; layer < 9; ++layer) {
+        std::vector<uint8_t> kv(100 * ::nvfp4::KV_ROW_BYTES),
+            key(100 * ::nvfp4::KEY_STRIDE);
+        assert(!cudaMemcpy(kv.data(),
+                           base + size_t(layer) * s.capacity * ::nvfp4::KV_ROW_BYTES,
+                           kv.size(), cudaMemcpyDeviceToHost));
+        assert(!cudaMemcpy(key.data(),
+                           reinterpret_cast<uint8_t *>(s.keys()) +
+                               size_t(layer) * s.capacity * ::nvfp4::KEY_STRIDE,
+                           key.size(), cudaMemcpyDeviceToHost));
+        for (auto v : kv)
+            assert(v == uint8_t(30 + layer));
+        for (auto v : key)
+            assert(v == uint8_t(50 + layer));
+    }
+    nc_close(g);
+#endif
 }
 
 int main() {
@@ -28,12 +343,13 @@ int main() {
     assert(!cudaFree(nullptr));
     for (bool accelerated : {false, true}) {
         auto *error = nc_open(nullptr, 0, nullptr, nullptr, CONTEXT, 3, 6, false, false, false,
-                              false, false, false, accelerated, accelerated, accelerated);
+                              false, false, false, accelerated, accelerated, accelerated, false);
         assert(error && !std::strcmp(error, "invalid cache configuration"));
     }
     assert(e->session_limit == 2);
     static_assert(SELECT_BYTES < (1200ULL << 20));
-    static_assert(cache_bytes(CONTEXT) == PagedCache::bytes);
+    static_assert(cache_bytes(CONTEXT, false) == PagedCache::bytes_for(false));
+    static_assert(cache_bytes(CONTEXT, true) == PagedCache::bytes_for(true));
     size_t full[SNAPSHOTS]{};
     assert(nc_plan_checkpoints(full, SNAPSHOTS, 0, CONTEXT - 1));
     assert(full[0] == CONTEXT - 1);
@@ -167,4 +483,7 @@ int main() {
     assert(nc_paged_bytes() == 0);
 #endif
     puts("Prefix copies and exact replay passed");
+    test_nvfp4_writers();
+    test_nvfp4_cache();
+    puts("NVFP4 cache writers, prefix copies, layer-8 rule and reserve growth passed");
 }

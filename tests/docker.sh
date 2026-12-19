@@ -28,7 +28,7 @@ assert {v["target"] for v in service["volumes"] if v["target"].startswith("/mode
     "/model/" + line.split()[1] for line in open("model.sha256")
 }
 assert service["environment"]["NANO_API_KEY_FILE"] == "/run/secrets/api-key"
-for key in ("GRAMMAR_CACHE_MIB","PARALLEL_MASKS","PARTIAL_TOP_K","CONSTRAINED_MTP","SPARSE_DRAFT","PREFIX_POLICY","FAST_TOP_K","FUSED_PREFILL","NATIVE_EXPERT","GB10_KERNELS","SHARED_INT4","GB10_PIPELINE","GB10_FUSION","GB10_PROJECTIONS","GB10_FIRST_PAIR","GB10_DECODE_ATTENTION"):
+for key in ("GRAMMAR_CACHE_MIB","PARALLEL_MASKS","PARTIAL_TOP_K","CONSTRAINED_MTP","SPARSE_DRAFT","PREFIX_POLICY","FAST_TOP_K","FUSED_PREFILL","NATIVE_EXPERT","GB10_KERNELS","SHARED_INT4","GB10_PIPELINE","GB10_FUSION","GB10_PROJECTIONS","GB10_FIRST_PAIR","GB10_DECODE_ATTENTION","KV_CACHE"):
     assert "NANO_" + key in service["environment"]
 assert service["restart"] == "unless-stopped"
 assert service["image"].endswith("-" + service["build"]["args"]["PROFILE"])

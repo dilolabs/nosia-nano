@@ -6,6 +6,7 @@
 #include <cuda_fp4.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
+#include "kv.cuh"
 
 using BF = __nv_bfloat16;
 constexpr int D = 3072, VOCAB = 262144, WINDOW = 2048;
@@ -33,6 +34,7 @@ struct Lane {
     BF *kv, *keys;
     Workspace *workspace;
     int capacity, position, allow_eos;
+    int nvfp4;
 };
 
 __device__ inline float bf(float x) { return __bfloat162float(__float2bfloat16_rn(x)); }
@@ -464,6 +466,79 @@ __global__ void cache_rows(const float *k, const float *v, T *kv, int start, con
     kv[((position ? *position : start) + blockIdx.y) * 512 + i] = fp8(value, scale);
 }
 
+// One element of a 288-byte NVFP4 K/V row, rounded to BF16 like the
+// reference kernel's BF16 cache values.
+__device__ __forceinline__ float nvfp4_kv_element(const uint8_t *row, int elem) {
+    const uint8_t *blk = row + (elem / ::nvfp4::QK) * ::nvfp4::BLOCK_BYTES;
+    const auto &b = *reinterpret_cast<const ::nvfp4::Block *>(blk);
+    return float(BF(::nvfp4::value(b, elem % ::nvfp4::QK)));
+}
+
+// Eight contiguous K/V elements. The element offset must be a multiple of 8,
+// so all eight codes share one 16-element sub-block scale.
+__device__ __forceinline__ void nvfp4_kv_load8(const uint8_t *row, int elem, BF out[8]) {
+    const uint8_t *blk = row + (elem / ::nvfp4::QK) * ::nvfp4::BLOCK_BYTES;
+    const int sub = (elem % ::nvfp4::QK) / ::nvfp4::SUB;
+    const bool high = (elem % ::nvfp4::SUB) >= ::nvfp4::SUB / 2;
+    const float d = ::nvfp4::ue4m3_to_fp32(blk[sub]);
+    const uint8_t *qs = blk + ::nvfp4::SUB_BLOCKS + sub * (::nvfp4::SUB / 2);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        uint8_t code = high ? (qs[j] >> 4) : (qs[j] & 0x0F);
+        out[j] = BF(d * static_cast<float>(::nvfp4::e2m1_value(code)));
+    }
+}
+
+__device__ __forceinline__ uint4 nvfp4_kv_load8_u4(const uint8_t *row, int elem) {
+    BF values[8];
+    nvfp4_kv_load8(row, elem, values);
+    uint4 v;
+    memcpy(&v, values, sizeof(v));
+    return v;
+}
+
+// Two contiguous BF16 values packed as one 32-bit word, matching the
+// unsigned* view of a legacy BF16 cache row.
+__device__ __forceinline__ unsigned nvfp4_kv_pair(const uint8_t *row, int elem) {
+    BF values[2] = {BF(nvfp4_kv_element(row, elem)),
+                    BF(nvfp4_kv_element(row, elem + 1))};
+    unsigned bits;
+    memcpy(&bits, values, sizeof(bits));
+    return bits;
+}
+
+// K/V row writer for NVFP4: four K blocks then four V blocks in 288 bytes.
+__global__ void cache_rows_nvfp4(const float *k, const float *v, uint8_t *kv_layer, int rows_n,
+                                 int start, const int *position, const Lane *lanes, int layer) {
+    int t = blockIdx.x * blockDim.x + threadIdx.x;
+    int row = t / ::nvfp4::KV_ROW_BLOCKS, block = t % ::nvfp4::KV_ROW_BLOCKS;
+    if (row >= rows_n)
+        return;
+    const float *src = block < ::nvfp4::KV_BLOCKS
+                           ? k + size_t(row) * 256 + block * ::nvfp4::QK
+                           : v + size_t(row) * 256 + (block - ::nvfp4::KV_BLOCKS) * ::nvfp4::QK;
+    uint8_t *dst;
+    if (lanes) {
+        const auto &l = lanes[row];
+        int lrow = l.position - (layer == 8);
+        dst = reinterpret_cast<uint8_t *>(l.kv) +
+              (size_t(layer) * l.capacity + lrow) * ::nvfp4::KV_ROW_BYTES;
+    } else {
+        int lrow = (position ? *position : start) + row;
+        dst = kv_layer + size_t(lrow) * ::nvfp4::KV_ROW_BYTES;
+    }
+    ::nvfp4::quantize_block(src,
+                            reinterpret_cast<::nvfp4::Block *>(dst + block * ::nvfp4::BLOCK_BYTES));
+}
+
+inline void write_cache_rows_nvfp4(const float *k, const float *v, uint8_t *kv_layer, int n,
+                                   int start, const int *position, const Lane *lanes = nullptr,
+                                   int layer = 0) {
+    int total = n * ::nvfp4::KV_ROW_BLOCKS;
+    cache_rows_nvfp4<<<(total + 127) / 128, 128>>>(k, v, kv_layer, n, start, position, lanes,
+                                                   layer);
+}
+
 // Up to WINDOW positions the DSA top-k includes the whole causal prefix.
 // In longer sessions read only the causally selected rows of the E4M3 cache.
 // During prefill one CTA shares K and V across four query heads. For a
@@ -530,6 +605,83 @@ __global__ void attention(const float *q, const T *kv, float *out, int length,
 #pragma unroll 8
     for (int s = 0; s < length; s++) {
         float v = kv[(selected ? selected[s] : s) * 512 + 256 + t];
+#pragma unroll
+        for (int h = 0; h < Heads; h++)
+            value[h] = fmaf(scores[h][s], v, value[h]);
+    }
+#pragma unroll
+    for (int h = 0; h < Heads; h++)
+        out[h * 256 + t] = bf(value[h] / sum[h]);
+}
+
+// NVFP4 K/V variant of attention with the same FP32 accumulation order.
+// The cache pointer is the layer base (row stride 288 bytes); lanes carry
+// their own base and capacity.
+template <int Heads = 1>
+__global__ void attention_nvfp4(const float *q, const uint8_t *kv, float *out, int length,
+                                const int *position = nullptr, const int *selected = nullptr,
+                                const Lane *lanes = nullptr, int layer = 0) {
+    const uint8_t *base = kv;
+    length = (position ? *position + 1 : length) + blockIdx.y;
+    if (lanes) {
+        const auto &l = lanes[blockIdx.y];
+        base = reinterpret_cast<const uint8_t *>(l.kv) +
+               size_t(layer) * l.capacity * ::nvfp4::KV_ROW_BYTES;
+        length = l.position + 1;
+    }
+    selected = length > WINDOW ? selected + blockIdx.y * WINDOW : nullptr;
+    length = min(length, WINDOW);
+    q += blockIdx.y * 4096 + blockIdx.x * Heads * 256;
+    out += blockIdx.y * 4096 + blockIdx.x * Heads * 256;
+    __shared__ float scores[Heads][WINDOW];
+    int t = threadIdx.x;
+    int lane = t & 31;
+    float hi[Heads], sum[Heads] = {}, value[Heads] = {}, query[Heads][8];
+#pragma unroll
+    for (int h = 0; h < Heads; h++) {
+        hi[h] = -INFINITY;
+#pragma unroll
+        for (int i = 0; i < 8; i++)
+            query[h][i] = q[h * 256 + i * 32 + lane];
+    }
+#pragma unroll 1
+    for (int s = t / 32; s < length; s += 8) {
+        int row = selected ? selected[s] : s;
+        const uint8_t *kr = base + size_t(row) * ::nvfp4::KV_ROW_BYTES;
+        float dot[Heads] = {};
+#pragma unroll
+        for (int i = 0; i < 8; i++) {
+            float key = nvfp4_kv_element(kr, i * 32 + lane);
+#pragma unroll
+            for (int h = 0; h < Heads; h++)
+                dot[h] = fmaf(query[h][i], key, dot[h]);
+        }
+#pragma unroll
+        for (int h = 0; h < Heads; h++) {
+            float score = warp_sum(dot[h]) * 0.0625f;
+            if (!lane)
+                scores[h][s] = score;
+            hi[h] = fmaxf(hi[h], score);
+        }
+    }
+#pragma unroll
+    for (int h = 0; h < Heads; h++)
+        hi[h] = reduce<true>(hi[h]);
+    for (int s = t; s < length; s += 256) {
+#pragma unroll
+        for (int h = 0; h < Heads; h++) {
+            float p = expf(scores[h][s] - hi[h]);
+            scores[h][s] = p;
+            sum[h] += p;
+        }
+    }
+#pragma unroll
+    for (int h = 0; h < Heads; h++)
+        sum[h] = reduce(sum[h]);
+#pragma unroll 8
+    for (int s = 0; s < length; s++) {
+        int row = selected ? selected[s] : s;
+        float v = nvfp4_kv_element(base + size_t(row) * ::nvfp4::KV_ROW_BYTES, 256 + t);
 #pragma unroll
         for (int h = 0; h < Heads; h++)
             value[h] = fmaf(scores[h][s], v, value[h]);
@@ -608,6 +760,95 @@ inline void decode_attention(const float *q, const BF *kv, float *out, float *sc
     score_keys<<<dim3(WINDOW / 8, n, 4), 256>>>(q, kv, scores, length, position, selected, lanes,
                                                 layer);
     mix_values<<<dim3(16, n), 256>>>(scores, kv, out, length, position, selected, lanes, layer);
+}
+
+__global__ void score_keys_nvfp4(const float *q, const uint8_t *kv, float *scores, int length,
+                                 const int *position, const int *selected, const Lane *lanes,
+                                 int layer) {
+    int row = blockIdx.y;
+    const uint8_t *base = kv;
+    length = (position ? *position + 1 : length) + row;
+    if (lanes) {
+        const auto &l = lanes[row];
+        base = reinterpret_cast<const uint8_t *>(l.kv) +
+               size_t(layer) * l.capacity * ::nvfp4::KV_ROW_BYTES;
+        length = l.position + 1;
+    }
+    int key = blockIdx.x * 8 + threadIdx.x / 32;
+    if (key >= length)
+        return;
+    int lane = threadIdx.x % 32, first = row * 16 + blockIdx.z * 4;
+    int idx = length > WINDOW ? selected[row * WINDOW + key] : key;
+    float dot[4] = {};
+    const uint8_t *kr = base + size_t(idx) * ::nvfp4::KV_ROW_BYTES;
+#pragma unroll
+    for (int d = lane; d < 256; d += 32) {
+        float k = nvfp4_kv_element(kr, d);
+#pragma unroll
+        for (int h = 0; h < 4; ++h)
+            dot[h] = fmaf(q[(first + h) * 256 + d], k, dot[h]);
+    }
+#pragma unroll
+    for (int h = 0; h < 4; ++h) {
+        float s = warp_sum(dot[h]) * .0625f;
+        if (!lane)
+            scores[(first + h) * WINDOW + key] = s;
+    }
+}
+
+__global__ void mix_values_nvfp4(const float *scores, const uint8_t *kv, float *out, int length,
+                                 const int *position, const int *selected, const Lane *lanes,
+                                 int layer) {
+    int row = blockIdx.y, head = row * 16 + blockIdx.x, t = threadIdx.x;
+    const uint8_t *base = kv;
+    length = (position ? *position + 1 : length) + row;
+    if (lanes) {
+        const auto &l = lanes[row];
+        base = reinterpret_cast<const uint8_t *>(l.kv) +
+               size_t(layer) * l.capacity * ::nvfp4::KV_ROW_BYTES;
+        length = l.position + 1;
+    }
+    __shared__ float p[WINDOW];
+    __shared__ int source[WINDOW];
+    bool sparse = length > WINDOW;
+    length = min(length, WINDOW);
+    float hi = -INFINITY, sum = 0, acc = 0;
+    for (int i = t; i < length; i += 256) {
+        source[i] = sparse ? selected[row * WINDOW + i] : i;
+        p[i] = scores[head * WINDOW + i];
+        hi = fmaxf(hi, p[i]);
+    }
+    hi = reduce<true>(hi);
+    for (int i = t; i < length; i += 256) {
+        p[i] = expf(p[i] - hi);
+        sum += p[i];
+    }
+    sum = reduce(sum);
+#pragma unroll 8
+    for (int i = 0; i < length; i++) {
+        float v = nvfp4_kv_element(base + size_t(source[i]) * ::nvfp4::KV_ROW_BYTES, 256 + t);
+        acc = fmaf(p[i], v, acc);
+    }
+    out[head * 256 + t] = bf(acc / sum);
+}
+
+inline void decode_attention_nvfp4(const float *q, const uint8_t *kv, float *out, float *scores,
+                                   int n, int length, const int *position, const int *selected,
+                                   const Lane *lanes = nullptr, int layer = 0) {
+    score_keys_nvfp4<<<dim3(WINDOW / 8, n, 4), 256>>>(q, kv, scores, length, position, selected,
+                                                      lanes, layer);
+    mix_values_nvfp4<<<dim3(16, n), 256>>>(scores, kv, out, length, position, selected, lanes,
+                                           layer);
+}
+
+// Dense prefill cuBLAS attention wants contiguous BF16 rows. Decode n rows
+// of one NVFP4 K/V layer into the existing scratch layout [row, 512 BF].
+__global__ void dequantize_kv_nvfp4(const uint8_t *kv_layer, BF *out, int count) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count)
+        return;
+    int row = i / 512, elem = i % 512;
+    out[i] = BF(nvfp4_kv_element(kv_layer + size_t(row) * ::nvfp4::KV_ROW_BYTES, elem));
 }
 
 struct Route {
