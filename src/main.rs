@@ -65,6 +65,7 @@ struct Tuning {
     gb10_projections: bool,
     gb10_first_pair: bool,
     gb10_decode_attention: bool,
+    pdl: bool,
     parallel: bool,
     prefix: PrefixPolicy,
     kv_nvfp4: bool,
@@ -119,6 +120,7 @@ impl Tuning {
             gb10_projections: flag("NANO_GB10_PROJECTIONS")?,
             gb10_first_pair: flag("NANO_GB10_FIRST_PAIR")?,
             gb10_decode_attention: flag("NANO_GB10_DECODE_ATTENTION")?,
+            pdl: flag("NANO_PDL")?,
             parallel: flag("NANO_PARALLEL_MASKS")?,
             prefix: match read("NANO_PREFIX_POLICY").as_deref() {
                 None | Some("adaptive") => PrefixPolicy::Adaptive,
@@ -812,6 +814,23 @@ mod tests {
     }
 
     #[test]
+    fn pdl_is_an_explicit_graph_rewrite_option() -> Result<()> {
+        let parse = |s: &str| Tuning::parse(|k| (k == "NANO_PDL").then(|| s.to_owned()));
+        assert_eq!(parse("0")?, Tuning::default());
+        assert_eq!(
+            parse("1")?,
+            Tuning {
+                pdl: true,
+                ..Default::default()
+            }
+        );
+        for bad in ["", "2", "true", "-1", " 1"] {
+            assert!(parse(bad).is_err(), "accepted {bad:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn kv_cache_mode_is_validated_and_sizes_match() -> Result<()> {
         let parse = |v: Option<&str>| {
             Tuning::parse(|k| {
@@ -854,6 +873,7 @@ mod tests {
         assert!(all.fused_prefill);
         assert!(all.native_expert);
         assert!(all.kv_nvfp4);
+        assert!(all.pdl);
         assert!(all.sparse_draft && !tuning().sparse_draft);
         assert!(Tuning::parse(|k| (k == "NANO_SPARSE_DRAFT").then(|| "1".into())).is_err());
         assert!(Tuning::parse(|k| (k == "NANO_SPARSE_DRAFT").then(|| "2".into())).is_err());

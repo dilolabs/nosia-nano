@@ -25,6 +25,7 @@
 #include "route_tiles.cuh"
 #include "latent.cuh"
 #include "vision.cuh"
+#include "graph.cuh"
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -340,6 +341,7 @@ struct Engine {
     bool gb10_fusion = false;
     bool gb10_projections = false;
     bool gb10_decode_attention = false;
+    bool pdl = false;
     bool parallel_suffix = false;
     int group_trial = 0;
     Filter filter = Filter::Off;
@@ -1217,7 +1219,8 @@ extern "C" const char *nc_open(Engine **handle, size_t bytes, const Layer *layer
                                const uint64_t *top, size_t context, size_t reserved, int banks,
                                bool tail_checkpoints, bool fast_top_k, bool fused_prefill, bool native_expert,
                                bool gb10_kernels, bool shared_int4, bool pipeline, bool gb10_fusion,
-                               bool gb10_projections, bool gb10_decode_attention, bool use_nvfp4) {
+                               bool gb10_projections, bool gb10_decode_attention, bool use_nvfp4,
+                               bool pdl) {
     if (context != CONTEXT || !reserved || reserved > MAX_SESSIONS ||
         (banks != 2 && banks != SNAPSHOTS) || (tail_checkpoints && banks != SNAPSHOTS))
         return "invalid cache configuration";
@@ -1245,6 +1248,7 @@ extern "C" const char *nc_open(Engine **handle, size_t bytes, const Layer *layer
     e->gb10_projections = gb10_projections;
     e->gb10_decode_attention = gb10_decode_attention;
     e->nvfp4 = use_nvfp4;
+    e->pdl = pdl;
     std::memcpy(e->layer, layers, sizeof(e->layer));
     std::memcpy(e->top, top, sizeof(e->top));
     size_t extra = e->layout();
@@ -1356,6 +1360,15 @@ static const char *solo_graphs(Engine *e, int first) {
         if (e->sampling_error != cudaSuccess) {
             cudaGraphDestroy(graph);
             return cudaGetErrorString(e->sampling_error);
+        }
+        if (e->pdl) {
+            const int edges = nano_pdl_edges(graph);
+            if (edges < 0) {
+                cudaGraphDestroy(graph);
+                return "PDL edge rewrite failed";
+            }
+            fprintf(stderr, "nosia: [graph] PDL edge rewrite: %d edges (solo graph %d)\n", edges,
+                    q);
         }
         auto status = cudaGraphInstantiate(&e->graph[q], graph, 0);
         cudaGraphDestroy(graph);
@@ -1584,6 +1597,14 @@ static const char *batch_graph(Engine *e, int batch) {
     if (e->sampling_error != cudaSuccess) {
         cudaGraphDestroy(graph);
         return cudaGetErrorString(e->sampling_error);
+    }
+    if (e->pdl) {
+        const int edges = nano_pdl_edges(graph);
+        if (edges < 0) {
+            cudaGraphDestroy(graph);
+            return "PDL edge rewrite failed";
+        }
+        fprintf(stderr, "nosia: [graph] PDL edge rewrite: %d edges (batch %d)\n", edges, batch);
     }
     auto status = cudaGraphInstantiate(&exec, graph, 0);
     cudaGraphDestroy(graph);

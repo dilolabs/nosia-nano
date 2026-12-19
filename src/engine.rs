@@ -108,6 +108,7 @@ unsafe extern "C" {
         gb10_projections: bool,
         gb10_decode_attention: bool,
         nvfp4_cache: bool,
+        pdl: bool,
     ) -> *const c_char;
     #[cfg(test)]
     fn nc_trials(
@@ -536,6 +537,7 @@ impl Engine {
                 crate::tuning().gb10_projections,
                 crate::tuning().gb10_decode_attention,
                 kv_nvfp4,
+                crate::tuning().pdl,
             ))?;
             plan.upload(|offset, bytes| {
                 check(nc_copy(engine.0, offset, bytes.as_ptr(), bytes.len()))
