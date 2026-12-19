@@ -15,7 +15,9 @@ git archive HEAD -- .gitignore .gitattributes Cargo.toml Cargo.lock build.rs \
     Dockerfile .dockerignore compose.yaml compose.lan.yaml compose.clients.yaml \
     README.md CHANGELOG.md BENCHMARK.md ROADMAP.md LICENSE NOTICE THIRD_PARTY_NOTICES.md MODEL-LICENSE.md \
     examples/opencode-512k.json \
-    install.sh model.sha256 check.sh test_sessions.py sparkbench.py src cuda tests scripts |
+    install.sh model.sha256 check.sh test_sessions.py sparkbench.py src cuda tests scripts \
+    tools/README.md tools/SPARK.md tools/check-spark.sh tools/spark_pdl.py \
+    tools/bench_sweep.py tools/plot_bench.py |
     tar -xf - -C "$src"
 export CUDA_HOME=${CUDA_HOME:-/usr/local/cuda}
 export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$work=/build"$'\x1f'"--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"$'\x1f'"--remap-path-prefix=$HOME=/builder"
@@ -37,6 +39,7 @@ if grep -qF -e "$HOME/" -e "$work/" -e '/home/' -e '/tmp/' -e 'tmpxft_' "$work/s
 fi
 cp "$src"/{README.md,CHANGELOG.md,BENCHMARK.md,ROADMAP.md,LICENSE,NOTICE,THIRD_PARTY_NOTICES.md,MODEL-LICENSE.md,install.sh,model.sha256} "$pkg/"
 cp -r "$src/examples" "$pkg/"
+cp -r "$src/tools" "$pkg/"
 cp "$src/scripts/"{nosia-nano,host.sh} "$pkg/scripts/"
 cp "$(rustc --print sysroot)/share/doc/rust/COPYRIGHT-library.html" "$pkg/"
 (cd "$pkg" && sha256sum bin/nosia-nano > binary.sha256)

@@ -905,7 +905,7 @@ struct Engine {
                                                                  : 8;
                     if (variant & group)
                         ::low::decode<Batch>(shared_int4, l.kind, j, compact[i][j], s->input,
-                                             s->scales, y, rows, width);
+                                             s->scales, y, rows, width, pdl);
                     else
                         gemv_q8<false, Batch>(q.data, q.peaks, s->input, s->scales, y, rows, width,
                                               cudaStreamPerThread);

@@ -1,5 +1,9 @@
 # Benchmark tools
 
+For the opt-in INT4 decode experiment, see the [DGX Spark runbook](SPARK.md).
+`spark_pdl.py` compares the same engine with `NANO_PDL=0` and `1` and writes
+a Markdown report after checking graph rewrites and greedy token parity.
+
 These tools reproduce the ds4-dfm-rs HVQ sweep and graph protocol on Nosia Nano.
 
 - `bench_sweep.py` drives a running HTTP server through full-prefill context

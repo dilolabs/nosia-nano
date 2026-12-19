@@ -201,6 +201,31 @@ void test(int rows, int cols) {
         expect("Q8 relative RMSE", cols, std::sqrt(q8_error / power), 0, .02);
     }
     check_batch<1>(w, x, xs, singles, output + guard, rows, cols);
+    if (cols == D) {
+        // Poison the inputs so a missing dependency cannot reuse the reference activations.
+        check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+        check(cudaMemsetAsync(x, 0, inputs * cols, stream));
+        check(cudaMemsetAsync(xs, 0, inputs * cols / 64 * sizeof(float), stream));
+        quant_q8(activations, x, xs, inputs * cols, stream);
+        low::gemv<false, inputs>(w, x, xs, output, rows, cols, true);
+        check(cudaStreamEndCapture(stream, &graph));
+        expect("INT4 PDL edges", cols, nano_pdl_edges(graph), 1);
+        check(cudaGraphInstantiate(&exec, graph, 0));
+        for (int repeat = 0; repeat < 8; ++repeat) {
+            check(cudaGraphLaunch(exec, stream));
+            check(cudaStreamSynchronize(stream));
+            for (int i = 0; i < inputs * rows; ++i) {
+                float ref = float(BF(singles[i]));
+                if (std::memcmp(&ref, output + i, sizeof(float))) {
+                    fprintf(stderr, "INT4 PDL replay %d output %d: %a vs %a\n", repeat, i,
+                            output[i], ref);
+                    std::exit(1);
+                }
+            }
+        }
+        check(cudaGraphExecDestroy(exec));
+        check(cudaGraphDestroy(graph));
+    }
     void *buffers[] = {src, raw, activations, x, xs, singles, output};
     for (void *p : buffers)
         check(cudaFree(p));

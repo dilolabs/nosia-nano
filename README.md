@@ -570,6 +570,7 @@ change at a time on the same machine before using it for inference.
 | `NANO_GB10_PROJECTIONS` | `0` | Group compressed mixer projections and rescore head candidates. Exported as `nosia_gb10_projections_enabled`. |
 | `NANO_GB10_FIRST_PAIR` | `0` | Join the first two full prefill windows on eligible cold server requests. Exported as `nosia_gb10_first_pair_enabled`. |
 | `NANO_GB10_DECODE_ATTENTION` | `0` | Limit the query grid and tune value loads for target and draft decode attention. Exported as `nosia_gb10_decode_attention_enabled`. |
+| `NANO_PDL` | `0` | Experiment with programmatic CUDA graph dependencies for 3,072-column INT4 decode projections. [Spark build, checks and A/B test](tools/SPARK.md). |
 | `NANO_PARALLEL_MASKS` | `0` | Set `1` to prepare masks concurrently for two or more decoding grammars. Thread overhead can outweigh the saving. |
 | `NANO_PREFIX_POLICY` | `adaptive` | `last` retains only the aligned and exact endpoints (two banks). Experimental `tail` uses six banks and favors late edits. |
 | `NANO_KV_CACHE` | `e4m3` | Use `nvfp4` for packed 36-byte NVFP4 blocks in K/V and DSA storage instead of E4M3 rounded values stored as BF16. Exported as `nosia_nvfp4_kv_enabled`. |
