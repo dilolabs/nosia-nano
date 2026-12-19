@@ -2,14 +2,25 @@
 
 ## Third Spark run
 
-Run this on the idle GB10 with the existing checkpoint, Python 3.10+,
-CUDA 13 and cuBLAS 13. Keep the existing installation in place.
+Run this agent task on the idle GB10 with the existing checkpoint, Python 3.10+,
+Rust, CUDA 13 development tools and cuBLAS 13. Keep the existing installation in place.
 
 ```bash
 set -e
-sha256sum -c nosia-nano-spark-rows.tar.gz.sha256
-tar -xzf nosia-nano-spark-rows.tar.gz
-cd nosia-nano-spark-rows
+git clone https://github.com/JLFN/nosia-nano.git
+cd nosia-nano
+git fetch origin feature/pdl-edge-rewrite-optimize
+git checkout --detach origin/feature/pdl-edge-rewrite-optimize
+test "$(git rev-parse HEAD)" = 363d1e1
+export CUDA_HOME=${CUDA_HOME:-/usr/local/cuda}
+cargo build --locked --release
+mkdir -p target/spark
+cp target/release/nosia-nano target/spark/
+for test in test_graph test_low test_mixer_decode test_expert_decode; do
+  "$CUDA_HOME/bin/nvcc" -gencode=arch=compute_121a,code=sm_121a \
+    -O3 -std=c++17 --default-stream=per-thread "cuda/$test.cu" \
+    -lcublas -lcublasLt -o "target/spark/$test"
+done
 export MODEL_DIR=/path/to/NemoChonk-Nano
 bash tools/check-spark.sh --expert-rows
 ```
