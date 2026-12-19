@@ -1,20 +1,29 @@
 #pragma once
 #include "ops.cuh"
 #include "fp4.cuh"
+#include <array>
 #include <cstddef>
 #include <cublas_v2.h>
 #include <iterator>
 #include <type_traits>
 
 // Checkpoint placement always follows the original window boundaries.
-constexpr int CHUNK = 2 * WINDOW;
+constexpr int PAIR_ROWS = 2 * WINDOW;
+constexpr int CHUNK = CONTEXT == 270336 ? 4 * WINDOW : PAIR_ROWS;
+// At most three internal boundaries in one forward pass. A null entry
+// means the original plan does not retain this window.
+template <class T> using Midpoints = std::array<T *, 3>;
+static_assert(CHUNK / WINDOW <= 1 + Midpoints<float>{}.size());
 constexpr int prefill_span(int start, int left) {
-    return start && left >= CHUNK ? CHUNK : std::min(left, WINDOW);
+    return start && left >= PAIR_ROWS ? PAIR_ROWS : std::min(left, WINDOW);
 }
 
-constexpr bool valid_prefill_end(int start, int n, int end, bool scores) {
-    return end == start + prefill_span(start, n - start) ||
-           (!start && !scores && n >= CHUNK && n / WINDOW % 2 == 0 && end == CHUNK);
+constexpr bool valid_prefill_end(int start, int n, int end, bool scores, bool wide = true) {
+    if (end == start + prefill_span(start, n - start))
+        return true;
+    if (scores || end > n || (!start && n / WINDOW % 2 != 0))
+        return false;
+    return (!start && end == PAIR_ROWS) || (wide && CHUNK > PAIR_ROWS && end - start == CHUNK);
 }
 
 // If an original checkpoint falls inside a joined block, take the three
@@ -26,19 +35,23 @@ __global__ void save_taps(const BF *proj, float *history, int width) {
 
 inline cudaError_t prefill_recurrence(const GdpInput *input, const float *v,
                                       const GdpCoefficients *coeff, float *state, float *out, int n,
-                                      float *mid, cudaStream_t stream) {
-    if (mid) {
-        prompt_recurrent<<<dim3(8, 24), 64, 0, stream>>>(input, v, coeff, state, out, WINDOW);
-        if (auto rc = cudaMemcpyAsync(mid, state, GDP_SIZE * sizeof(float),
+                                      Midpoints<float> mid, cudaStream_t stream) {
+    int start = 0;
+    auto run = [&](int end) {
+        prompt_recurrent<<<dim3(8, 24), 64, 0, stream>>>(input + start * 24, v + start * V,
+                                                         coeff + start * 24, state,
+                                                         out + start * 1536, end - start);
+        start = end;
+    };
+    for (int i = 0; (i + 1) * WINDOW < n; ++i) {
+        if (!mid[i])
+            continue;
+        run((i + 1) * WINDOW);
+        if (auto rc = cudaMemcpyAsync(mid[i], state, GDP_SIZE * sizeof(float),
                                       cudaMemcpyDeviceToDevice, stream))
             return rc;
-        input += WINDOW * 24;
-        coeff += WINDOW * 24;
-        v += WINDOW * V;
-        out += WINDOW * 1536;
-        n -= WINDOW;
     }
-    prompt_recurrent<<<dim3(8, 24), 64, 0, stream>>>(input, v, coeff, state, out, n);
+    run(n);
     return cudaSuccess;
 }
 
@@ -66,7 +79,7 @@ struct GdpStream {
         return cudaEventCreateWithFlags(&done, cudaEventDisableTiming);
     }
     cudaError_t start(const GdpInput *input, const float *v, const GdpCoefficients *coeff,
-                      float *state, float *out, int n, float *mid = nullptr) {
+                      float *state, float *out, int n, Midpoints<float> mid = {}) {
         if (auto rc = cudaEventRecord(ready, cudaStreamPerThread))
             return rc;
         if (auto rc = cudaStreamWaitEvent(stream, ready))
@@ -542,17 +555,26 @@ inline void project(int v, int n, const uint8_t *w1, const uint8_t *s1, const ui
 } // namespace prefill_trial
 
 template <int N> struct alignas(16) Rows {
+    static constexpr bool wide = N > PAIR_ROWS;
+    // Prefill uses Prompt's BF16 input, shortcut and update. The FP32 update
+    // and gate addresses still identify the destination in forward's project lambda.
+    static constexpr int decode_rows = wide ? 1 : N;
     // Residuals have already been rounded to BF16 by write_stream.
     std::conditional_t<N == CHUNK, BF, float> streams[N * 3 * D];
-    float x[N * D], update[N * D], shortcut[N * D], extra[N * D];
-    float q[N * 4096], k[N * K], v[N * V], gate[N * 1536];
+    float x[decode_rows * D], update[decode_rows * D], shortcut[decode_rows * D], extra[N * D];
+    // GDP consumes K directly from Prompt::result. Only attention writes k;
+    // ff holds the two MTP inputs, not the prefill FFN projection.
+    float q[N * 4096], k[N * (wide ? 256 : K)], v[N * V], gate[decode_rows * 1536];
     float dt[N * 24], beta[N * 72], mixed[N * 4096];
-    float ff[N * 12288], router[N * 512], latent[N * 768];
-    std::conditional_t<N == CHUNK, BF, float> intermediate[N * 10 * 4096];
+    float ff[N * (wide ? 2 * D : 12288)], router[N * 512], latent[N * 768];
+    // Only packed W1 is permitted above PAIR_ROWS. A BF16 pair buffer
+    // accommodates all four windows of packed activations and their scales.
+    std::conditional_t<N == CHUNK, BF, float> intermediate[std::min(N, PAIR_ROWS) * 10 * 4096];
     // Both block paths store W2 in Prompt::result. Only decoding needs a bank.
     std::conditional_t<N == CHUNK, std::nullptr_t, float[N * 10 * 768]> bank;
     Route route[N];
 };
+static_assert(sizeof(Rows<CHUNK>::intermediate) >= CHUNK * 10 * expert_pitch(4096));
 constexpr int ATTN_TILE = 64;
 struct Prompt {
     uint32_t ids[CONTEXT];
@@ -650,9 +672,9 @@ struct Gemm {
         if (status != CUBLAS_STATUS_SUCCESS)
             return;
         float alpha = 1, beta = 0;
-        // On GB10 cuBLAS changes the reduction for the 4-column DSA weights
-        // and 24-column GDP decay when n doubles. Keep their original shapes.
-        int step = rows <= 24 ? WINDOW : n;
+        // Keep the original cuBLAS reductions for DSA weights, GDP decay
+        // and the 128-column index keys (which change at 8192 rows).
+        int step = rows <= 24 ? WINDOW : rows == 128 ? PAIR_ROWS : n;
         for (int i = 0; i < n && status == CUBLAS_STATUS_SUCCESS; i += step) {
             void *result = full ? static_cast<void *>(out + i * rows)
                                 : static_cast<void *>((dst ? dst : p->result) + i * rows);

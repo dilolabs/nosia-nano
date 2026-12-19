@@ -6,12 +6,15 @@ import re
 from pathlib import Path
 from statistics import median
 
-SUCCESS = "Route tiles: 10 shapes, 4 distributions, 5 modes; every slot and expert tile verified"
+SUCCESS = {
+    f"Route tiles: {count} shapes, 4 distributions, 5 modes; every slot and expert tile verified"
+    for count in (10, 13)
+}
 
 
 def analyze(text):
     rows = text.splitlines()
-    if len(rows) != 801 or rows[-1] != SUCCESS:
+    if len(rows) != 801 or rows[-1] not in SUCCESS:
         raise ValueError("incomplete route trial")
     iterator = iter(rows)
     series = [{}, {}]

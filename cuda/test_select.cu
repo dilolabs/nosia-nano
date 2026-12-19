@@ -27,10 +27,11 @@ template <class T> T *allocate(size_t count) {
 }
 
 struct Test {
-    std::vector<BF> query = std::vector<BF>(WINDOW * 4 * 128);
+    static constexpr int rows = 4 * WINDOW;
+    std::vector<BF> query = std::vector<BF>(rows * 4 * 128);
     std::vector<BF> keys = std::vector<BF>(CONTEXT * 128);
-    std::vector<BF> weights = std::vector<BF>(WINDOW * 4);
-    std::vector<int> result = std::vector<int>(WINDOW * WINDOW);
+    std::vector<BF> weights = std::vector<BF>(rows * 4);
+    std::vector<int> result = std::vector<int>(rows * WINDOW);
     BF *q = allocate<BF>(query.size()), *k = allocate<BF>(keys.size());
     BF *w = allocate<BF>(weights.size());
     int *out = allocate<int>(result.size()), *pos = allocate<int>(1);
@@ -246,7 +247,7 @@ struct Test {
                 x = BF(float(int(rng() % 31) - 15) / 8);
         for (BF &x : weights)
             x = BF(float(int(rng() % 241) - 120) / 64);
-        upload(WINDOW, CONTEXT);
+        upload(rows, CONTEXT);
     }
 
     void time(int n, int start, int limit = CONTEXT) {
@@ -296,6 +297,9 @@ int main(int argc, char **argv) {
         t.prefill(1, 2048);
         t.prefill(33, 4096);
         t.prefill(513, 8192);
+        t.prefill(6144, WINDOW);
+        t.prefill(8192, 24576);
+        t.prefill(8192, 28672);
         for (int end : {2048, 4096, 8192, 16384, 32768}) {
             t.prefill(9, end - 9);
             t.prefill(17, end - 8);

@@ -33,7 +33,7 @@ __global__ void fill(uint8_t *w, uint8_t *s, float *x, Route *r, int count) {
 }
 
 struct Test {
-    static constexpr int weights = 32 * 768 * 4096 / 2;
+    static constexpr int weights = 80 * 768 * 4096 / 2;
     uint8_t *w = allocate<uint8_t>(2 * weights), *s = allocate<uint8_t>(2 * weights / 16);
     float *x = allocate<float>(8 * 768);
     Route *r = allocate<Route>(8);
@@ -44,12 +44,29 @@ struct Test {
         assert(!cudaDeviceSynchronize());
     }
 
-    void run(int batch, bool native, bool draft = false) {
+    void routes(int shared) {
+        Route host[8]{};
+        for (int i = 0; i < 8; ++i)
+            for (int j = 0; j < 10; ++j) {
+                int k = (j + i * 7) % 10;
+                host[i].id[j] = k < shared ? k : i * 10 + k;
+            }
+        assert(!cudaMemcpy(r, host, sizeof(host), cudaMemcpyHostToDevice));
+    }
+
+    void run(int batch, int mode, bool draft = false) {
         assert(!draft || batch == 1);
         dim3 up = draft ? dim3(512, 10) : dim3(32, 10 * batch, 16);
         dim3 down = draft ? dim3(96, 10) : dim3(4, 10 * batch, 24);
         auto *z = y + batch * 10 * 4096;
-        if (native) {
+        if (mode == 2) {
+            if (batch == 1) {
+                up = dim3(512, 10);
+                down = dim3(96, 10);
+            } else if (batch == 8)
+                down = dim3(8, 80, 12);
+        }
+        if (mode) {
             expert_mv<false, true><<<up, 256>>>(w, s, x, r, y, 4096, 768);
             expert_mv<true, true><<<down, 256>>>(w + weights, s + weights / 16, y, r, z, 768, 4096);
         } else {
@@ -59,26 +76,30 @@ struct Test {
         }
     }
 
-    void compare(int batch) {
+    void compare(int batch, int modes = 2) {
         size_t bytes = sizeof(float) * batch * 10 * (4096 + 768);
         std::vector<uint8_t> expected(bytes), actual(bytes);
         run(batch, false);
         assert(!cudaMemcpy(expected.data(), y, bytes, cudaMemcpyDeviceToHost));
-        for (bool draft : {false, true}) {
-            if (draft && batch != 1)
-                continue;
-            assert(!cudaMemset(y, 255, bytes));
-            run(batch, true, draft);
-            assert(!cudaMemcpy(actual.data(), y, bytes, cudaMemcpyDeviceToHost));
-            assert(expected == actual);
+        for (int mode = 1; mode < modes; ++mode) {
+            for (bool draft : {false, true}) {
+                if (draft && batch != 1)
+                    continue;
+                assert(!cudaMemset(y, 255, bytes));
+                run(batch, mode, draft);
+                assert(!cudaMemcpy(actual.data(), y, bytes, cudaMemcpyDeviceToHost));
+                assert(expected == actual);
+                actual.back() ^= 1;
+                assert(expected != actual);
+            }
         }
     }
 
-    float time(int batch, bool native) {
+    float time(int batch, int mode) {
         cudaGraph_t graph;
         cudaGraphExec_t exec;
         assert(!cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeThreadLocal));
-        run(batch, native);
+        run(batch, mode);
         assert(!cudaStreamEndCapture(cudaStreamPerThread, &graph));
         assert(!cudaGraphInstantiate(&exec, graph, 0));
         cudaEvent_t a, b;
@@ -119,6 +140,20 @@ int main() {
     Test t;
     for (int batch = 1; batch <= 8; batch++)
         t.compare(batch);
+    constexpr int modes = 3;
+    for (int shared : {0, 3, 6, 10}) {
+        t.routes(shared);
+        for (int batch = 1; batch <= 8; batch++)
+            t.compare(batch, modes);
+        if (std::getenv("NANO_BENCH_TILES"))
+            for (int batch : {1, 8})
+                for (int i = 0; i < 16; i++)
+                    for (int mode : {1 + i % 2, 2 - i % 2}) {
+                        printf("shared=%d rows=%d run=%d mode=%d us=%.3f\n",
+                               shared, batch, i, mode, t.time(batch, mode));
+                    }
+    }
+    fill<<<2 * t.weights / 256, 256>>>(t.w, t.s, t.x, t.r, 2 * t.weights);
     puts("Expert decode: E2M1 pairs, activation and W2 bitwise equal for rows 1..8 and MTP draft");
     if (std::getenv("NANO_BENCH_EXPERT"))
         for (int batch : {1, 2, 3, 4, 6, 8})

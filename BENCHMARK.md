@@ -1,5 +1,56 @@
 # Nosia Nano — DGX Spark measurements
 
+## Four-window prefill on GB10 (2026-12-19)
+
+The 270K build can process 8192 cold text tokens in one pass when the
+input queue is idle and both `NANO_GB10_FIRST_PAIR` and `NANO_GB10_FUSION`
+are on. The 512K and experimental paged builds keep the 4096-row limit.
+The 270K prompt buffer occupies 2,077,306,880 bytes even when grouping is
+disabled. The DSA index buffers occupy another 179,404,800 bytes.
+
+These are **isolated expert timings**, on synthetic inputs with 512 experts
+and ten routes per token. They cover parallel grouping, packed W1 and BF16
+W2. Each cell is the median of 40 CUDA-event measurements in two series.
+One measurement processes the same 8192 inputs in either one or two passes.
+The benchmark rotates eight width-16 variants and alternates the pass
+order. It compares all intermediate bytes (after undoing the permutation)
+and every output against the original two-pass grid.
+
+| Grid | 2 × 4096 | 1 × 8192 |
+| --- | ---: | ---: |
+| Original (0) | 19.034 ms | 13.765 ms |
+| Expert-ordered W1, vectorized W2 (9) | 17.753 ms | 11.996 ms |
+
+Using one pass on grid 0 reduced the paired median time by 27.77%.
+Changing the one-pass grid from 0 to 9 reduced it by a further 12.68%.
+The combined reduction from two passes on grid 0 to one on grid 9
+was 37.19%, with a lower time in all 40 pairs. Dispatch changes only for
+8192 rows. Trials changing expert tile geometry, reusing activations or
+grouping vocabulary rows did not consistently improve decode across
+the tested batches. The decoder remains unchanged.
+
+Reproduce the isolated timing on an idle, exclusively reserved GPU:
+
+```bash
+nvcc -gencode=arch=compute_121a,code=sm_121a -O3 -std=c++17 \
+  --default-stream=per-thread cuda/test_grouped.cu -lcublas -lcublasLt \
+  -o target/test_grouped
+NANO_BENCH_WIDE=1 target/test_grouped
+```
+
+For a separate model check on a free GB10, use the default 270K build:
+
+```bash
+NANO_ISOLATED_GPU=1 NANO_TEST_DIR="$MODEL_DIR" cargo test --frozen --release \
+  gpu_tests::gpu_wide_prefill -- --exact --ignored --nocapture
+```
+
+This compares FP32 logits, token IDs and MTP counts on a 32K input,
+including replay from four checkpoints and an edit after each checkpoint.
+Use the [standard seven-lane protocol](tests/sparkmodelbench.md) for
+end-to-end throughput, Quality and fidelity. The timings above do not
+establish a new serving rate or SparkIndex.
+
 ## 8.1–8.2 experiments
 
 Before measuring `NANO_SPLIT_MTP=1`, run the isolated 270K test on a free GB10:

@@ -166,8 +166,12 @@ int main() {
     Test t;
     for (int n : {1, 15, 17, 51, 52, 256, 1024, 2048, 4095, 4096})
         t.check(n);
+    if (CHUNK > PAIR_ROWS)
+        for (int n : {6553, 6554, 8192})
+            t.check(n);
     if (std::getenv("NANO_BENCH_ROUTE_TILES"))
         for (int n : {256, 1024, 2048, 4096})
             t.bench(n);
-    puts("Route tiles: 10 shapes, 4 distributions, 5 modes; every slot and expert tile verified");
+    printf("Route tiles: %d shapes, 4 distributions, 5 modes; every slot and expert tile verified\n",
+           CHUNK > PAIR_ROWS ? 13 : 10);
 }

@@ -1,4 +1,4 @@
-#include "prefill.cuh"
+#include "long.cuh"
 #include <cassert>
 #include <cstdio>
 
@@ -18,6 +18,9 @@ __global__ void randomize(BF *p, unsigned seed) {
 }
 
 int main() {
+    static_assert(sizeof(Prompt) <= 2ULL << 30, "bound prompt memory including wide prefill");
+    printf("capacity=%d prompt_bytes=%zu index_bytes=%zu\n", CHUNK, sizeof(Prompt),
+           sizeof(IndexBuffers));
     auto *p = alloc<Prompt>(1);
     auto *w = alloc<BF>(12288 * D);
     auto *weight = alloc<uint8_t>(fp4_bytes(12288, D));
@@ -29,14 +32,14 @@ int main() {
     assert(!cublasCreate(&handle));
     assert(!cublasLtCreate(&lt));
     bool exact = true;
-    auto check = [&](int m, int k, bool fp4, bool full = false) {
+    auto check = [&](int m, int k, bool fp4, bool full = false, int count = CHUNK) {
         Nvfp4 packed = fp4 ? pack_fp4<64>(w, weight, m, k) : Nvfp4{};
         auto run = [&](float *out, int n) {
-            for (int i = 0; i < CHUNK; i += n) {
-                Gemm gemm{handle, p, n};
+            for (int i = 0; i < count; i += n) {
+                Gemm gemm{handle, p, std::min(n, count - i)};
                 if (fp4) {
                     gemm.lt = lt;
-                    gemm.low_input = pack_fp4<4>(p->input + i * k, p->low, n, k);
+                    gemm.low_input = pack_fp4<4>(p->input + i * k, p->low, gemm.n, k);
                     gemm.low_project(packed, out + i * m, m, k, p->result);
                 } else {
                     gemm.project(w, out + i * m, m, k, full, nullptr, p->input + i * k);
@@ -44,16 +47,17 @@ int main() {
                 assert(!gemm.status);
             }
         };
-        run(expected, WINDOW);
-        run(actual, CHUNK);
+        run(expected, count == CHUNK ? WINDOW : PAIR_ROWS);
+        run(actual, count);
         assert(!cudaDeviceSynchronize());
         int diff = 0;
-        if (memcmp(expected, actual, sizeof(float) * CHUNK * m)) {
+        if (memcmp(expected, actual, sizeof(float) * count * m)) {
             exact = false;
-            for (int i = 0; i < CHUNK * m; i++)
+            for (int i = 0; i < count * m; i++)
                 diff += expected[i] != actual[i];
         }
-        printf("%s %d x %d : %d differences\n", fp4 ? "fp4" : full ? "router" : "bf16", m, k, diff);
+        printf("%d rows %s %d x %d : %d differences\n", count,
+               fp4 ? "fp4" : full ? "router" : "bf16", m, k, diff);
     };
     for (int m : {4, 24, 72, 128, 256, 512, 768, 1536, 3072, 4096})
         check(m, D, false);
@@ -64,6 +68,13 @@ int main() {
         check(m, D, true);
     for (int k : {1536, 4096, 12288})
         check(D, k, true);
+    if (CHUNK > PAIR_ROWS) {
+        // The first window has no sparse queries. The last row has no MTP pair.
+        check(512, D, false, false, CHUNK - WINDOW);
+        check(D, 2 * D, false, false, CHUNK - 1);
+        for (int m : {128, 256})
+            check(m, D, false, false, CHUNK - 1);
+    }
     assert(!cublasDestroy(handle));
     assert(!cublasLtDestroy(lt));
     assert(!cudaFree(w));

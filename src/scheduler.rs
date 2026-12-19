@@ -31,8 +31,14 @@ pub(crate) fn prefill_end(start: usize, length: usize) -> usize {
 // Joining the dense first window saves one pass over expert weights when
 // the aligned part has an even number of windows. Keep scored prompts on
 // their original GEMM shapes, and leave the final partial window alone.
-pub(crate) fn prefill_boundary(start: usize, length: usize, join: bool, scores: bool) -> usize {
-    if start == 0 && join && !scores && length >= 2 * BLOCK && (length / BLOCK).is_multiple_of(2) {
+pub(crate) fn prefill_boundary(start: usize, length: usize, join: bool, wide: bool) -> usize {
+    let aligned = start != 0 || (length / BLOCK).is_multiple_of(2);
+    if !join || !aligned {
+        return prefill_end(start, length);
+    }
+    if crate::CONTEXT == 270336 && wide && length - start >= 4 * BLOCK {
+        start + 4 * BLOCK
+    } else if start == 0 && length >= 2 * BLOCK {
         2 * BLOCK
     } else {
         prefill_end(start, length)
@@ -332,6 +338,13 @@ impl Drop for Incoming {
 }
 
 impl Incoming {
+    fn is_idle(&self) -> bool {
+        // A producer holding the lock may already be appending another group.
+        self.input
+            .try_lock()
+            .is_ok_and(|input| input.groups.is_empty())
+    }
+
     pub fn recv(&self) -> Result<Vec<Job>, mpsc::RecvError> {
         self.wake.recv()?;
         Ok(self.input.lock().unwrap().groups.pop_front().unwrap())
@@ -922,7 +935,7 @@ impl Scheduler {
         self.release(slot);
     }
 
-    fn prefill(&mut self, model: &mut impl Model, slot: usize) {
+    fn prefill(&mut self, model: &mut impl Model, slot: usize, incoming: &Incoming) {
         // A joined block cannot yield halfway to serve a competing client.
         // Keep the earlier scheduling point for work already visible here.
         let join = self.tuning.gb10_first_pair
@@ -931,19 +944,17 @@ impl Scheduler {
                 .slots
                 .iter()
                 .enumerate()
-                .all(|(i, s)| i == slot || s.active.is_none());
+                .all(|(i, s)| i == slot || s.active.is_none())
+            && incoming.is_idle();
         let s = &mut self.slots[slot];
         let a = s.active.as_mut().unwrap();
         if a.job.cancelled() {
             self.release(slot);
             return;
         }
-        let end = prefill_boundary(
-            a.start,
-            a.job.request.prompt.ids.len(),
-            join,
-            !a.scores.is_empty(),
-        );
+        let prompt = &a.job.request.prompt;
+        let wide = self.tuning.gb10_fusion && a.cached == 0 && prompt.images.is_none();
+        let end = prefill_boundary(a.start, prompt.ids.len(), join && a.scores.is_empty(), wide);
         let started = Instant::now();
         let result = model.prefill(slot, a, end).and_then(|first| {
             a.job.ticket.block(end - a.start, started.elapsed());
@@ -1290,7 +1301,7 @@ impl Scheduler {
         {
             self.short_burst += 1;
             self.decode_due = self.decode_due.max(1);
-            self.prefill(model, slot);
+            self.prefill(model, slot, incoming);
             return true;
         }
         if !decoding || self.decode_due == 0 {
@@ -1303,7 +1314,7 @@ impl Scheduler {
             if let Some(slot) = partial {
                 self.short_burst = 0;
                 self.decode_due = DECODE_STEPS;
-                self.prefill(model, slot);
+                self.prefill(model, slot, incoming);
                 return true;
             }
         }
@@ -3069,6 +3080,122 @@ mod tests {
     }
 
     #[test]
+    fn wide_prefill_only_joins_full_uncontested_text_windows() -> Result<()> {
+        for (len, score, wide, expected) in [
+            (8192, false, true, vec![0]),
+            (8192, true, true, vec![0, 2048, 6144]),
+            (8193, false, false, vec![0, 4096, 8192]),
+            (10241, false, true, vec![0, 2048, 10240]),
+            (32768, false, true, vec![0, 8192, 16384, 24576]),
+        ] {
+            let (q, rx) = queue();
+            let mut scheduler = Scheduler::new(1);
+            scheduler.tuning.gb10_first_pair = true;
+            scheduler.tuning.gb10_fusion = wide;
+            let mut model = Mock::default();
+            let mut req = request(42, len, 1);
+            req.score = score;
+            let output = q.submit(req)?;
+            loop {
+                assert!(scheduler.step(&mut model, &rx));
+                if let Ok(chunk) = output.rx.try_recv() {
+                    assert!(chunk?.finished);
+                    break;
+                }
+            }
+            let starts = model.prefills.iter().map(|p| p.1).collect::<Vec<_>>();
+            if crate::CONTEXT == 270336 || !wide || score {
+                assert_eq!(starts, expected);
+            } else {
+                assert!(starts.windows(2).all(|p| p[1] - p[0] <= 2 * BLOCK));
+                assert!(len - starts.last().unwrap() <= 2 * BLOCK);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn wide_prefill_keeps_original_steps_on_resumed_prefixes() -> Result<()> {
+        let (q, rx) = queue();
+        let mut scheduler = Scheduler::new(1);
+        scheduler.tuning.gb10_first_pair = true;
+        scheduler.tuning.gb10_fusion = true;
+        let mut model = Mock::default();
+        let first = q.submit(request(17, BLOCK, 1))?;
+        assert!(scheduler.step(&mut model, &rx));
+        assert!(first.rx.try_recv()??.finished);
+        let next = q.submit(request(17, 7 * BLOCK, 1))?;
+        for expected in [3 * BLOCK, 5 * BLOCK] {
+            assert!(scheduler.step(&mut model, &rx));
+            let active = scheduler.slots[0].active.as_ref().unwrap();
+            assert_eq!(active.cached, BLOCK);
+            assert_eq!(active.start, expected);
+        }
+        assert!(scheduler.step(&mut model, &rx));
+        assert_eq!(next.rx.try_recv()??.cached_tokens, BLOCK);
+        Ok(())
+    }
+
+    #[test]
+    fn wide_prefill_tail_plan_saves_three_internal_checkpoints() {
+        let length = 12 * BLOCK;
+        let mut saved = Checkpoints::default();
+        crate::engine::plan_prefix(&mut saved, 0, length, true);
+        saved.sort_unstable();
+        assert_eq!(saved, [0, 6, 9, 10, 11, 12].map(|n| n * BLOCK));
+        if crate::CONTEXT == 270336 {
+            assert_eq!(prefill_boundary(8 * BLOCK, length, true, true), length);
+        }
+    }
+
+    #[test]
+    fn wide_prefill_requires_an_observably_empty_input_queue() -> Result<()> {
+        for submitting in [true, false] {
+            let (q, rx) = queue();
+            let mut scheduler = Scheduler::new(1);
+            scheduler.tuning.gb10_first_pair = true;
+            scheduler.tuning.gb10_fusion = true;
+            let mut model = Mock::default();
+            let _output = q.submit(request(17, 9 * BLOCK, 1))?;
+            assert!(scheduler.step(&mut model, &rx));
+            let group = || q.submit_all((0..4).map(|_| request(4, 4, 1)).collect());
+            let cancelled = [group()?, group()?];
+            let _waiting = q.submit(request(12, 8, 1))?;
+            drop(cancelled);
+            let guard = submitting.then(|| q.input.lock().unwrap());
+            assert!(scheduler.step(&mut model, &rx));
+            drop(guard);
+            assert_eq!(scheduler.slots[0].active.as_ref().unwrap().start, 3 * BLOCK);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn wide_prefill_preserves_image_and_competing_client_boundaries() -> Result<()> {
+        for visual in [true, false] {
+            let (q, rx) = queue();
+            let mut scheduler = Scheduler::new(1);
+            scheduler.tuning.gb10_first_pair = true;
+            scheduler.tuning.gb10_fusion = true;
+            let mut model = Mock::default();
+            let mut first = request(42, 4 * BLOCK, 1);
+            if visual {
+                let mut images = vec![];
+                crate::images::append(&crate::images::fixture(20, 20), &mut vec![], &mut images)?;
+                first.prompt.images = Some(Attachments::new(images.into()));
+            }
+            let _output = q.submit(first)?;
+            let _other = (!visual)
+                .then(|| q.submit(request(17, 5 * BLOCK, 1)))
+                .transpose()?;
+            assert!(scheduler.step(&mut model, &rx));
+            let submitted = scheduler.slots[0].active.as_ref().unwrap();
+            assert_eq!(submitted.start, if visual { 2 * BLOCK } else { BLOCK });
+        }
+        Ok(())
+    }
+
+    #[test]
     fn scheduler_passes_the_same_prefill_boundary_to_the_model() -> Result<()> {
         let (queue, rx) = queue();
         let mut scheduler = Scheduler::new(1);
@@ -3118,7 +3245,7 @@ mod tests {
                 }
                 let regular = prefill_end(0, len);
                 assert_eq!(prefill_boundary(0, len, false, false), regular);
-                assert_eq!(prefill_boundary(0, len, true, true), regular);
+                assert_eq!(prefill_boundary(0, len, false, true), regular);
                 let paired = blocks > 0 && blocks.is_multiple_of(2);
                 let first = prefill_boundary(0, len, true, false);
                 assert_eq!(first, if paired { 2 * BLOCK } else { regular });

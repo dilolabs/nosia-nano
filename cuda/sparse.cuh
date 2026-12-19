@@ -80,13 +80,14 @@ inline void fast_attend(Gemm &g, const BF *kv, const int *selected, bool double_
     cast_rows<<<16 * g.n, 256>>>(p->rows.mixed, p->input + offset * 4096, g.n * 4096);
 }
 
-// Dense GEMM scratch starts after both query windows. The sparse suffix
-// consumes the original query rows and writes only the second output window.
+// Dense GEMM scratch starts after all query windows. Only the first window
+// is dense; the sparse suffix uses the remaining original query rows.
 inline void first_pair_attention(Gemm &g, const BF *kv, const int *selected, bool double_buffer,
                                  bool staged) {
     Gemm part = g;
     part.n = WINDOW;
     part.attend(g.p->result, kv, g.p->input);
+    part.n = g.n - WINDOW;
     fast_attend(part, kv, selected, double_buffer, staged, WINDOW);
     g.status = part.status;
 }

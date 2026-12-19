@@ -6,7 +6,8 @@ namespace route_tiles {
 constexpr int mode(int rows) { return rows >= 2048 ? 2 : rows >= 1024 ? 1 : 0; }
 constexpr int words = (64 + 1) * 512 + 10 * CHUNK;
 static_assert(sizeof(Prompt::low) >= words * sizeof(int));
-static_assert(10 * CHUNK < 65536 && group_limit(CHUNK) < 65536);
+constexpr int bits = 17;
+static_assert(10 * CHUNK < (1 << bits) && group_limit(CHUNK) < (1 << (32 - bits)));
 
 // Each block handles a disjoint stripe of assignments. Capture the local
 // rank while counting, so the final scatter has no contended atomics.
@@ -32,7 +33,7 @@ __device__ inline unsigned inclusive(unsigned v) {
     return v;
 }
 
-// The low 16 bits count assignments, the high 16 bits count tiles. Neither
+// The low 17 bits count assignments, the high 15 bits count tiles. Neither
 // total overflows for a full CHUNK. Tiles retain the canonical expert order.
 __global__ void offsets(int blocks, int *counts, int *base, Groups *g) {
     int t = threadIdx.x, lane = t % 32, warp = t / 32;
@@ -43,7 +44,7 @@ __global__ void offsets(int blocks, int *counts, int *base, Groups *g) {
         counts[512 * k + t] = n;
         n += current;
     }
-    unsigned own = unsigned(n) + (unsigned((n + 15) / 16) << 16);
+    unsigned own = unsigned(n) + (unsigned((n + 15) / 16) << bits);
     unsigned sum = inclusive(own);
     __shared__ unsigned totals[16];
     if (lane == 31)
@@ -58,9 +59,9 @@ __global__ void offsets(int blocks, int *counts, int *base, Groups *g) {
     if (warp)
         sum += totals[warp - 1];
     if (t == 511)
-        g->size = int(sum >> 16);
+        g->size = int(sum >> bits);
     sum -= own;
-    int begin = sum & 65535, first = sum >> 16;
+    int begin = sum & ((1u << bits) - 1), first = sum >> bits;
     base[t] = begin;
     for (int k = 0; k < n; k += 16)
         g->tiles[first + k / 16] = {t, begin + k, min(16, n - k)};

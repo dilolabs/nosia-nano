@@ -556,7 +556,8 @@ pub(crate) fn compare_gb10(
             assert_eq!(control["usage"]["prompt_tokens"], prompt.len());
             let mut offset = 0;
             let first = loop {
-                let end = crate::scheduler::prefill_boundary(offset, prompt.len(), join, false);
+                let end =
+                    crate::scheduler::prefill_boundary(offset, prompt.len(), join, gb10_fusion);
                 if let Some(id) =
                     engine.prefill_segment(0, prompt, *options, offset..end, false, &mut [])?
                 {
@@ -624,6 +625,125 @@ pub(crate) fn compare_gb10(
                 assert!(engine.prefill_logits()? == baseline[i].as_ref().unwrap().1);
                 eprintln!("midpoint {setting} {name} {hit} cloned and replayed");
             }
+        }
+    }
+    Ok(())
+}
+
+#[derive(PartialEq)]
+struct PrefillTrace {
+    logits: Vec<u32>,
+    ids: Vec<u32>,
+    drafts: Vec<(usize, usize)>,
+}
+
+fn prefill_trace(engine: &mut Engine, first: u32) -> Result<PrefillTrace> {
+    let logits = engine.prefill_logits()?;
+    assert_eq!(logits.len(), 262144);
+    assert!(logits.iter().all(|v| f32::from_bits(*v).is_finite()));
+    let mut ids = vec![first];
+    let mut drafts = vec![];
+    while ids.len() < 32 {
+        let (batch, proposed) =
+            engine.decode_measured(&[0], &[*ids.last().unwrap()], &[32 - ids.len()])?;
+        drafts.push((proposed, batch[0].len()));
+        ids.extend_from_slice(&batch[0]);
+    }
+    assert_eq!(ids.len(), 32);
+    assert!(!ids.contains(&2));
+    assert!(drafts.iter().any(|&(n, _)| n > 0));
+    Ok(PrefillTrace {
+        logits,
+        ids,
+        drafts,
+    })
+}
+
+#[test]
+#[ignore = "isolated 270K GB10: compare four-window prefill and checkpoint recovery"]
+fn gpu_wide_prefill() -> Result<()> {
+    anyhow::ensure!(
+        crate::CONTEXT == 270336 && std::env::var("NANO_ISOLATED_GPU").as_deref() == Ok("1"),
+        "requires isolated 270K GPU"
+    );
+    let root = PathBuf::from(std::env::var_os("NANO_TEST_DIR").unwrap());
+    let tok = Tekken::load(&root.join("tekken.json"))?;
+    let [_, prompt] = tide_prompts(&tok)?;
+    let mut engine = Engine::load_reserved(&Plan::load(&root)?, 2)?;
+    engine.set_trials(crate::Tuning {
+        fast_top_k: true,
+        fused_prefill: true,
+        native_expert: true,
+        gb10_kernels: true,
+        shared_int4: true,
+        gb10_pipeline: true,
+        gb10_fusion: true,
+        gb10_projections: true,
+        gb10_decode_attention: true,
+        ..Default::default()
+    })?;
+    let mut expected = Default::default();
+    crate::engine::plan_checkpoints(&mut expected, 0, prompt.len());
+    let mut control = None;
+    for (run, width) in [4096, 8192, 8192, 4096, 4096, 8192, 8192, 4096]
+        .into_iter()
+        .enumerate()
+    {
+        let begin = Instant::now();
+        let mut first = None;
+        for offset in (0..prompt.len()).step_by(width) {
+            assert!(first.is_none());
+            first = engine.prefill_segment(
+                0,
+                &prompt,
+                Decoding::greedy(32),
+                offset..offset + width,
+                false,
+                &mut [],
+            )?;
+        }
+        let elapsed = begin.elapsed().as_secs_f64();
+        assert_eq!(engine.checkpoints(0)?, expected);
+        let actual = prefill_trace(&mut engine, first.unwrap())?;
+        eprintln!(
+            "wide {}",
+            serde_json::json!({"width":width,"run":run,"seconds":elapsed,"ids":actual.ids,"drafts":actual.drafts})
+        );
+        if width == 8192 {
+            // Exercise a different real bank on each joined pass, including
+            // the two off-centre positions inside a four-window block.
+            let hit = expected
+                .into_iter()
+                .filter(|&n| n > 0 && n < prompt.len())
+                .nth(run / 2)
+                .unwrap();
+            let mut edited = prompt.clone();
+            edited[hit] = if prompt[hit] == 711 { 712 } else { 711 };
+            for input in [&prompt, &edited] {
+                engine.clone_prefix(0, 1, hit, input.len())?;
+                let first = start(&mut engine, 1, input, hit, 32)?;
+                engine.clone_prefix(1, 0, input.len(), input.len())?;
+                assert_eq!(start(&mut engine, 0, input, input.len(), 32)?, first);
+                let resumed = prefill_trace(&mut engine, first)?;
+                if input == &prompt {
+                    assert!(resumed == actual, "replayed prefix at {hit}");
+                } else {
+                    let cold = start(&mut engine, 0, input, 0, 32)?;
+                    assert!(
+                        resumed == prefill_trace(&mut engine, cold)?,
+                        "edited suffix at {hit}"
+                    );
+                }
+            }
+            eprintln!("checkpoint {hit}: original and edited suffix logits, IDs and MTP exact");
+        }
+        if let Some(reference) = &control {
+            assert!(
+                &actual == reference,
+                "logits, tokens or MTP changed at run {run}"
+            );
+        } else {
+            control = Some(actual);
         }
     }
     Ok(())

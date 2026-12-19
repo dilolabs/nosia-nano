@@ -68,24 +68,36 @@ struct Test {
     }
     static constexpr int variants = std::size(prefill_trial::grid);
 
-    void launch(int n, uint8_t *y, int v, bool parallel = false) {
+    void launch(int n, uint8_t *y, int v, bool parallel = false, int offset = 0, int total = 0) {
+        assert(offset + n <= CHUNK);
+        auto *input = x + offset * expert_pitch(768);
+        auto *route = routes + offset;
+        auto *mid = y + offset * up;
+        auto *out = reinterpret_cast<BF *>(y + (total ? total : n) * up + offset * down);
         if (parallel)
-            route_tiles::launch(route_tiles::mode(n), n, routes, groups,
-                                reinterpret_cast<int *>(y));
+            route_tiles::launch(route_tiles::mode(n), n, route, groups,
+                                reinterpret_cast<int *>(mid));
         else if (prefill_trial::width(v) == 16)
-            group_routes<16><<<1, 512>>>(routes, groups, n);
+            group_routes<16><<<1, 512>>>(route, groups, n);
         else
-            group_routes<32><<<1, 512>>>(routes, groups, n);
+            group_routes<32><<<1, 512>>>(route, groups, n);
         assert(!cudaGetLastError());
-        prefill_trial::project(v, n, w, s, w + bytes, s + bytes / 16, x, groups, y,
-                               reinterpret_cast<BF *>(y + n * up));
+        prefill_trial::project(v, n, w, s, w + bytes, s + bytes / 16, input, groups, mid, out);
         assert(!cudaGetLastError());
+    }
+
+    void split(uint8_t *y, int v) {
+        for (int offset = 0; offset < CHUNK; offset += PAIR_ROWS)
+            launch(PAIR_ROWS, y, v, true, offset, CHUNK);
     }
 
     void compare(int n) {
         int size = n * (up + down);
         assert(!cudaMemset(ref, 0, size));
-        launch(n, ref, 0);
+        if (n > PAIR_ROWS)
+            split(ref, 0);
+        else
+            launch(n, ref, 0);
         if (route_tiles::mode(n)) {
             assert(size >= int(route_tiles::words * sizeof(int)));
             assert(!cudaMemset(dst, 255, size));
@@ -100,7 +112,7 @@ struct Test {
         }
         for (int v = 1; v < variants; v++) {
             assert(!cudaMemset(dst, 255, size));
-            launch(n, dst, v);
+            launch(n, dst, v, route_tiles::mode(n) && prefill_trial::width(v) == 16);
             auto differs = [&]() {
                 assert(!cudaMemset(bad, 0, sizeof(int)));
                 mismatch<<<1024, 256>>>(reinterpret_cast<unsigned *>(ref),
@@ -126,12 +138,15 @@ struct Test {
         }
     }
 
-    float time(int n, int v) {
+    float time(int n, int v, bool wide_trial = false) {
         cudaEvent_t a, b;
         assert(!cudaEventCreate(&a));
         assert(!cudaEventCreate(&b));
         assert(!cudaEventRecord(a, cudaStreamPerThread));
-        launch(n, dst, v);
+        if (wide_trial && n == PAIR_ROWS)
+            split(dst, v);
+        else
+            launch(n, dst, v, wide_trial);
         assert(!cudaEventRecord(b, cudaStreamPerThread));
         assert(!cudaEventSynchronize(b));
         float ms;
@@ -153,8 +168,30 @@ struct Test {
 
 int main() {
     bool bench = std::getenv("NANO_BENCH_GROUPS");
-    Test t(bench ? 512 : 32);
-    for (int n : {1, 17, 33, 255, 512, 1024, WINDOW, CHUNK}) {
+    bool wide = std::getenv("NANO_BENCH_WIDE");
+    Test t(bench || wide ? 512 : 32);
+    if (CHUNK > PAIR_ROWS) {
+        t.compare(CHUNK);
+        if (wide) {
+            t.compare(PAIR_ROWS);
+            // Same 8192 inputs for each measurement. Alternate widths within
+            // each grid and rotate the grid order to separate their effects.
+            for (int i = 0; i < 20; ++i)
+                for (int j = 0; j < Test::variants; ++j) {
+                    int v = (i + j) % Test::variants;
+                    if (prefill_trial::width(v) != 16)
+                        continue;
+                    for (int k = 0; k < 2; ++k) {
+                        int n = (i + k) % 2 ? CHUNK : PAIR_ROWS;
+                        printf("rows=%d passes=%d run=%d variant=%d ms=%.4f\n", n, CHUNK / n, i,
+                               v, t.time(n, v, true));
+                    }
+                }
+            puts("Parallel MXFP4: exact packed W1, scales and W2 on 4096 and 8192 rows");
+            return 0;
+        }
+    }
+    for (int n : {1, 17, 33, 255, 512, 1024, WINDOW, PAIR_ROWS}) {
         t.compare(n);
         if (bench && n >= 255)
             for (int i = 0; i < 10; i++)

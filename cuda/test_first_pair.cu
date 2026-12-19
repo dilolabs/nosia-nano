@@ -14,9 +14,9 @@ template <typename T> T *allocate(size_t count) {
 }
 
 void check_recurrence(Prompt *p) {
-    auto *state = allocate<float>(GDP_SIZE), *mid = allocate<float>(GDP_SIZE);
+    auto *state = allocate<float>(GDP_SIZE), *mid = allocate<float>(3 * GDP_SIZE);
     auto *final = allocate<float>(GDP_SIZE), *expected = allocate<float>(CHUNK * 1536);
-    auto *saved = allocate<float>(GDP_SIZE);
+    auto *saved = allocate<float>(3 * GDP_SIZE);
     for (int i = 0; i < CHUNK * 24; ++i) {
         p->coeff[i] = {0.999f, 0.17f, {0.1f, 0.21f, 0.12f}, {0.5f, 0.7f, 0.3f}};
         for (int j = 0; j < 4; ++j)
@@ -28,22 +28,36 @@ void check_recurrence(Prompt *p) {
         p->rows.v[i] = ((i * 13 + i / 47) % 73 - 36) / 64.f;
     for (int i = 0; i < GDP_SIZE; ++i)
         state[i] = final[i] = ((i * 11) % 29 - 14) / 128.f;
-    prompt_recurrent<<<dim3(8, 24), 64>>>(p->gdp, p->rows.v, p->coeff, final, expected, WINDOW);
-    assert(!cudaMemcpyAsync(mid, final, GDP_SIZE * sizeof(float), cudaMemcpyDeviceToDevice,
-                            cudaStreamPerThread));
-    prompt_recurrent<<<dim3(8, 24), 64>>>(p->gdp + WINDOW * 24, p->rows.v + WINDOW * V,
-                                          p->coeff + WINDOW * 24, final, expected + WINDOW * 1536,
-                                          WINDOW);
+    for (int i = 0; i < CHUNK; i += WINDOW) {
+        prompt_recurrent<<<dim3(8, 24), 64>>>(p->gdp + i * 24, p->rows.v + i * V,
+                                              p->coeff + i * 24, final, expected + i * 1536, WINDOW);
+        if (i + WINDOW < CHUNK)
+            assert(!cudaMemcpyAsync(mid + i / WINDOW * GDP_SIZE, final, GDP_SIZE * sizeof(float),
+                                    cudaMemcpyDeviceToDevice, cudaStreamPerThread));
+    }
     assert(!cudaDeviceSynchronize());
     assert(memcmp(mid, final, GDP_SIZE * sizeof(float)));
     GdpStream gdp;
     assert(!gdp.open());
-    assert(!gdp.start(p->gdp, p->rows.v, p->coeff, state, p->rows.mixed, CHUNK, saved));
-    assert(!gdp.join());
-    assert(!cudaDeviceSynchronize());
-    assert(!memcmp(expected, p->rows.mixed, CHUNK * 1536 * sizeof(float)));
-    assert(!memcmp(state, final, GDP_SIZE * sizeof(float)));
-    assert(!memcmp(saved, mid, GDP_SIZE * sizeof(float)));
+    constexpr int cuts = CHUNK / WINDOW - 1;
+    for (int mask = 0; mask < (1 << cuts); ++mask) {
+        Midpoints<float> points{};
+        for (int j = 0; j < cuts; ++j)
+            if (mask & (1 << j))
+                points[j] = saved + j * GDP_SIZE;
+        for (int i = 0; i < GDP_SIZE; ++i)
+            state[i] = ((i * 11) % 29 - 14) / 128.f;
+        assert(!cudaMemset(saved, 255, cuts * GDP_SIZE * sizeof(float)));
+        assert(!cudaMemset(p->rows.mixed, 255, CHUNK * 1536 * sizeof(float)));
+        assert(!gdp.start(p->gdp, p->rows.v, p->coeff, state, p->rows.mixed, CHUNK, points));
+        assert(!gdp.join());
+        assert(!cudaDeviceSynchronize());
+        assert(!memcmp(expected, p->rows.mixed, CHUNK * 1536 * sizeof(float)));
+        assert(!memcmp(state, final, GDP_SIZE * sizeof(float)));
+        for (int j = 0; j < cuts; ++j)
+            if (points[j])
+                assert(!memcmp(points[j], mid + j * GDP_SIZE, GDP_SIZE * sizeof(float)));
+    }
     for (float *x : {state, mid, final, expected, saved})
         assert(!cudaFree(x));
 
@@ -71,14 +85,14 @@ void check_recurrence(Prompt *p) {
 
 void check_attention(Prompt *p) {
     auto *kv = allocate<BF>(CHUNK * 512), *expected = allocate<BF>(CHUNK * 4096);
-    auto *ids = allocate<int>(WINDOW * WINDOW);
+    auto *ids = allocate<int>((CHUNK - WINDOW) * WINDOW);
     cublasHandle_t handle;
     assert(!cublasCreate(&handle));
     for (int i = 0; i < CHUNK * 4096; ++i)
         p->result[i] = BF(((i * 7 + i / 57) % 601 - 300) / 256.f);
     for (int i = 0; i < CHUNK * 512; ++i)
         kv[i] = BF(((i * 19 + i / 43) % 457 - 228) / 256.f);
-    for (int i = 0; i < WINDOW; ++i)
+    for (int i = 0; i < CHUNK - WINDOW; ++i)
         for (int j = 0; j < WINDOW; ++j)
             ids[i * WINDOW + j] = j + (i + 1) * (j + 1) / WINDOW;
     constexpr size_t half = WINDOW * 4096 * sizeof(BF);
@@ -86,19 +100,21 @@ void check_attention(Prompt *p) {
     g.attend(p->result, kv, p->input);
     assert(!g.status);
     assert(!cudaMemcpy(expected, p->input, half, cudaMemcpyDeviceToDevice));
-    assert(!cudaMemcpy(p->result, p->result + WINDOW * 4096, half, cudaMemcpyDeviceToDevice));
-    fast_attend(g, kv, ids);
-    assert(!cudaMemcpy(expected + WINDOW * 4096, p->input, half, cudaMemcpyDeviceToDevice));
+    for (int i = WINDOW; i < CHUNK; i += WINDOW) {
+        assert(!cudaMemcpy(p->result, p->result + i * 4096, half, cudaMemcpyDeviceToDevice));
+        fast_attend(g, kv, ids + (i - WINDOW) * WINDOW);
+        assert(!cudaMemcpy(expected + i * 4096, p->input, half, cudaMemcpyDeviceToDevice));
+    }
     assert(!cudaDeviceSynchronize());
     for (int i = 0; i < WINDOW * 4096; ++i)
         p->result[i] = BF(((i * 7 + i / 57) % 601 - 300) / 256.f);
-    for (bool optimized : {false, true}) {
+    for (int mode : {0, 1, 2}) {
         g.n = CHUNK;
-        assert(!cudaMemset(p->input, 255, 2 * half));
-        first_pair_attention(g, kv, ids, optimized, optimized);
+        assert(!cudaMemset(p->input, 255, CHUNK / WINDOW * half));
+        first_pair_attention(g, kv, ids, mode != 0, mode == 2);
         assert(!g.status && g.n == CHUNK);
         assert(!cudaDeviceSynchronize());
-        assert(!memcmp(p->input, expected, 2 * half));
+        assert(!memcmp(p->input, expected, CHUNK / WINDOW * half));
     }
     assert(!cublasDestroy(handle));
     assert(!cudaFree(kv));
@@ -108,7 +124,14 @@ void check_attention(Prompt *p) {
 } // namespace
 
 int main() {
-    static_assert(CHUNK == 2 * WINDOW);
+    static_assert(CHUNK == (CONTEXT == 270336 ? 4 : 2) * WINDOW);
+    static_assert(valid_prefill_end(0, 8192, 4096, false));
+    static_assert(!valid_prefill_end(0, 8192, 8192, false, false));
+    static_assert(!valid_prefill_end(4096, 12288, 12288, false, false));
+    static_assert(valid_prefill_end(4096, 12288, 12288, false) == (CHUNK == 8192));
+    static_assert(!valid_prefill_end(4096, 12288, 12288, true));
+    static_assert(!valid_prefill_end(4096, 12287, 12288, false));
+    static_assert(!valid_prefill_end(0, 10240, 8192, false));
     static_assert(valid_prefill_end(0, CHUNK, CHUNK, false));
     static_assert(valid_prefill_end(0, CHUNK, WINDOW, false));
     static_assert(!valid_prefill_end(0, CHUNK, CHUNK, true));
@@ -121,6 +144,6 @@ int main() {
     check_recurrence(p);
     check_attention(p);
     assert(!cudaFree(p));
-    puts("First pair: both attention paths, 4096 rows, midpoint state, output and convolution "
-         "history exact");
+    printf("Joined prefill: both attention paths, %d rows, intermediate states, output and "
+           "convolution history exact\n", CHUNK);
 }

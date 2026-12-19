@@ -118,7 +118,7 @@ struct Session {
     std::unique_ptr<uint32_t[]> ids;
     cudaGraphExec_t graphs[GRAPH_SETS][GRAPHS + 1]{};
     int capacity = 0, pos = 0, allow = 0, exact = 0, cloned = 0, prompt_length = 0;
-    bool ready = false;
+    bool ready = false, resumed = false;
     Filter filter = Filter::Off;
     int bank(size_t length) const {
         for (int i = 0; i < banks; ++i)
@@ -754,7 +754,7 @@ struct Engine {
     // Both the router and the down projection read the same pre-mixer
     // shortcut. Save the combined latent until the shared FFN has run.
     void prompt_experts(Gemm &gemm, const uint64_t *w, bool fast, float *state = nullptr,
-                        float *mid = nullptr) {
+                        Midpoints<float> mid = {}) {
         int n = gemm.n;
         auto *r = &prompt->rows;
         auto *g = &prompt->groups;
@@ -780,7 +780,9 @@ struct Engine {
         }
         if (fast) {
             auto *bytes = reinterpret_cast<uint8_t *>(r->intermediate);
-            prefill_trial::project(group_trial, n, base + w[15], base + w[16], base + w[17],
+            // At 8192 rows keep W1 in expert order and scatter vectorized W2 only.
+            int grid = n > PAIR_ROWS && grouping ? 9 : group_trial;
+            prefill_trial::project(grid, n, base + w[15], base + w[16], base + w[17],
                                    base + w[18], prompt->low, g, bytes, prompt->result);
         } else {
             // Visit all groups of the same expert before advancing 64 rows.
@@ -806,12 +808,15 @@ struct Engine {
 
     template <int Batch = 1, bool Multi = false, int Span = 1, int Capacity>
     cublasStatus_t forward(Rows<Capacity> *r, int n, const uint32_t *ids, bool compressed,
-                           bool predict, Snapshot *mid = nullptr, const BF *const *images = nullptr) {
+                           bool predict, Midpoints<Snapshot> mid = {},
+                           const BF *const *images = nullptr) {
         constexpr bool block = Capacity == CHUNK;
         const Lane *lanes = Multi ? s->step.lanes : nullptr;
         static_assert(block || Capacity >= Batch);
         Gemm gemm{handle, prompt, n};
         const bool fast = block && (mode == Fp4 || mode == Fp4q8);
+        if (n > PAIR_ROWS && !fast)
+            return CUBLAS_STATUS_INVALID_VALUE;
         const bool fuse = fast && fused_prefill;
         gemm.lt = lt;
         if (images)
@@ -907,9 +912,11 @@ struct Engine {
                     if constexpr (block) {
                         const float *prev = position ? h + TAP_BANK : nullptr;
                         project(slot, nullptr, cols);
-                        if (mid)
-                            save_taps<<<dim3(cols / 256, 3), 256>>>(
-                                prompt->result, mid->history + l.slot * TAPS + offset, cols);
+                        for (int j = 0; (j + 1) * WINDOW < n; ++j)
+                            if (mid[j])
+                                save_taps<<<dim3(cols / 256, 3), 256>>>(
+                                    prompt->result + j * WINDOW * cols,
+                                    mid[j]->history + l.slot * TAPS + offset, cols);
                         if (slot == 4)
                             gdp_conv<true><<<3 * n, 256>>>(prompt->result, h, weight(w[8]), n,
                                                            r->dt, weight(w[13]), weight(w[14]),
@@ -949,7 +956,10 @@ struct Engine {
                 }
                 float *state = s->recurrent_state + l.slot * GDP_SIZE;
                 if constexpr (block) {
-                    float *saved = mid ? mid->state + l.slot * GDP_SIZE : nullptr;
+                    Midpoints<float> saved{};
+                    for (size_t j = 0; j < mid.size(); ++j)
+                        if (mid[j])
+                            saved[j] = mid[j]->state + l.slot * GDP_SIZE;
                     if (layer[i + 1].kind == 'E') {
                         prompt_experts(gemm, layer[i + 1].w, fast, state, saved);
                         if (gemm.status != CUBLAS_STATUS_SUCCESS)
@@ -992,8 +1002,9 @@ struct Engine {
                     if (position)
                         fast_attend(gemm, kv, dsa->selected, gb10_kernels,
                                     stage_queries(pipeline, position + n));
-                    else if (n == CHUNK)
-                        first_pair_attention(gemm, kv, dsa->selected, gb10_kernels, pipeline);
+                    else if (n > WINDOW)
+                        first_pair_attention(gemm, kv, dsa->selected, gb10_kernels,
+                                             stage_queries(pipeline, n));
                     else
                         gemm.attend(prompt->result, kv, prompt->input);
                     width = 4096;
@@ -1666,7 +1677,7 @@ static bool plan_checkpoints(size_t *lengths, size_t count, size_t start, size_t
         std::fill_n(lengths + 2, SNAPSHOTS - 2, 0);
         return true;
     }
-    bool keep_all = aligned <= WINDOW + (SNAPSHOTS - 2) * CHUNK;
+    bool keep_all = aligned <= WINDOW + (SNAPSHOTS - 2) * PAIR_ROWS;
     if (tail && !keep_all) {
         // Bias the same four intermediate banks towards edits near the end.
         // A 4096-row pass already supports saving its middle 2048-row state.
@@ -1816,7 +1827,7 @@ static const char *snapshot(Session &seq, int length, bool restore, bool with_lo
 
 static const char *prefill_rows(Engine *e, const uint32_t *block, int rows, bool final,
                                 bool speculative, float *logprobs, bool checkpoint,
-                                Snapshot *mid = nullptr, const BF *const *images = nullptr) {
+                                Midpoints<Snapshot> mid = {}, const BF *const *images = nullptr) {
     if (e->position)
         TRY(cudaMemcpyAsync(e->s->history + TAP_BANK, e->s->history, TAP_BANK * sizeof(float),
                             cudaMemcpyDeviceToDevice, cudaStreamPerThread));
@@ -1835,9 +1846,10 @@ static const char *prefill_rows(Engine *e, const uint32_t *block, int rows, bool
     }
     if (speculative && pairs) {
         norm<D><<<pairs, 256>>>(r->streams, e->weight(e->top[1]), e->weight(e->top[2]), r->extra);
-        if (mid)
-            TRY(cudaMemcpyAsync(mid->last, r->extra + (WINDOW - 1) * D, D * sizeof(float),
-                                cudaMemcpyDeviceToDevice, cudaStreamPerThread));
+        for (int j = 0; (j + 1) * WINDOW < rows; ++j)
+            if (mid[j])
+                TRY(cudaMemcpyAsync(mid[j]->last, r->extra + ((j + 1) * WINDOW - 1) * D,
+                                    D * sizeof(float), cudaMemcpyDeviceToDevice, cudaStreamPerThread));
         if (!final && checkpoint)
             TRY(cudaMemcpyAsync(e->s->last, r->extra + (pairs - 1) * D, D * sizeof(float),
                                 cudaMemcpyDeviceToDevice, cudaStreamPerThread));
@@ -1931,7 +1943,8 @@ extern "C" const char *nc_part(Engine *e, size_t slot, const uint32_t *ids, size
         (offset != n && offset % WINDOW) || (resume && (!offset || scores)))
         return "invalid prefix segment";
     auto &seq = e->sessions[slot];
-    if (stop > n || !valid_prefill_end(int(offset), int(n), int(stop), scores != nullptr))
+    const bool wide = e->gb10_fusion && !resume && (!offset || !seq.resumed);
+    if (stop > n || !valid_prefill_end(int(offset), int(n), int(stop), scores != nullptr, wide))
         return "invalid prefix boundary";
     int start = int(offset), end = int(stop);
     bool final = end == int(n);
@@ -1942,9 +1955,9 @@ extern "C" const char *nc_part(Engine *e, size_t slot, const uint32_t *ids, size
     const BF **images = nullptr;
     if (patches) {
         if (!positions || !visual || resume || scores || stop == offset ||
-            stop - offset > CHUNK || patches > stop - offset + !final)
+            stop - offset > PAIR_ROWS || patches > stop - offset + !final)
             return "invalid image block";
-        const BF *map[CHUNK + 1] = {};
+        const BF *map[PAIR_ROWS + 1] = {};
         const size_t bytes = patches * D * sizeof(BF);
         const size_t lookup = (stop - offset + !final) * sizeof(*map);
         BF *data = nullptr;
@@ -1994,6 +2007,7 @@ extern "C" const char *nc_part(Engine *e, size_t slot, const uint32_t *ids, size
         return err;
 #endif
     if (!start || resume) {
+        seq.resumed = resume != 0;
         seq.allow = int(n + minimum) - 1;
         if (resume) {
             if (auto *err = snapshot(seq, start, true, start == end && start == seq.exact))
@@ -2053,8 +2067,12 @@ extern "C" const char *nc_part(Engine *e, size_t slot, const uint32_t *ids, size
             e->position = start;
         }
         bool save = seq.bank(end) >= 0;
-        int middle = end - start == CHUNK ? seq.bank(start + WINDOW) : -1;
-        Snapshot *mid = middle < 0 ? nullptr : seq.saved + middle;
+        Midpoints<Snapshot> mid{};
+        for (int at = start + WINDOW; at < end; at += WINDOW) {
+            int bank = seq.bank(at);
+            if (bank >= 0)
+                mid[(at - start) / WINDOW - 1] = seq.saved + bank;
+        }
         if (auto *err = prefill_rows(e, block, end - start, final, true, scores, save, mid, images))
             return err;
         if (save) {

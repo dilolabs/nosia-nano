@@ -19,6 +19,12 @@ def fixture():
 
 
 class Analysis(unittest.TestCase):
+    def test_wide_sweep_preserves_the_original_timing_series(self):
+        text = "\n".join(fixture())
+        self.assertEqual(analyze(text), analyze(text.replace("10 shapes", "13 shapes")))
+        with self.assertRaises(ValueError):
+            analyze(text.replace("10 shapes", "12 shapes"))
+
     def test_select_per_width_across_every_distribution_and_series(self):
         report = analyze("\n".join(fixture()))
         self.assertEqual(report["selected"], {256: 0, 1024: 0, 2048: 3, 4096: 4})

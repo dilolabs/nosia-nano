@@ -529,7 +529,7 @@ change at a time on the same machine before using it for inference.
 | `NANO_GB10_PIPELINE` | `0` | Test register-cached DSA selection, shared queries in short sparse attention, fused MXFP8/Q8 inputs and parallel suffix search. Exported as `nosia_gb10_pipeline_enabled`. |
 | `NANO_GB10_FUSION` | `0` | Test fused mixer gate and latent normalization, parallel expert grouping and paired shortcut reads. Exported as `nosia_gb10_fusion_enabled`. |
 | `NANO_GB10_PROJECTIONS` | `0` | Group compressed mixer projections and rescore head candidates. Exported as `nosia_gb10_projections_enabled`. |
-| `NANO_GB10_FIRST_PAIR` | `0` | Join the first two full prefill windows on eligible cold server requests. Exported as `nosia_gb10_first_pair_enabled`. |
+| `NANO_GB10_FIRST_PAIR` | `0` | Join the first two full prefill windows. With GB10 fusion on 270K, eligible cold text requests can group four windows at a time. Exported as `nosia_gb10_first_pair_enabled`. |
 | `NANO_GB10_DECODE_ATTENTION` | `0` | Limit the query grid and tune value loads for target and draft decode attention. Exported as `nosia_gb10_decode_attention_enabled`. |
 | `NANO_PARALLEL_MASKS` | `0` | Set `1` to prepare masks concurrently for two or more decoding grammars. Thread overhead can outweigh the saving. |
 | `NANO_PREFIX_POLICY` | `adaptive` | `last` retains only the aligned and exact endpoints (two banks). Experimental `tail` uses six banks and favors late edits. |
@@ -971,7 +971,7 @@ and HTTP throughput separately.
 
 `first-pair` sets only `NANO_GB10_FIRST_PAIR=1`. `throughput-joined` and
 `throughput-joined-sparse` add it to the corresponding projected builds.
-When a cold prompt contains an even number of complete 2048-token windows,
+With `first-pair` alone and an even number of complete 2048-token windows,
 the server runs the first 4096 tokens together. This saves one pass over
 the routed expert weights. Attention stays dense for the first 2048 tokens
 and uses causal DSA selection for the next 2048. The original prefix plan
@@ -985,6 +985,18 @@ server](BENCHMARK.md#74-gb10-results), grouping saved about 13% of HTTP
 time for a single cold 4K prompt. A 46-token code prompt arriving during
 that block took about 347 ms longer. Leave grouping off when concurrent
 latency takes priority.
+
+On the 270K profile, enabling both `NANO_GB10_FIRST_PAIR` and
+`NANO_GB10_FUSION` lets an uncontested cold text request process four
+complete windows (8192 tokens) per pass. With an odd number of full windows
+the first 2048 tokens still run separately. Each subsequent pass checks for
+competing work again. The checkpoint plan stays unchanged, including cuts
+inside a pass. Scores, images, prefix hits and other profiles retain the
+previous block sizes. A new arrival can now wait for up to 8192 tokens of
+prefill, so measure interactive latency before enabling this combination.
+The 270K build reserves the larger prompt buffer at startup regardless
+of these switches. See the [isolated measurements](BENCHMARK.md#four-window-prefill-on-gb10-2026-12-19)
+and use `nosia-nano "$MODEL_DIR" budget` to check memory for the chosen profile.
 
 `decode-attention` enables `NANO_GB10_DECODE_ATTENTION=1` alone.
 `throughput-attention` and `throughput-attention-sparse` add it to the
