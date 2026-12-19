@@ -39,6 +39,31 @@ void check_recurrence(Prompt *p) {
     assert(memcmp(mid, final, GDP_SIZE * sizeof(float)));
     GdpStream gdp;
     assert(!gdp.open());
+    if constexpr (CHUNK > PAIR_ROWS) {
+        for (bool cut : {false, true}) {
+            Midpoints<float> points{cut ? saved : nullptr};
+            cudaGraph_t graph;
+            assert(!cudaStreamBeginCapture(gdp.stream, cudaStreamCaptureModeThreadLocal));
+            assert(!gdp.enqueue(p->gdp, p->rows.v, p->coeff, state, p->rows.mixed, PAIR_ROWS,
+                                points, true));
+            assert(!cudaStreamEndCapture(gdp.stream, &graph));
+            size_t nodes = 0;
+            assert(!cudaGraphGetNodes(graph, nullptr, &nodes));
+            assert(!cudaGraphDestroy(graph));
+            assert(nodes == 1);
+            assert(!cudaMemset(saved, 255, GDP_SIZE * sizeof(float)));
+            assert(!gdp.start(p->gdp, p->rows.v, p->coeff, state, p->rows.mixed, PAIR_ROWS,
+                              points, true));
+            assert(!gdp.join());
+            assert(!cudaDeviceSynchronize());
+            assert(!memcmp(expected, p->rows.mixed, PAIR_ROWS * 1536 * sizeof(float)));
+            assert(!memcmp(state, mid + GDP_SIZE, GDP_SIZE * sizeof(float)));
+            if (cut)
+                assert(!memcmp(saved, mid, GDP_SIZE * sizeof(float)));
+            for (int i = 0; i < GDP_SIZE; ++i)
+                state[i] = ((i * 11) % 29 - 14) / 128.f;
+        }
+    }
     constexpr int cuts = CHUNK / WINDOW - 1;
     for (int mask = 0; mask < (1 << cuts); ++mask) {
         Midpoints<float> points{};
@@ -141,6 +166,15 @@ void check_attention(Prompt *p) {
         assert(!cudaDeviceSynchronize());
         assert(!memcmp(p->input, expected, CHUNK / WINDOW * half));
     }
+    if constexpr (CHUNK > PAIR_ROWS) {
+        g.n = PAIR_ROWS;
+        g.cold_pair = true;
+        assert(!cudaMemset(p->input, 255, 2 * half));
+        first_pair_attention(g, kv, ids, true, true);
+        assert(!g.status && g.n == PAIR_ROWS);
+        assert(!cudaDeviceSynchronize());
+        assert(!memcmp(p->input, expected, 2 * half));
+    }
     assert(!cublasDestroy(handle));
     assert(!cudaFree(kv));
     assert(!cudaFree(ids));
@@ -149,6 +183,11 @@ void check_attention(Prompt *p) {
 } // namespace
 
 int main() {
+    static_assert(!cold_pass(PAIR_ROWS, false));
+    static_assert(!cold_pass(WINDOW, true));
+    static_assert(!cold_pass(PAIR_ROWS - 1, true));
+    static_assert(cold_pass(PAIR_ROWS, true) == (CONTEXT == 270336));
+    static_assert(cold_pass(CHUNK, false) == (CONTEXT == 270336));
     static_assert(CHUNK == (CONTEXT == 270336 ? 4 : 2) * WINDOW);
     static_assert(valid_prefill_end(0, 8192, 4096, false));
     static_assert(!valid_prefill_end(0, 8192, 8192, false, false));

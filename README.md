@@ -998,12 +998,16 @@ a later pass can still wait for up to 8192 tokens of prefill.
 The 270K build reserves the larger prompt buffer at startup regardless
 of these switches. Use `nosia-nano "$MODEL_DIR" budget` to check memory.
 
-The [standard run on `bcebbd2`](BENCHMARK.md#sparkmodelbench-v2-with-vision-2026-12-19)
-measured 5,459.499 tokens/s at 32K, up 4.95% over the historical V9 run.
-It also exposed a delay for a second client in a private test. The first
-pass cap and [subsequent CUDA changes](BENCHMARK.md#follow-up-kernel-tests)
-postdate that run. Their impact on HTTP latency and throughput is pending
-validation on the full model.
+The [standard run on `384980d`](BENCHMARK.md#sparkmodelbench-v2-with-vision-2026-12-19)
+measured 5,737.733 tokens/s at 32K, up 10.30% over V9. The first pass
+cap reduced a second client's median latency from 1.296 s on `bcebbd2`
+to 0.655 s in a private test with an arrival during the first block.
+At 8K the two passes cost 3.93% in throughput compared with `bcebbd2`.
+
+The [next prefill changes](BENCHMARK.md#cold-text-pairs-on-gb10) also use
+the optimized expert projections on eligible 4096-token passes. They
+preserve the first scheduling point and the original checkpoint plan.
+The measurements for these changes cover individual CUDA operations only.
 
 `decode-attention` enables `NANO_GB10_DECODE_ATTENTION=1` alone.
 `throughput-attention` and `throughput-attention-sparse` add it to the

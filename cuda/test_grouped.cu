@@ -205,4 +205,5 @@ int main() {
     }
     puts("MXFP4 prefill: exact W1 bytes, scales and W2 outputs on full and partial tiles");
     puts("Parallel route grouping: identical W1 and W2 at 1024, 2048 and 4096 rows");
+    return 0;
 }

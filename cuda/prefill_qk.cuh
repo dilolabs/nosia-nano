@@ -41,11 +41,10 @@ __global__ void packed_score(const uint4 *__restrict__ queries, const uint4 *__r
     *reinterpret_cast<float2 *>(scores + 8 * WINDOW) = make_float2(v[2] * .0625f, v[3] * .0625f);
 }
 
-// Only four-window passes amortize the packing here. Bound the scratch
-// space and leave unmeasured, longer histories on their original path.
+// Keep the first pair on staged queries and bound the packed history.
 constexpr int key_limit = 65536;
-constexpr bool use_packed(bool pipeline, int rows, int end) {
-    return pipeline && CHUNK > PAIR_ROWS && rows == CHUNK && end >= rows && end <= key_limit;
+constexpr bool use_packed(bool pipeline, int rows, int end, bool cold_pair = false) {
+    return pipeline && cold_pass(rows, cold_pair) && end >= CHUNK && end <= key_limit;
 }
 
 // Each warp covers all 16 heads and 8 selected keys. Four warps reuse one tile.

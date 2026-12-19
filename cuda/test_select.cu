@@ -144,7 +144,7 @@ struct Test {
         check(cudaFree(lanes));
     }
 
-    void prefill(int n, int start, int panel = dsa::batch) {
+    void prefill(int n, int start, int panel = dsa::batch, bool cold_pair = false) {
         check(cudaMemset(out, 0xff, n * WINDOW * sizeof(int)));
         select_dsa(q, k, w, out, scratch, n, start, nullptr);
         verify(n, start);
@@ -153,14 +153,14 @@ struct Test {
         auto *ws = static_cast<dsa::Workspace *>(scratch);
         check(cudaMemset(ws->cuts, 0xff, sizeof(ws->cuts)));
         check(cudaMemset(ws->masks, 0xff, sizeof(ws->masks)));
-        select_dsa(q, k, w, out, scratch, n, start, nullptr, nullptr, 0, true);
+        select_dsa(q, k, w, out, scratch, n, start, nullptr, nullptr, 0, true, CONTEXT, cold_pair);
         check(cudaGetLastError());
         check(cudaMemcpy(result.data(), out, n * WINDOW * sizeof(int), cudaMemcpyDeviceToHost));
         if (!std::equal(control.begin(), control.end(), result.begin())) {
             fprintf(stderr, "DSA cached threshold mismatch n=%d start=%d\n", n, start);
             std::exit(1);
         }
-        if (n == rows && CONTEXT == 270336) {
+        if ((n == rows || n == 2 * WINDOW) && CONTEXT == 270336) {
             dsa::Cut cuts[dsa::batch];
             check(cudaMemcpy(cuts, ws->cuts, sizeof(cuts), cudaMemcpyDeviceToHost));
             for (int i = 0; i < dsa::batch; ++i) {
@@ -238,14 +238,15 @@ struct Test {
             // All scores tie, including across both fused panel boundaries.
             // Every row must return the earliest WINDOW indices in order.
             upload(rows, 32768);
-            for (int start : {4096, 24576}) {
-                prefill(rows, start, start == 4096 ? 256 : 128);
-                for (int i = 0; i < rows * WINDOW; ++i)
-                    if (result[i] != i % WINDOW) {
-                        fprintf(stderr, "DSA tie mismatch at start=%d, index=%d\n", start, i);
-                        std::exit(1);
-                    }
-            }
+            for (int n : {2 * WINDOW, rows})
+                for (int start : {4096, 32768 - n}) {
+                    prefill(n, start, start == 4096 ? 256 : 128, n == 2 * WINDOW);
+                    for (int i = 0; i < n * WINDOW; ++i)
+                        if (result[i] != i % WINDOW) {
+                            fprintf(stderr, "DSA tie mismatch at start=%d, index=%d\n", start, i);
+                            std::exit(1);
+                        }
+                }
         }
 
         // Force an unrepresentative sample, a local buffer overflow, all
@@ -327,6 +328,13 @@ int main(int argc, char **argv) {
         t.prefill(33, 4096);
         t.prefill(513, 8192);
         t.prefill(6144, WINDOW);
+        t.prefill(4096, 2048, dsa::batch, true);
+        t.prefill(4096, 4096);
+        t.prefill(4096, 4096, 256, true);
+        t.prefill(4096, 12288, 256, true);
+        t.prefill(4096, 14336, 128, true);
+        t.prefill(4096, 28672, 128, true);
+        t.prefill(4096, 28673, dsa::batch, true);
         t.prefill(8192, WINDOW);
         t.prefill(8192, 4096, 256);
         t.prefill(8192, 8192, 256);

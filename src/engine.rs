@@ -15,6 +15,13 @@ pub const SLOTS: usize = 8;
 pub const VERIFY: usize = 6;
 pub(crate) type Checkpoints = [usize; 6];
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PrefillMode {
+    Standard,
+    Resume,
+    ColdPair,
+}
+
 #[repr(C)]
 #[derive(Default, Debug, Clone, Copy)]
 pub(crate) struct Staged {
@@ -194,6 +201,7 @@ unsafe extern "C" {
         positions: *const u32,
         visual: *const u16,
         count: usize,
+        cold_pair: bool,
     ) -> *const c_char;
     fn nc_clone_prefix(
         handle: *mut c_void,
@@ -583,7 +591,12 @@ impl Engine {
         resume: bool,
         scores: &mut [f32],
     ) -> Result<Option<u32>> {
-        self.prefill_input(slot, (ids, None), decoding, segment, resume, scores)
+        let mode = if resume {
+            PrefillMode::Resume
+        } else {
+            PrefillMode::Standard
+        };
+        self.prefill_input(slot, (ids, None), decoding, segment, mode, scores)
     }
 
     pub(crate) fn prefill_input(
@@ -592,7 +605,7 @@ impl Engine {
         (ids, visual): (&[u32], Option<&crate::vision::Projected>),
         decoding: Decoding,
         segment: std::ops::Range<usize>,
-        resume: bool,
+        mode: PrefillMode,
         scores: &mut [f32],
     ) -> Result<Option<u32>> {
         ensure!(slot < SLOTS, "invalid GPU slot");
@@ -616,7 +629,7 @@ impl Engine {
                 ids.len(),
                 decoding.min_tokens,
                 segment.start,
-                resume.into(),
+                (mode == PrefillMode::Resume).into(),
                 if scores.is_empty() {
                     ptr::null_mut()
                 } else {
@@ -631,6 +644,7 @@ impl Engine {
                 positions.as_ptr(),
                 rows.as_ptr(),
                 positions.len(),
+                mode == PrefillMode::ColdPair && visual.is_none(),
             ))?;
         }
         Ok((result >= 0).then_some(result as u32))

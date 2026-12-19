@@ -93,6 +93,27 @@ int main() {
     }
     // Exact replay takes the normal first-token path, without any weight access.
     int out;
+    // No invalid cold-pair hint may reach forward or retire a live prefix.
+    auto reject_pair = [&](size_t start, size_t stop, bool resume, float *scores, size_t patches) {
+        auto *error = nc_part(e, 1, ids, n, 0, start, resume, scores, &out, 0, 0, VOCAB, 1,
+                              stop, nullptr, nullptr, patches, true);
+        assert(error && !std::strcmp(error, "invalid cold prefill pair"));
+        assert(!dst.ready && dst.cloned == n);
+    };
+    e->gb10_fusion = false;
+    reject_pair(WINDOW, 3 * WINDOW, false, nullptr, 0);
+    e->gb10_fusion = true;
+    float score = 0;
+    reject_pair(0, WINDOW, false, nullptr, 0);
+    reject_pair(WINDOW, 3 * WINDOW, true, nullptr, 0);
+    reject_pair(WINDOW, 3 * WINDOW, false, &score, 0);
+    reject_pair(WINDOW, 3 * WINDOW, false, nullptr, 1);
+    dst.resumed = true;
+    reject_pair(WINDOW, 3 * WINDOW, false, nullptr, 0);
+    dst.resumed = false;
+    if constexpr (CONTEXT != 270336)
+        reject_pair(WINDOW, 3 * WINDOW, false, nullptr, 0);
+    e->gb10_fusion = false;
     ids[3] = 9;
     assert(nc_part(e, 1, ids, n, 0, n, 1, nullptr, &out, 0, 0, VOCAB, 1, n));
     ids[3] = 0;

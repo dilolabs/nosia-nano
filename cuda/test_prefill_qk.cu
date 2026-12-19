@@ -49,7 +49,7 @@ __global__ void compare(const unsigned *expected, const unsigned *actual, int *b
             atomicExch(bad, 1);
 }
 
-void check(Gemm g, BF *kv, int *ids, int start, int phase, bool time) {
+void check(Gemm g, BF *kv, int *ids, int start, int phase, bool time, bool double_buffer = true) {
     auto *p = g.p;
     auto *expected = allocate<float>(g.n * 4096);
     auto *scores = allocate<float>(ATTN_TILE * 16 * WINDOW);
@@ -58,7 +58,7 @@ void check(Gemm g, BF *kv, int *ids, int start, int phase, bool time) {
     values<<<(g.n + start) * 2, 256>>>(kv, 63 + phase);
     select_keys<<<g.n * 8, 256>>>(ids, start, phase);
     auto run = [&](bool packed) {
-        fast_attend(g, kv, ids, true, packed, start);
+        fast_attend(g, kv, ids, double_buffer, packed, start);
         assert(!g.status && !cudaGetLastError());
     };
     run(false);
@@ -66,8 +66,10 @@ void check(Gemm g, BF *kv, int *ids, int start, int phase, bool time) {
     assert(!cudaMemcpy(scores, p->scores, sizeof(p->scores), cudaMemcpyDeviceToDevice));
     assert(!cudaMemset(p->rows.mixed, 255, sizeof(p->rows.mixed)));
     assert(!cudaMemset(p->scores, 255, sizeof(p->scores)));
+    assert(!cudaMemset(p->rows.q, 255, 2 * sizeof(p->scores)));
     auto *query = p->result + CHUNK * 4096;
     assert(!cudaMemset(query, 255, g.n * 4096 * sizeof(BF)));
+    g.cold_pair = g.n == PAIR_ROWS;
     run(true);
     auto equal = [&](const float *a, const float *b, int n) {
         assert(!cudaMemset(bad, 0, sizeof(int)));
@@ -78,7 +80,10 @@ void check(Gemm g, BF *kv, int *ids, int start, int phase, bool time) {
         return result == 0;
     };
     assert(equal(expected, p->rows.mixed, g.n * 4096));
-    assert(equal(scores, p->scores, ATTN_TILE * 16 * WINDOW));
+    const int end = start + g.n;
+    const bool enlarged = double_buffer && end >= 20480 && end <= 65536;
+    const float *last = enlarged ? p->rows.q + ATTN_TILE * 16 * WINDOW : p->scores;
+    assert(equal(scores, last, ATTN_TILE * 16 * WINDOW));
     // Detect both a disabled dispatch and packing beyond the scratch limit.
     unsigned original[16], reordered[16];
     assert(!cudaMemcpy(original, p->result, sizeof(original), cudaMemcpyDeviceToHost));
@@ -121,6 +126,12 @@ int main() {
     static_assert(CHUNK == 8192);
     static_assert(!prefill_qk::use_packed(false, CHUNK, CHUNK));
     static_assert(!prefill_qk::use_packed(true, PAIR_ROWS, 32768));
+    static_assert(!prefill_qk::use_packed(true, PAIR_ROWS, 4096, true));
+    static_assert(!prefill_qk::use_packed(true, PAIR_ROWS, 6144, true));
+    static_assert(prefill_qk::use_packed(true, PAIR_ROWS, 8192, true));
+    static_assert(prefill_qk::use_packed(true, PAIR_ROWS, 65536, true));
+    static_assert(!prefill_qk::use_packed(true, PAIR_ROWS, 65537, true));
+    static_assert(!prefill_qk::use_packed(false, PAIR_ROWS, 32768, true));
     static_assert(prefill_qk::use_packed(true, CHUNK, CHUNK));
     static_assert(prefill_qk::use_packed(true, CHUNK, 65536));
     static_assert(!prefill_qk::use_packed(true, CHUNK, 65537));
@@ -134,6 +145,12 @@ int main() {
         for (int phase : {0, 1})
             check({nullptr, p, CHUNK}, kv, ids, start, phase, time);
     }
+    for (int start : {4096, 12288, 16384, 28672, 61440, 61441})
+        for (int phase : {0, 1})
+            check({nullptr, p, PAIR_ROWS}, kv, ids, start, phase, false);
+    // Packed scores without double-buffered PV still use the 64-row scratch.
+    for (int n : {PAIR_ROWS, CHUNK})
+        check({nullptr, p, n}, kv, ids, 20480 - n, 1, false, false);
     // The first unsupported length must still read the final cache row.
     check({nullptr, p, CHUNK}, kv, ids, 57345, 0, false);
     assert(!cudaFree(kv));

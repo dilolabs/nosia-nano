@@ -461,9 +461,10 @@ __global__ void gather(Workspace *ws, int *output, int start, const int *positio
 
 // Bound the working set of the score matrix to 16 MiB. Keep decode,
 // partial windows, and batches crossing the pruning threshold unchanged.
-constexpr int prefill_panel(int n, int start) {
+constexpr int prefill_panel(int n, int start, bool cold_pair = false) {
     static_assert(prune_start == 32768 && (4 * WINDOW) % 256 == 0);
-    if (CONTEXT != 270336 || n != 4 * WINDOW || start < 2 * WINDOW || start + n > prune_start)
+    if (CONTEXT != 270336 || (n != 4 * WINDOW && !(cold_pair && n == 2 * WINDOW)) ||
+        start < 2 * WINDOW || start + n > prune_start)
         return batch;
     return start + n <= 16384 ? 256 : 128;
 }
@@ -477,11 +478,11 @@ constexpr size_t SELECT_BYTES = sizeof(dsa::Workspace);
 inline void select_dsa(const BF *query, const BF *keys, const BF *weights, int *output,
                        void *scratch, int n, int start, const int *position,
                        const Lane *lanes = nullptr, int layer = 0, bool cached = false,
-                       int limit = CONTEXT) {
+                       int limit = CONTEXT, bool cold_pair = false) {
     if (!position && !lanes && start + n <= WINDOW)
         return;
     auto *ws = static_cast<dsa::Workspace *>(scratch);
-    int panel = cached && !position && !lanes ? dsa::prefill_panel(n, start) : dsa::batch;
+    int panel = cached && !position && !lanes ? dsa::prefill_panel(n, start, cold_pair) : dsa::batch;
     bool fused = panel < dsa::batch;
     for (int offset = 0; offset < n; offset += panel) {
         int rows = std::min(n - offset, panel);

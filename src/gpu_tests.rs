@@ -1,5 +1,5 @@
 use crate::{
-    engine::{Decoding, Engine, Mode},
+    engine::{Decoding, Engine, Mode, PrefillMode},
     tokenizer::Tekken,
     weights::Plan,
 };
@@ -676,7 +676,7 @@ fn gpu_wide_prefill() -> Result<()> {
     );
     let root = PathBuf::from(std::env::var_os("NANO_TEST_DIR").unwrap());
     let tok = Tekken::load(&root.join("tekken.json"))?;
-    let [prompt, final_wide] = tide_inputs(&tok, [32768, 20480])?;
+    let [prompt, final_wide, pair] = tide_inputs(&tok, [32768, 20480, 4096])?;
     let mut engine = Engine::load_reserved(&Plan::load(&root)?, 2)?;
     engine.set_trials(crate::Tuning {
         fast_top_k: true,
@@ -694,7 +694,10 @@ fn gpu_wide_prefill() -> Result<()> {
     compare_wide_prefill(&mut engine, &prompt, &widths)?;
     // At 20K the last pass is wide. Its MTP cache has 8191 pairs, and
     // the replay must use an interior checkpoint from this final pass.
-    compare_wide_prefill(&mut engine, &final_wide, &[4096, 8192])
+    compare_wide_prefill(&mut engine, &final_wide, &[4096, 8192])?;
+    // Both arms use a single pair. Only the candidate saves the midpoint
+    // from registers while expert projections are running.
+    compare_wide_prefill(&mut engine, &pair, &[4096, 8192])
 }
 
 fn compare_wide_prefill(engine: &mut Engine, prompt: &[u32], widths: &[usize]) -> Result<()> {
@@ -715,12 +718,17 @@ fn compare_wide_prefill(engine: &mut Engine, prompt: &[u32], widths: &[usize]) -
                 width == 8192 && offset != 0,
             );
             blocks.push(end - offset);
-            first = engine.prefill_segment(
+            let mode = if width == 8192 && end - offset == 4096 {
+                PrefillMode::ColdPair
+            } else {
+                PrefillMode::Standard
+            };
+            first = engine.prefill_input(
                 0,
-                prompt,
+                (prompt, None),
                 Decoding::greedy(32),
                 offset..end,
-                false,
+                mode,
                 &mut [],
             )?;
             offset = end;
@@ -734,7 +742,12 @@ fn compare_wide_prefill(engine: &mut Engine, prompt: &[u32], widths: &[usize]) -
         );
         if width == 8192 {
             let mut hits = expected.into_iter().filter(|&n| n > 0 && n < prompt.len());
-            let hit = if prompt.len() == 20480 {
+            let hit = if prompt.len() == 4096 {
+                assert_eq!(blocks, [4096]);
+                let hit = hits.next().unwrap();
+                assert_eq!(hit, 2048);
+                hit
+            } else if prompt.len() == 20480 {
                 assert_eq!(blocks, [4096, 8192, 8192]);
                 let hit = hits.max().unwrap();
                 assert!(hit > 12288);

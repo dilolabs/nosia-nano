@@ -203,12 +203,15 @@ template <class Launch> void bench_stream(int n, char next, bool route, Launch l
     assert(!cudaEventDestroy(end));
 }
 
-void check_stream(int n, bool extra, char next, bool route, bool enabled = true) {
+void check_stream(int n, bool extra, char next, bool route, bool enabled = true,
+                  bool reuse = false) {
     bool last = !next;
     int size = n * D;
     auto streams = allocate<BF>(6 * size);
     auto update = allocate<BF>(size), add = allocate<BF>(size);
     auto input = allocate<BF>(2 * size), shortcut = allocate<BF>(2 * size);
+    auto normed = allocate<BF>(2 * size);
+    bool save_index = reuse && enabled && next == '*';
     auto weight = allocate<BF>(2 * D), gates = allocate<BF>(12);
     size_t bytes = fp4_bytes(n, D);
     auto low = allocate<uint8_t>(2 * bytes);
@@ -237,13 +240,15 @@ void check_stream(int n, bool extra, char next, bool route, bool enabled = true)
                                       route ? weight + D : nullptr, shortcut);
             if (!last)
                 pack_fp4<4>(input, low, n, D);
+            if (save_index)
+                norm<D><<<n, 256>>>(streams, gates + 6, weight, normed);
             return;
         }
         auto out = prepare_prompt_stream(
             n, streams + 3 * size, gates, gates + 3, update, extra ? add : nullptr,
             last ? nullptr : gates + 6, last ? nullptr : weight, input + size, next,
             route ? gates + 9 : nullptr, route ? weight + D : nullptr, shortcut + size,
-            enabled ? low + bytes : nullptr);
+            enabled ? low + bytes : nullptr, reuse ? normed + size : nullptr);
         if (enabled && !last) {
             assert(out.values == low + bytes);
             assert(out.scales == out.values + (n + 127) / 128 * 128 * (D / 2));
@@ -255,7 +260,7 @@ void check_stream(int n, bool extra, char next, bool route, bool enabled = true)
     };
     launch(0);
     launch(1);
-    if (n == WINDOW || n == CHUNK)
+    if (!reuse && (n == WINDOW || n == CHUNK))
         bench_stream(n, next, route, launch);
     for (int fused : {0, 1}) {
         norm<D><<<1, 256>>>(streams + fused * 3 * size + (n - 1) * 3 * D, gates + 6, weight,
@@ -265,6 +270,7 @@ void check_stream(int n, bool extra, char next, bool route, bool enabled = true)
     assert(!cudaDeviceSynchronize());
     assert(!memcmp(streams, streams + 3 * size, 3 * size * sizeof(BF)));
     assert(!memcmp(shortcut, shortcut + size, size * sizeof(BF)));
+    assert(!memcmp(normed, normed + size, size * sizeof(BF)));
     assert(!memcmp(low, low + bytes, bytes));
     if (enabled && (next == 'E' || next == '-'))
         assert(std::all_of(input + size, input + 2 * size, [](BF v) { return float(v) == 0; }));
@@ -275,13 +281,24 @@ void check_stream(int n, bool extra, char next, bool route, bool enabled = true)
     assert(std::all_of(logits, logits + tokens, [](float v) { return std::isfinite(v); }));
     assert(logits[token(logits)] > 0);
     assert(token(logits) == token(logits + tokens));
-    void *buffers[] = {streams, update, add, input, shortcut, weight, gates, low, head, hidden,
+    void *buffers[] = {streams, update, add, input, shortcut, normed, weight, gates, low, head, hidden,
                        logits};
     for (auto ptr : buffers)
         assert(!cudaFree(ptr));
 }
 
 int main(int argc, char **argv) {
+    if constexpr (CHUNK > PAIR_ROWS)
+        for (int n : {PAIR_ROWS, CHUNK}) {
+            check_stream(n, false, '*', true, true, true);
+            check_stream(n, true, '*', false, true, true);
+            check_stream(n, false, '*', true, false, true);
+            check_stream(n, false, 'E', false, true, true);
+            check_stream(n, false, '-', false, true, true);
+            check_stream(n, true, 'M', true, true, true);
+            check_stream(n, true, 'M', false, true, true);
+            check_stream(n, false, 'M', false, true, true);
+        }
     for (int n : {1, 31, 127, 128, 129, WINDOW - 1, WINDOW, CHUNK}) {
         check_stream(n, true, 'M', true);   // expert to mixer, with routing shortcut
         check_stream(n, false, 'E', false); // mixer to expert, MXFP8 activation
@@ -306,4 +323,5 @@ int main(int argc, char **argv) {
         for (int n : {1, 133, 2047})
             check_attention(n);
     puts("Prompt OK: NVFP4 scales and cuBLASLt");
+    return 0;
 }

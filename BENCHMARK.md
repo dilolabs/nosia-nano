@@ -2,22 +2,62 @@
 
 ## SparkModelBench v2 with vision (2026-12-19)
 
-The measured candidate is **`bcebbd255dde`**. Both standard runs used a
+The latest measured candidate is **`384980da7502`**. All three standard runs used a
 single GB10, 270,336 positions × 8 sessions, FP4 + MTP, six snapshots,
 `throughput-attention-sparse` and low reasoning effort. The historical
 V9 run predates vision. Each column represents one complete seven-lane run.
 
-| Metric | V9 `6ec0d56` | `bcebbd2` | Target |
-|---|---:|---:|---:|
-| Decode, geometric mean (tokens/s) | 96.506 | 96.147 | ≥100 |
-| Cold 32K prefill (tokens/s) | 5,202.028 | 5,459.499 | ≥5,800 |
-| Eight clients, aggregate (tokens/s) | 186.076 | 186.426 | 220–240 |
-| Quality | 10/12 | 10/12 | 12/12 |
-| SparkIndex 2.1, local comparison | 86.7 | 87.1 | >90 |
+| Metric | V9 `6ec0d56` | `bcebbd2` | `384980d` | Target |
+|---|---:|---:|---:|---:|
+| Decode, geometric mean (tokens/s) | 96.506 | 96.147 | 96.834 | ≥100 |
+| Cold 32K prefill (tokens/s) | 5,202.028 | 5,459.499 | 5,737.733 | ≥5,800 |
+| Eight clients, aggregate (tokens/s) | 186.076 | 186.426 | 186.736 | 220–240 |
+| Quality | 10/12 | 10/12 | 10/12 | 12/12 |
+| SparkIndex 2.1, evaluated separately | 86.8 | 87.1 | 87.4 | >90 |
 
-SparkIndex uses relative references. V9 scores 86.8 when evaluated alone.
-With both results in the reference set V9 scores 86.7. The candidate
-scores 87.1 either way. No result was submitted.
+SparkIndex uses relative references. Scoring all three together gives
+86.8, 87.0 and 87.4. Scoring just V9 and `bcebbd2` together gives 86.7
+and 87.1. All scores are local estimates. No result was submitted.
+
+### Second candidate: `384980d`
+
+Cold 32K prefill improved by 10.30% over V9 and 5.10% over `bcebbd2`.
+The three times to first token were 5.869, 5.711 and 5.667 s. Reaching
+5,800 tokens/s requires a further 61.3 ms off the median. All 15 cold
+prefills beat V9. The 8K measurements regressed by 3.93% at the median
+compared with `bcebbd2`: yielding at 4096 splits this prompt in two.
+
+| Cold tokens | Tokens/s | vs V9 | vs `bcebbd2` |
+|---:|---:|---:|---:|
+| 8,192 | 5,634.500 | +0.15% | −3.93% |
+| 32,768 | 5,737.733 | +10.30% | +5.10% |
+| 65,536 | 5,193.894 | +10.44% | +4.79% |
+| 131,072 | 4,370.221 | +7.52% | +2.34% |
+| 262,144 | 3,362.342 | +4.73% | +0.86% |
+
+All 232 requests completed without server errors, cancellations or
+rejections. All 15 decode streams, 45 concurrent streams and 15 cold
+prefill outputs matched V9. All 15 full-prefix replays matched their cold
+outputs. NLL was identical over 52,384 tokens. Needles passed 24/24.
+The same two Quality checks described below still fail. All 45 concurrent
+streams again reached the 256-token limit in reasoning. Even removing
+the initial wait entirely would yield an estimated 208–217 tokens/s
+across the three eight-client rounds. The decoder remains unchanged.
+
+In the private HTTP comparison with vision `7ba9e66`, the second client
+arriving about 154 ms after the long request took **0.665 vs 0.655 s**.
+The long request took 6.679 vs 6.007 s. All 58 responses matched and
+vision, streaming, JSON and tools passed. Cold 32K prefill measured on
+server compute time improved from 5,110.163 to 5,676.204 tokens/s. Eight
+clients producing 96 visible tokens each reached 155.307 vs 155.160
+aggregate tokens/s. These timings use a different workload from the table.
+
+The standard `raw/result.json` SHA-256 is
+`a1eba272a3ac2e4accd68e4fa7cfd9bda41fd2647afb2cf8219c92fd74be8ecb`.
+On the measurement host, `python3 -B receipts/followup_report.py verify`
+reproduces the comparison and verifies the local evidence offline.
+
+### First candidate: `bcebbd2`
 
 Cold prefill improved by 4.95% at 32K and by 3.84–5.39% across the five
 depths from 8K through 256K. All 15 cold runs were faster. The generation
@@ -43,13 +83,81 @@ SHA-256 is `a1068113e3badfa541ebbe8215ee5e1c32c3d2855911e17a7bb0227df6c6afb9`.
 On the measurement host, `python3 -B receipts/perf_verify.py` revalidates
 the results in a clean checkout of the measured commit.
 
+## Cold text pairs on GB10
+
+The changes after `384980d` target the first and last 4096-token blocks
+of a cold 32K prompt and the attention work in the three 8192-token blocks
+between them. An 8K prompt still has two 4096-token passes on a multi-slot
+server. Every dispatch requires an idle queue and the 270K profile with
+both `NANO_GB10_FIRST_PAIR` and `NANO_GB10_FUSION`. The scheduler excludes
+prompts with images, scores or a reused prefix. A 4096-row shape alone
+cannot identify a cold request.
+
+The expert kernels use grid 9 with parallel grouping. Recurrence running
+alongside the experts uses 128 threads and retains the original checkpoint
+boundaries. With the pipeline enabled, the 4096-row pass uses the same DSA
+panels as the wide pass from a starting position of 4096 through an end
+position of 32,768. It packs queries and keys at end positions 8192–65,536.
+Double-buffered attention on packed inputs uses tiles of 128 rows starting
+at 20,480 keys. It reuses two inactive projection buffers. The first dense
+window and histories beyond the packing limit keep the earlier tile size.
+
+When prefill fusion is enabled, the residual kernel also saves the
+normalized BF16 rows for the following attention indexer before MXFP8
+rounding. The draft cache still computes its own normalization. Specializing
+the other residual transitions gave inconsistent results. In particular,
+the 8192-row FFN transition slowed down in three of six series. Those
+transitions use the original kernel.
+
+Two alternating CUDA-event series on the integrated code gave the
+following results. Each pair uses the same synthetic inputs. The last
+column is the median of the percentage reductions for individual pairs.
+
+| Operation | Rows | Faster pairs | Median reduction |
+|---|---:|---:|---:|
+| DSA selection | 4096 | 416/416 | 28.91% |
+| Attention after selection | 4096 | 320/320 | 21.90% |
+| Attention after selection | 8192 | 188/192 | 5.26% |
+| Overlapping GDP recurrence and routed projections | 4096 | 125/128 | 7.29% |
+| Residual update and normalization before attention | 4096 | 32/32 | 23.00% |
+| Residual update and normalization before attention | 8192 | 32/32 | 22.43% |
+
+The 4096-row attention control uses the existing sparse path; the
+8192-row control already packs queries and keys. These times include
+softmax, the value product and the BF16 cast. At 32K only the final
+4096-row block packs Q/K. Its selection took 10.820 vs 7.669 ms per
+attention layer in the fixture. The residual figures cover the eight
+transitions into attention among 71 transitions per pass. The other
+four transition types use the same kernel in both arms. These gains
+cannot be added or used to infer a serving rate. The latest full-model
+measurements remain those for `384980d`.
+
+### Short requests at eight clients
+
+The three eight-client rounds on `384980d` had 1056, 1050 and 1061
+prompt tokens in total, with 127–136 tokens per request. A separate
+experiment used these lengths with synthetic routes. It compared eight
+independent groups of MXFP4 expert projections to one group containing
+all the rows. The packed W1 bytes, scales and W2 outputs matched on
+three route distributions. With the original grid, the median paired
+time reduction was 83.44% (144/144 pairs). Within a single group, moving
+from parallel grouping on grid 0 to grid 9 saved another 1.94% (134/144).
+
+This only measures expert projections during prefill. The scheduler
+still admits short requests individually. Combining them would require
+keeping each request's attention, recurrent state, cache, cancellation
+and output separate. The median estimated decode step after the first
+token was 38.48 ms. At the observed first-token latency, 220 tokens/s
+would require about 31.91 ms per step. Even if the first token were
+immediate, the budget would be 36.51 ms for each of the 255 remaining
+steps. Prefill changes alone cannot close that gap.
+
 ## Follow-up kernel tests
 
-The follow-up changes have only been tested on fixtures. On a server with
+The following changes were measured together in `384980d`. On a server with
 multiple slots the scheduler yields after at most 4096 tokens at the start
 of a cold prefill. The 32K test now exercises 4096 / 8192 / 8192 / 8192 /
 4096. A later arrival can still wait for an entire 8192-token block.
-The new HTTP latency and end-to-end throughput remain unmeasured.
 
 With `NANO_GB10_PIPELINE=1`, eligible wide passes use two optimizations.
 The table gives paired median time reductions from two alternating series
@@ -106,8 +214,9 @@ and every output against the original two-pass grid.
 Using one pass on grid 0 reduced the paired median time by 27.77%.
 Changing the one-pass grid from 0 to 9 reduced it by a further 12.68%.
 The combined reduction from two passes on grid 0 to one on grid 9
-was 37.19%, with a lower time in all 40 pairs. Dispatch changes only for
-8192 rows. Trials changing expert tile geometry, reusing activations or
+was 37.19%, with a lower time in all 40 pairs. The first two candidates
+selected grid 9 only for 8192 rows. Trials changing expert tile geometry,
+reusing activations or
 grouping vocabulary rows did not consistently improve decode across
 the tested batches. The decoder remains unchanged.
 
@@ -130,7 +239,9 @@ NANO_ISOLATED_GPU=1 NANO_TEST_DIR="$MODEL_DIR" cargo test --frozen --release \
 This compares FP32 logits, token IDs and MTP counts on a 32K input,
 including replay from four checkpoints and an edit after each checkpoint.
 It also tests a 20K input ending in an 8192-token pass, including the
-8191 MTP pairs and a replay from inside the final pass.
+8191 MTP pairs and a replay from inside the final pass. At 4K the two
+passes use the same size, with cold-pair dispatch enabled only in the
+second run. This exercises the 2048-token midpoint and an edited suffix.
 Use the [standard seven-lane protocol](tests/sparkmodelbench.md) for
 end-to-end throughput, Quality and fidelity. The timings above do not
 establish a new serving rate or SparkIndex.

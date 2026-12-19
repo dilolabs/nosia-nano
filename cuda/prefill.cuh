@@ -10,6 +10,11 @@
 // Checkpoint placement always follows the original window boundaries.
 constexpr int PAIR_ROWS = 2 * WINDOW;
 constexpr int CHUNK = CONTEXT == 270336 ? 4 * WINDOW : PAIR_ROWS;
+// Four windows are exclusive to cold text. Two windows also occur on
+// other requests, so they require an explicit scheduler decision.
+constexpr bool cold_pass(int n, bool cold_pair) {
+    return CHUNK > PAIR_ROWS && (n == CHUNK || (cold_pair && n == PAIR_ROWS));
+}
 // At most three internal boundaries in one forward pass. A null entry
 // means the original plan does not retain this window.
 template <class T> using Midpoints = std::array<T *, 3>;
@@ -79,10 +84,11 @@ struct GdpStream {
         return cudaEventCreateWithFlags(&done, cudaEventDisableTiming);
     }
     cudaError_t enqueue(const GdpInput *input, const float *v, const GdpCoefficients *coeff,
-                        float *state, float *out, int n, Midpoints<float> mid) {
+                        float *state, float *out, int n, Midpoints<float> mid,
+                        bool cold_pair = false) {
         // Keep the recurrence resident while the expert projections run.
         // The standalone path is faster with separate checkpoint copies.
-        if (CHUNK > PAIR_ROWS && n == CHUNK) {
+        if (cold_pass(n, cold_pair)) {
             if (mid[0] || mid[1] || mid[2])
                 prompt_recurrent<true><<<dim3(4, 24), 128, 0, stream>>>(
                     input, v, coeff, state, out, n, mid[0], mid[1], mid[2]);
@@ -93,12 +99,13 @@ struct GdpStream {
         return prefill_recurrence(input, v, coeff, state, out, n, mid, stream);
     }
     cudaError_t start(const GdpInput *input, const float *v, const GdpCoefficients *coeff,
-                      float *state, float *out, int n, Midpoints<float> mid = {}) {
+                      float *state, float *out, int n, Midpoints<float> mid = {},
+                      bool cold_pair = false) {
         if (auto rc = cudaEventRecord(ready, cudaStreamPerThread))
             return rc;
         if (auto rc = cudaStreamWaitEvent(stream, ready))
             return rc;
-        if (auto rc = enqueue(input, v, coeff, state, out, n, mid))
+        if (auto rc = enqueue(input, v, coeff, state, out, n, mid, cold_pair))
             return rc;
         return cudaEventRecord(done, stream);
     }
@@ -107,11 +114,12 @@ struct GdpStream {
 
 // Each lane owns the same coordinates as norm<D>. Feed the next projection
 // from registers after rounding all three updated residuals to BF16.
-template <bool Pack = false>
+template <bool Pack = false, bool SaveIndex = false>
 __global__ void prompt_stream(BF *streams, const BF *write, const BF *keep, const BF *update,
                               const BF *extra, const BF *read, const BF *weight, BF *input, bool mx,
                               const BF *route_read, const BF *route_weight, BF *shortcut,
-                              Nvfp4 low = {}) {
+                              Nvfp4 low = {}, BF *index = nullptr) {
+    static_assert(!SaveIndex || Pack);
     int row = blockIdx.x;
     streams += row * 3 * D;
     // These logits are layer weights, independent of the coordinate. Read
@@ -163,7 +171,10 @@ __global__ void prompt_stream(BF *streams, const BF *write, const BF *keep, cons
     for (int j = 0; j < D / 256; j++) {
         int i = j * 256 + threadIdx.x;
         float result = bf(x[j] * inv * float(weight[i]));
-        BF v = BF(mx ? warp_mx(result) : result);
+        // DSA uses the BF16 projection input before MXFP8 rounding.
+        if constexpr (SaveIndex)
+            index[row * D + i] = BF(result);
+        BF v = BF(SaveIndex || mx ? warp_mx(result) : result);
         if constexpr (Pack)
             normalized[i] = v;
         if (!Pack || input)
@@ -187,12 +198,18 @@ __global__ void prompt_stream(BF *streams, const BF *write, const BF *keep, cons
 inline Nvfp4 prepare_prompt_stream(int n, BF *streams, const BF *write, const BF *keep,
                                    const BF *update, const BF *extra, const BF *read,
                                    const BF *weight, BF *input, char next, const BF *route_read,
-                                   const BF *route_weight, BF *shortcut, uint8_t *low = nullptr) {
+                                   const BF *route_weight, BF *shortcut, uint8_t *low = nullptr,
+                                   BF *index = nullptr) {
     if (low && read) {
         auto out = fp4_layout(low, n, D);
         BF *side = next == 'E' || next == '-' ? nullptr : input;
-        prompt_stream<true><<<n, 256>>>(streams, write, keep, update, extra, read, weight, side,
-                                        next != 'M', route_read, route_weight, shortcut, out);
+        if (index && next == '*')
+            prompt_stream<true, true><<<n, 256>>>(streams, write, keep, update, extra, read, weight,
+                                                  side, true, route_read, route_weight, shortcut,
+                                                  out, index);
+        else
+            prompt_stream<true><<<n, 256>>>(streams, write, keep, update, extra, read, weight, side,
+                                            next != 'M', route_read, route_weight, shortcut, out);
         return out;
     }
     prompt_stream<<<n, 256>>>(streams, write, keep, update, extra, read, weight, input, next != 'M',
@@ -650,6 +667,7 @@ struct Gemm {
     cublasStatus_t status = CUBLAS_STATUS_SUCCESS;
     cublasLtHandle_t lt = nullptr;
     Nvfp4 low_input;
+    bool cold_pair = false;
     void quantize(int k) { low_input = pack_fp4<4>(p->input, p->low, n, k); }
     void low_project(Nvfp4 w, float *out, int rows, int k, BF *dst) {
         if (status == CUBLAS_STATUS_SUCCESS)

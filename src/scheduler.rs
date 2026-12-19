@@ -2,7 +2,7 @@
 use crate::{
     access::Client,
     chat::EOS,
-    engine::{Checkpoints, Decoding, Engine, SLOTS, Staged, VERIFY},
+    engine::{Checkpoints, Decoding, Engine, PrefillMode, SLOTS, Staged, VERIFY},
     generation::{Generation, Selection, SparseDraft},
     metrics::{Metrics, Outcome, Ticket},
 };
@@ -624,7 +624,13 @@ trait Model {
         drafts: &[SparseDraft],
     ) -> Result<Vec<Staged>>;
     fn commit(&mut self, slots: &[usize], counts: &[i32]) -> Result<()>;
-    fn prefill(&mut self, slot: usize, active: &mut Active, end: usize) -> Result<Option<u32>>;
+    fn prefill(
+        &mut self,
+        slot: usize,
+        active: &mut Active,
+        end: usize,
+        mode: PrefillMode,
+    ) -> Result<Option<u32>>;
     fn select(
         &mut self,
         state: &mut Generation,
@@ -668,7 +674,13 @@ impl Model for Engine {
         state.select(self, row, original)
     }
 
-    fn prefill(&mut self, slot: usize, active: &mut Active, end: usize) -> Result<Option<u32>> {
+    fn prefill(
+        &mut self,
+        slot: usize,
+        active: &mut Active,
+        end: usize,
+        mode: PrefillMode,
+    ) -> Result<Option<u32>> {
         let req = &active.job.request;
         if active.resume() && active.source != slot {
             self.clone_prefix(active.source, slot, active.cached, req.prompt.ids.len())?;
@@ -691,7 +703,7 @@ impl Model for Engine {
                 .as_deref()
                 .map_or(req.decoding, |g| g.target(req.decoding)),
             active.start..end,
-            active.resume(),
+            mode,
             &mut active.scores,
         )
     }
@@ -957,13 +969,25 @@ impl Scheduler {
             return;
         }
         let prompt = &a.job.request.prompt;
-        let wide = self.tuning.gb10_fusion
-            && (single || a.start != 0)
+        let join = join && a.scores.is_empty();
+        let cold = crate::CONTEXT == 270336
+            && join
+            && self.tuning.gb10_fusion
             && a.cached == 0
             && prompt.images.is_none();
-        let end = prefill_boundary(a.start, prompt.ids.len(), join && a.scores.is_empty(), wide);
+        let wide = cold && (single || a.start != 0);
+        let end = prefill_boundary(a.start, prompt.ids.len(), join, wide);
+        // A 4096-row pass also occurs on resumed and contested prompts.
+        // Signal eligibility per pass, including the first scheduling point.
+        let mode = if a.resume() {
+            PrefillMode::Resume
+        } else if cold && end - a.start == 2 * BLOCK {
+            PrefillMode::ColdPair
+        } else {
+            PrefillMode::Standard
+        };
         let started = Instant::now();
-        let result = model.prefill(slot, a, end).and_then(|first| {
+        let result = model.prefill(slot, a, end, mode).and_then(|first| {
             a.job.ticket.block(end - a.start, started.elapsed());
             ensure!(
                 first.is_some() == (end == a.job.request.prompt.ids.len()),
@@ -2122,6 +2146,7 @@ mod tests {
         staged: Vec<Staged>,
         committed: Vec<i32>,
         prefills: Vec<(usize, usize, bool, usize)>,
+        cold_pairs: Vec<(usize, usize)>,
         saved: [Checkpoints; SLOTS],
         copies: Vec<(usize, usize, usize)>,
         batches: Vec<Vec<usize>>,
@@ -2166,7 +2191,18 @@ mod tests {
             Ok((original + 1 + row as u32, None))
         }
 
-        fn prefill(&mut self, slot: usize, a: &mut Active, end: usize) -> Result<Option<u32>> {
+        fn prefill(
+            &mut self,
+            slot: usize,
+            a: &mut Active,
+            end: usize,
+            mode: PrefillMode,
+        ) -> Result<Option<u32>> {
+            assert_eq!(mode == PrefillMode::Resume, a.resume());
+            if mode == PrefillMode::ColdPair {
+                assert_eq!(end - a.start, 2 * BLOCK);
+                self.cold_pairs.push((slot, a.start));
+            }
             self.prefills
                 .push((slot, a.start, a.resume(), a.scores.len()));
             let ids = &a.job.request.prompt.ids;
@@ -3107,6 +3143,11 @@ mod tests {
             assert!(scheduler.step(&mut model, &rx));
         }
         assert!(long.rx.try_recv()??.finished);
+        if crate::CONTEXT == 270336 {
+            assert_eq!(model.cold_pairs, [(0, 0), (0, 28672)]);
+        } else {
+            assert!(model.cold_pairs.is_empty());
+        }
         model.prefills.clear();
         let last = q.submit(request(73, 10 * BLOCK, 1))?;
         let starts = if crate::CONTEXT == 270336 {
@@ -3122,6 +3163,39 @@ mod tests {
             model.prefills.iter().map(|p| p.1).collect::<Vec<_>>(),
             starts
         );
+        Ok(())
+    }
+
+    #[test]
+    fn cold_pair_dispatch_requires_an_idle_text_request_on_270k() -> Result<()> {
+        for (pair, fusion, scores, pending) in [
+            (true, true, false, false),
+            (false, true, false, false),
+            (true, false, false, false),
+            (true, true, true, false),
+            (true, true, false, true),
+        ] {
+            let (q, rx) = queue();
+            let mut scheduler = Scheduler::new(1);
+            scheduler.tuning.gb10_first_pair = pair;
+            scheduler.tuning.gb10_fusion = fusion;
+            let mut model = Mock::default();
+            let mut req = request(42, 3 * BLOCK + 1, 1);
+            req.score = scores;
+            let output = q.submit(req)?;
+            let _waiting = pending
+                .then(|| q.submit(request(43, 5 * BLOCK, 1)))
+                .transpose()?;
+            for _ in 0..3 {
+                assert!(scheduler.step(&mut model, &rx));
+            }
+            assert!(output.rx.try_recv()??.finished);
+            if crate::CONTEXT == 270336 && pair && fusion && !scores && !pending {
+                assert_eq!(model.cold_pairs, [(0, BLOCK)]);
+            } else {
+                assert!(model.cold_pairs.is_empty());
+            }
+        }
         Ok(())
     }
 
@@ -3179,6 +3253,7 @@ mod tests {
         }
         assert!(scheduler.step(&mut model, &rx));
         assert_eq!(next.rx.try_recv()??.cached_tokens, BLOCK);
+        assert!(model.cold_pairs.is_empty());
         Ok(())
     }
 
@@ -3212,6 +3287,7 @@ mod tests {
             assert!(scheduler.step(&mut model, &rx));
             drop(guard);
             assert_eq!(scheduler.slots[0].active.as_ref().unwrap().start, 3 * BLOCK);
+            assert!(model.cold_pairs.is_empty());
         }
         Ok(())
     }
@@ -3237,6 +3313,8 @@ mod tests {
             assert!(scheduler.step(&mut model, &rx));
             let submitted = scheduler.slots[0].active.as_ref().unwrap();
             assert_eq!(submitted.start, if visual { 2 * BLOCK } else { BLOCK });
+            assert!(scheduler.step(&mut model, &rx));
+            assert!(model.cold_pairs.is_empty());
         }
         Ok(())
     }

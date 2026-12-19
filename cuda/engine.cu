@@ -510,12 +510,14 @@ struct Engine {
     // the MXFP8 activation rounding of the main Q/K/V projections.
     template <int Capacity, class T>
     void index_rows(Gemm &g, Rows<Capacity> *r, const T *streams, const uint64_t *w, int slot,
-                    const int *index, bool query, const Lane *lanes = nullptr) {
+                    const int *index, bool query, const Lane *lanes = nullptr,
+                    bool normed_ready = false) {
         int n = g.n;
         BF *bank = keys + slot * capacity * 128;
         auto *read = slot == 8 ? nullptr : weight(w[0]);
         if constexpr (Capacity == CHUNK) {
-            norm<D><<<n, 256>>>(streams, read, weight(w[1]), dsa->normed);
+            if (!normed_ready)
+                norm<D><<<n, 256>>>(streams, read, weight(w[1]), dsa->normed);
             g.project(weight(w[12]), nullptr, 128, D, false, dsa->projected, dsa->normed);
             index_norm<128>
                 <<<n, 128>>>(dsa->projected, weight(w[13]), weight(w[14]), dsa->projected);
@@ -537,7 +539,7 @@ struct Engine {
                 return;
             index_fp8<<<4 * n, 128>>>(dsa->query, dsa->query, 0, nullptr);
             select_dsa(dsa->query, bank, dsa->weights, dsa->selected, scratch, n, position + skip,
-                       index, lanes, slot, pipeline);
+                       index, lanes, slot, pipeline, CONTEXT, g.cold_pair);
             return;
         } else {
             // These scratch rows are dead at attention entry. The main
@@ -774,14 +776,15 @@ struct Engine {
             group_routes<<<1, 512>>>(r->route, g, n);
         if (fast)
             quant_expert<768><<<n * 3, 128>>>(prompt->result, prompt->low);
-        if (state && gdp.start(prompt->gdp, r->v, prompt->coeff, state, r->mixed, n, mid)) {
+        if (state && gdp.start(prompt->gdp, r->v, prompt->coeff, state, r->mixed, n, mid,
+                               gemm.cold_pair)) {
             gemm.status = CUBLAS_STATUS_EXECUTION_FAILED;
             return;
         }
         if (fast) {
             auto *bytes = reinterpret_cast<uint8_t *>(r->intermediate);
-            // At 8192 rows keep W1 in expert order and scatter vectorized W2 only.
-            int grid = n > PAIR_ROWS && grouping ? 9 : group_trial;
+            // Keep W1 in expert order and scatter vectorized W2 only.
+            int grid = cold_pass(n, gemm.cold_pair) && grouping ? 9 : group_trial;
             prefill_trial::project(grid, n, base + w[15], base + w[16], base + w[17],
                                    base + w[18], prompt->low, g, bytes, prompt->result);
         } else {
@@ -809,7 +812,7 @@ struct Engine {
     template <int Batch = 1, bool Multi = false, int Span = 1, int Capacity>
     cublasStatus_t forward(Rows<Capacity> *r, int n, const uint32_t *ids, bool compressed,
                            bool predict, Midpoints<Snapshot> mid = {},
-                           const BF *const *images = nullptr) {
+                           const BF *const *images = nullptr, bool cold_pair = false) {
         constexpr bool block = Capacity == CHUNK;
         const Lane *lanes = Multi ? s->step.lanes : nullptr;
         static_assert(block || Capacity >= Batch);
@@ -819,6 +822,8 @@ struct Engine {
             return CUBLAS_STATUS_INVALID_VALUE;
         const bool fuse = fast && fused_prefill;
         gemm.lt = lt;
+        gemm.cold_pair = cold_pair;
+        const bool reuse_index = fuse && cold_pass(n, cold_pair);
         if (images)
             embed<true><<<dim3(D / 256, n), 256>>>(weight(top[0]), r->streams, ids, images);
         else
@@ -989,7 +994,8 @@ struct Engine {
                 project(7, r->update, D);
             } else if (l.kind == '*') {
                 const int *index = block || Multi ? nullptr : &s->step.position;
-                index_rows(gemm, r, r->streams, w, l.slot, index, true, lanes);
+                // Only a preceding fused residual update can supply the BF16 rows.
+                index_rows(gemm, r, r->streams, w, l.slot, index, true, lanes, reuse_index && i > 0);
                 if (!fast)
                     project(4, r->q, 4096);
                 project(5, r->k, 256);
@@ -1075,7 +1081,8 @@ struct Engine {
                     l.kind == 'E' ? prompt->result : nullptr, i < 71 ? weight(next.w[0]) : nullptr,
                     i < 71 ? weight(next.w[1]) : nullptr, prompt->input, next.kind,
                     route ? weight(route[8]) : nullptr, route ? weight(route[9]) : nullptr,
-                    prompt->shortcut, fuse ? prompt->low : nullptr);
+                    prompt->shortcut, fuse ? prompt->low : nullptr,
+                    reuse_index ? dsa->normed : nullptr);
             } else {
                 write_stream<<<dim3(D / 256, 3, n), 256>>>(r->streams, weight(w[2]), weight(w[3]),
                                                            r->update,
@@ -1825,12 +1832,13 @@ static const char *snapshot(Session &seq, int length, bool restore, bool with_lo
 
 static const char *prefill_rows(Engine *e, const uint32_t *block, int rows, bool final,
                                 bool speculative, float *logprobs, bool checkpoint,
-                                Midpoints<Snapshot> mid = {}, const BF *const *images = nullptr) {
+                                Midpoints<Snapshot> mid = {}, const BF *const *images = nullptr,
+                                bool cold_pair = false) {
     if (e->position)
         TRY(cudaMemcpyAsync(e->s->history + TAP_BANK, e->s->history, TAP_BANK * sizeof(float),
                             cudaMemcpyDeviceToDevice, cudaStreamPerThread));
     auto *r = &e->prompt->rows;
-    auto status = e->forward(r, rows, block, false, final, mid, images);
+    auto status = e->forward(r, rows, block, false, final, mid, images, cold_pair);
     if (status != CUBLAS_STATUS_SUCCESS)
         return cublasGetStatusString(status);
     int pairs = rows - int(final);
@@ -1936,7 +1944,8 @@ extern "C" const char *nc_part(Engine *e, size_t slot, const uint32_t *ids, size
                                size_t minimum, size_t offset, int resume, float *scores, int *out,
                                float temperature, uint64_t seed, int top_k, double top_p,
                                 size_t stop, const uint32_t *positions = nullptr,
-                                const uint16_t *visual = nullptr, size_t patches = 0) {
+                                const uint16_t *visual = nullptr, size_t patches = 0,
+                                bool cold_pair = false) {
     if (slot >= e->session_limit || !n || n >= CONTEXT || minimum > CONTEXT - n || offset > n ||
         (offset != n && offset % WINDOW) || (resume && (!offset || scores)))
         return "invalid prefix segment";
@@ -1944,6 +1953,8 @@ extern "C" const char *nc_part(Engine *e, size_t slot, const uint32_t *ids, size
     const bool wide = e->gb10_fusion && !resume && (!offset || !seq.resumed);
     if (stop > n || !valid_prefill_end(int(offset), int(n), int(stop), scores != nullptr, wide))
         return "invalid prefix boundary";
+    if (cold_pair && (CONTEXT != 270336 || !wide || scores || patches || stop - offset != PAIR_ROWS))
+        return "invalid cold prefill pair";
     int start = int(offset), end = int(stop);
     bool final = end == int(n);
     *out = -1;
@@ -2071,7 +2082,8 @@ extern "C" const char *nc_part(Engine *e, size_t slot, const uint32_t *ids, size
             if (bank >= 0)
                 mid[(at - start) / WINDOW - 1] = seq.saved + bank;
         }
-        if (auto *err = prefill_rows(e, block, end - start, final, true, scores, save, mid, images))
+        if (auto *err = prefill_rows(e, block, end - start, final, true, scores, save, mid, images,
+                                     cold_pair))
             return err;
         if (save) {
             if (auto *err = snapshot(seq, end, false, final))
