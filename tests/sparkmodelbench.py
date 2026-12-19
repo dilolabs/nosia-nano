@@ -1206,6 +1206,11 @@ def check_observation(snapshot, meta):
         if key.startswith("nosia_") and key.endswith("_enabled"):
             count(value, 0, 1)
     require(
+        not stats.get("nosia_gb10_expert_reuse_enabled")
+        or stats["nosia_native_expert_enabled"],
+        "expert reuse requires native experts",
+    )
+    require(
         not stats.get("nosia_sparse_draft_enabled")
         or stats["nosia_constrained_mtp_enabled"],
         "sparse draft requires constrained MTP",

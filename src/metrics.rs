@@ -223,6 +223,11 @@ impl Metrics {
         );
         metric!(
             gauge,
+            "nosia_gb10_expert_reuse_enabled",
+            u8::from(settings.expert_reuse)
+        );
+        metric!(
+            gauge,
             "nosia_gb10_kernels_enabled",
             u8::from(settings.gb10_kernels)
         );
@@ -493,6 +498,11 @@ mod tests {
         assert!(text.contains("nosia_prefix_tail_enabled 0\n"));
         assert_eq!(text.matches("\nnosia_split_mtp_enabled 0\n").count(), 1);
         assert_eq!(text.matches("\nnosia_gb10_kernels_enabled 0\n").count(), 1);
+        assert_eq!(
+            text.matches("\nnosia_gb10_expert_reuse_enabled 0\n")
+                .count(),
+            1
+        );
         assert_eq!(text.matches("\nnosia_shared_int4_enabled 0\n").count(), 1);
         assert_eq!(text.matches("\nnosia_gb10_pipeline_enabled 0\n").count(), 1);
         assert_eq!(text.matches("\nnosia_gb10_fusion_enabled 0\n").count(), 1);

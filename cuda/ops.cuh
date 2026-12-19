@@ -955,21 +955,21 @@ template <bool Routed> __device__ inline float activation(float x);
 
 // The expert id selects a matrix on device. No expansion of the 512 banks
 // to BF16 and no host/device round trip for routing.
-template <bool Second, bool Native = false>
-__global__ void expert_mv(const uint8_t *w, const uint8_t *scales, const float *x,
-                          const Route *route, float *y, int rows, int cols) {
+template <bool Second, bool Native, bool Pair>
+__device__ __forceinline__ void expert_rows(const uint8_t *w, const uint8_t *scales, const float *x,
+                                            int expert, float *y, int rows, int cols, int peer) {
     if constexpr (Native) {
         rows = Second ? 768 : 4096;
         cols = Second ? 4096 : 768;
     }
     int slot = blockIdx.y, r = (blockIdx.z * gridDim.x + blockIdx.x) * 8 + threadIdx.x / 32,
         lane = threadIdx.x & 31;
-    int row = route[slot / 10].id[slot % 10] * rows + r;
+    int row = expert * rows + r;
     const uint32_t *p =
         reinterpret_cast<const uint32_t *>(w) + size_t(row & ~7) * (cols / 8) + (row & 7) * 16;
     scales += (row & ~7) * (cols / 32) + (row & 7) * 4;
-    x += (Second ? slot : slot / 10) * cols;
-    float acc = 0;
+    const float *in = x + (Second ? slot : slot / 10) * cols;
+    float acc = 0, peer_acc = 0;
 #pragma unroll 3
     for (int i = lane; i < cols / 8; i += 32) {
         int stripe = (i / 16) * 128;
@@ -977,23 +977,59 @@ __global__ void expert_mv(const uint8_t *w, const uint8_t *scales, const float *
         float coeff = ue8m0(scales[stripe / 4 + lane / 4 % 4]);
         // Two vector loads per lane rather than eight strided scalar loads.
         // Both the 768 and 4096 element activation rows are 16-byte aligned.
-        alignas(16) float act[8];
-        memcpy(act, __builtin_assume_aligned(x + i * 8, 16), sizeof(act));
-        float dot = 0;
+        alignas(16) float act[8], other[8];
+        memcpy(act, __builtin_assume_aligned(in + i * 8, 16), sizeof(act));
+        if constexpr (Pair) {
+            const float *p2 = x + (Second ? peer : peer / 10) * cols;
+            memcpy(other, __builtin_assume_aligned(p2 + i * 8, 16), sizeof(other));
+        }
+        float dot = 0, peer_dot = 0;
 #pragma unroll
         for (int j = 0; j < 4; j++) {
             uint8_t byte = bits >> (8 * j);
             float2 f = Native ? native_pair(byte) : __bfloat1622float2(fp4_pair(byte));
             dot = fmaf(f.x, act[2 * j], dot);
             dot = fmaf(f.y, act[2 * j + 1], dot);
+            if constexpr (Pair) {
+                peer_dot = fmaf(f.x, other[2 * j], peer_dot);
+                peer_dot = fmaf(f.y, other[2 * j + 1], peer_dot);
+            }
         }
         acc = fmaf(dot, coeff, acc);
+        if constexpr (Pair)
+            peer_acc = fmaf(peer_dot, coeff, peer_acc);
     }
     acc = warp_sum(acc);
+    if constexpr (Pair)
+        peer_acc = warp_sum(peer_acc);
     if (!lane) {
         // Preserve the projection's BF16 rounding before the routed activation.
         y[slot * rows + r] = Native && !Second ? activation<true>(bf(acc)) : bf(acc);
+        if constexpr (Pair)
+            y[peer * rows + r] = !Second ? activation<true>(bf(peer_acc)) : bf(peer_acc);
     }
+}
+
+template <bool Second, bool Native = false, bool Reuse = false>
+__global__ void expert_mv(const uint8_t *w, const uint8_t *scales, const float *x,
+                          const Route *route, float *y, int rows, int cols) {
+    int token = blockIdx.y / 10;
+    int expert = route[token].id[blockIdx.y % 10];
+    if constexpr (Reuse) {
+        static_assert(Native);
+        // Top-10 IDs are distinct within a row. The even token owns each shared expert.
+        int peer = token ^ 1, lane = threadIdx.x & 31;
+        if (peer < gridDim.y / 10) {
+            unsigned matches = __ballot_sync(0xffffffff, lane < 10 && route[peer].id[lane] == expert);
+            if (matches) {
+                if (!(token & 1))
+                    expert_rows<Second, true, true>(w, scales, x, expert, y, rows, cols,
+                                                    peer * 10 + __ffs(matches) - 1);
+                return;
+            }
+        }
+    }
+    expert_rows<Second, Native, false>(w, scales, x, expert, y, rows, cols, 0);
 }
 
 template <bool Routed> __device__ inline float activation(float x) {

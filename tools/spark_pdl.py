@@ -17,6 +17,7 @@ MODES = ("fp4q8", "fp4")
 ORDER = (0, 1, 1, 0)
 TOKENS = 128
 REPEATS = 3
+TIDE = synthetic_corpus(1024) + "\nContinue this tide log for 100 more days in the same format."
 
 
 def check_run(rows, log, pdl, reference):
@@ -33,20 +34,24 @@ def check_run(rows, log, pdl, reference):
     if len(rows) != len(MODES) * (1 + REPEATS):
         raise ValueError("incomplete batch")
     for mode, row in zip(MODES * (1 + REPEATS), rows):
-        ids = row["token_ids"]
-        if (
-            row["mode"] != mode or not isinstance(ids, list) or len(ids) != TOKENS
-            or not all(type(i) is int and 0 <= i < 262144 for i in ids)
-            or row["prompt_tokens"] <= 0
-        ):
-            raise ValueError(f"{mode}: wrong mode or length, check for early EOS")
-        for key in ("first_token_s", "prompt_tok_s", "decode_tok_s"):
-            if not math.isfinite(row[key]) or row[key] <= 0:
-                raise ValueError(f"{mode}: invalid {key}")
-        result = (row["prompt_tokens"], ids, row["accepted"], row["proposed"])
-        if reference.setdefault(mode, result) != result:
-            raise ValueError(f"{mode}: prompt length, token IDs or MTP counts changed")
+        check_result(row, mode, mode, reference)
     return rows[len(MODES):]
+
+
+def check_result(row, mode, case, reference):
+    ids = row["token_ids"]
+    if (
+        row["mode"] != mode or not isinstance(ids, list) or len(ids) != TOKENS
+        or not all(type(i) is int and 0 <= i < 262144 for i in ids)
+        or row["prompt_tokens"] <= 0
+    ):
+        raise ValueError(f"{case}: wrong mode or length, check for early EOS")
+    for key in ("first_token_s", "prompt_tok_s", "decode_tok_s"):
+        if not math.isfinite(row[key]) or row[key] <= 0:
+            raise ValueError(f"{case}: invalid {key}")
+    result = (row["prompt_tokens"], ids, row["accepted"], row["proposed"])
+    if reference.setdefault(case, result) != result:
+        raise ValueError(f"{case}: prompt length, token IDs or MTP counts changed")
 
 
 def report(runs):
@@ -83,9 +88,8 @@ def report(runs):
 def compare(engine, model, out):
     out.mkdir(parents=True)
     env = {k: v for k, v in os.environ.items() if not k.startswith("NANO_")}
-    prompt = synthetic_corpus(1024) + "\nContinue this tide log for 100 more days in the same format."
     requests = "".join(
-        json.dumps(dict(mode=m, prompt=prompt, max_tokens=TOKENS, temperature=0)) + "\n"
+        json.dumps(dict(mode=m, prompt=TIDE, max_tokens=TOKENS, temperature=0)) + "\n"
         for m in MODES * (1 + REPEATS)
     )
     (out / "requests.jsonl").write_text(requests)

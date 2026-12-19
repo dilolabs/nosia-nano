@@ -335,6 +335,7 @@ struct Engine {
     bool tail_checkpoints = false;
     bool dense_only = false, fast_top_k = false, fused_prefill = false;
     bool native_expert = false;
+    bool expert_reuse = false;
     bool gb10_kernels = false;
     bool shared_int4 = false;
     bool pipeline = false;
@@ -640,10 +641,15 @@ struct Engine {
     // The full decoder and single-row draft use the same packed expert panels.
     // Keep the original launch grids for each so the reference is unchanged.
     void expert_pair(const uint64_t *w, const Route *routes, float *latent, float *intermediate,
-                     float *bank, int batch, bool draft) {
+                     float *bank, int batch, bool draft, bool reuse = false) {
         dim3 up = draft ? dim3(512, 10) : dim3(32, 10 * batch, 16);
         dim3 down = draft ? dim3(96, 10) : dim3(4, 10 * batch, 24);
-        if (native_expert) {
+        if (reuse) {
+            expert_mv<false, true, true><<<up, 256>>>(base + w[15], base + w[16], latent, routes,
+                                                      intermediate, 4096, 768);
+            expert_mv<true, true, true><<<down, 256>>>(base + w[17], base + w[18], intermediate,
+                                                       routes, bank, 768, 4096);
+        } else if (native_expert) {
             expert_mv<false, true><<<up, 256>>>(base + w[15], base + w[16], latent, routes,
                                                 intermediate, 4096, 768);
             expert_mv<true, true><<<down, 256>>>(base + w[17], base + w[18], intermediate, routes,
@@ -1112,7 +1118,8 @@ struct Engine {
                         // Interleave expert slots by weight footprint. W2
                         // rows are over five times wider, so use smaller
                         // panels to preserve L2 reuse for shared experts.
-                        expert_pair(w, r->route, r->latent, r->intermediate, r->bank, Batch, false);
+                        expert_pair(w, r->route, r->latent, r->intermediate, r->bank, Batch, false,
+                                    expert_reuse && !Multi && Batch > 1 && compressed);
                         decode_latent(r->bank, r->route, weight(w[13]), r->latent, n,
                                       compressed && gb10_fusion);
                         decode_expand<Batch>(w, r, gb10_kernels && compressed);
@@ -1220,7 +1227,7 @@ extern "C" const char *nc_open(Engine **handle, size_t bytes, const Layer *layer
                                bool tail_checkpoints, bool fast_top_k, bool fused_prefill, bool native_expert,
                                bool gb10_kernels, bool shared_int4, bool pipeline, bool gb10_fusion,
                                bool gb10_projections, bool gb10_decode_attention, bool use_nvfp4,
-                               bool pdl) {
+                               bool pdl, bool expert_reuse) {
     if (context != CONTEXT || !reserved || reserved > MAX_SESSIONS ||
         (banks != 2 && banks != SNAPSHOTS) || (tail_checkpoints && banks != SNAPSHOTS))
         return "invalid cache configuration";
@@ -1249,6 +1256,9 @@ extern "C" const char *nc_open(Engine **handle, size_t bytes, const Layer *layer
     e->gb10_decode_attention = gb10_decode_attention;
     e->nvfp4 = use_nvfp4;
     e->pdl = pdl;
+    e->expert_reuse = expert_reuse;
+    if (expert_reuse)
+        fprintf(stderr, "nosia: shared expert weights enabled for solo verification\n");
     std::memcpy(e->layer, layers, sizeof(e->layer));
     std::memcpy(e->top, top, sizeof(e->top));
     size_t extra = e->layout();
@@ -1428,7 +1438,7 @@ extern "C" const char *nc_configure(Engine *e, int variant);
 extern "C" const char *nc_trials(Engine *e, bool fast_top_k, bool fused_prefill, bool native_expert,
                                  bool gb10_kernels, bool shared_int4, bool pipeline,
                                  bool gb10_fusion, bool gb10_projections,
-                                 bool gb10_decode_attention) {
+                                 bool gb10_decode_attention, bool expert_reuse) {
     if (e->pending)
         return "pending speculative commit";
     TRY(cudaStreamSynchronize(cudaStreamPerThread));
@@ -1438,7 +1448,7 @@ extern "C" const char *nc_trials(Engine *e, bool fast_top_k, bool fused_prefill,
         e->shared_int4 != shared_int4 || e->pipeline != pipeline ||
         e->parallel_suffix != pipeline || e->gb10_fusion != gb10_fusion ||
         e->gb10_projections != gb10_projections ||
-        e->gb10_decode_attention != gb10_decode_attention) {
+        e->gb10_decode_attention != gb10_decode_attention || e->expert_reuse != expert_reuse) {
         // The graph set includes verifier and draft kernels.
         e->native_expert = native_expert;
         e->gb10_kernels = gb10_kernels;
@@ -1447,6 +1457,7 @@ extern "C" const char *nc_trials(Engine *e, bool fast_top_k, bool fused_prefill,
         e->gb10_fusion = gb10_fusion;
         e->gb10_projections = gb10_projections;
         e->gb10_decode_attention = gb10_decode_attention;
+        e->expert_reuse = expert_reuse;
         return nc_configure(e, e->variant);
     }
     return nullptr;

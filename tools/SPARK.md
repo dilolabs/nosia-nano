@@ -1,10 +1,185 @@
-# DGX Spark GB10 decode experiment
+# DGX Spark GB10 decode experiments
 
-**Status — cross-built, awaiting a Spark run.** No model was loaded or timed
-on the build host. The optimization is off by default. Keep the existing
+## Second Spark run
+
+**The new decode build is ready for hardware testing. Its speed is unknown.**
+Use a fresh directory on the idle Spark with the local NemoChonk Nano
+checkpoint, Python 3.10+, CUDA 13 runtime and cuBLAS 13. No installation
+or server is required. Leave the existing engine in place.
+
+```bash
+set -e
+sha256sum -c nosia-nano-spark-decode.tar.gz.sha256
+tar -xzf nosia-nano-spark-decode.tar.gz
+cd nosia-nano-spark-decode
+export MODEL_DIR=/absolute/path/to/the/checkpoint
+bash tools/check-spark.sh --decode
+```
+
+Return the new `receipts/spark-<UTC>/` directory. Start with
+`decode/report.md` and `spark-build.md`. The latter identifies the
+cross-built binary. Review logs and profiler traces for machine details
+before sharing. The benchmark uses only synthetic input. A failed
+correctness check stops the comparison and leaves the partial files.
+
+### Changes under test
+
+| Profile | Difference from stock |
+|---|---|
+| stock | Default E4M3, PDL off |
+| native | Native FP4 expert conversion and fused activation |
+| projections | Grouped mixer projections and head rescoring |
+| fast | Both above plus GB10 kernels, shared INT4, pipeline, fusion, decode attention and fused prefill |
+| reuse | The fast profile plus the new paired expert kernel |
+
+[`cuda/ops.cuh`](../cuda/ops.cuh) matches the ten routed expert IDs of
+adjacent speculative verification rows. For each match, one warp reads
+and converts the weights once, computes two independent dot products in
+the original order and writes each result to its own route slot. Unmatched
+experts and an odd final row use single-row calculations. The engine
+excludes multi-session batches, prefill, single-row drafts and ordinary
+target-only steps. Model and KV precision remain unchanged.
+
+One shared expert avoids one logical read of both packed 768 × 4,096
+matrices and their 32-value scales, or 3,342,336 bytes (3.1875 MiB).
+Cache hits may already satisfy some of those reads. Matching also costs
+instructions, and CUDA 13.0.88 reports 44/48 registers per thread for
+the new up/down kernels versus 39/40 for native. Neither new kernel
+uses local memory in the cross-build. The net effect depends on routing.
+
+### How to decide
+
+1. The runner checks hashes and runs graph, INT4, mixer and expert tests.
+   `experts.txt` includes bitwise tests and alternating CUDA event timings
+   for 0, 1, 5 and 10 shared experts per pair. Compare `native_us` and
+   `reuse_us` at each overlap level. Synthetic timings explain the tradeoff.
+2. The same binary runs all five profiles, then repeats them in reverse
+   order. Each of the ten processes has one warmup and three measured
+   requests per case. The tide log runs in target-only and adaptive MTP
+   modes. Code and prose use adaptive MTP. Every request asks for 128
+   greedy tokens. Token or draft-count differences within a case, missing
+   rows and early EOS below 128 tokens invalidate the comparison.
+3. Check both passes and milliseconds saved including prefill. As a suggested
+   screen for a noticeable improvement, look for at least 5% faster decode
+   on all three MTP workloads in both passes. Inspect the separate
+   **reuse vs fast** rows before attributing a gain to the new kernel.
+   Target-only is a control for reuse. Check `gpu.csv` for clock drift.
+4. After timing, installed profilers run separately. `trace/kernels.md`
+   ranks graph kernels for stock, fast and reuse on the same adaptive MTP
+   request. Nsight Compute targets the compiled two-row expert kernels
+   using mangled names. Check `experts.ncu-rep`, `nsys.log` and `ncu.log`.
+   Missing profilers or restricted counters leave clean timings intact.
+   To rerun only Systems, use `python3 tools/spark_decode.py --trace
+   --model "$MODEL_DIR" --output receipts/mtp-trace` with a fresh output path.
+
+To try the fast profile on a single request after reviewing the comparison,
+run the following from the extracted directory. Add
+`NANO_GB10_EXPERT_REUSE=1` only if reuse itself helped. Remove the
+per-command assignments to return to stock.
+
+```bash
+NANO_MODE=fp4 NANO_NATIVE_EXPERT=1 NANO_GB10_PROJECTIONS=1 NANO_GB10_KERNELS=1 \
+NANO_SHARED_INT4=1 NANO_GB10_PIPELINE=1 NANO_GB10_FUSION=1 \
+NANO_GB10_DECODE_ATTENTION=1 NANO_FUSED_PREFILL=1 \
+target/spark/nosia-nano "$MODEL_DIR" generate 'Explain how tides work.' 256
+```
+
+## First Spark run
+
+**First Spark run complete. Keep PDL opt-in.** The short target-only test
+improved slightly. Adaptive MTP needs more evidence. Keep the existing
 installation intact and run the test from its own directory.
 
-## Run the handoff on the Spark
+## December 19, 2026 results
+
+The local receipt `receipts/spark-20261219T170032Z/` covers one GB10 on
+driver `580.196.07`, one 2,117-token tide-log prompt and 128 generated tokens.
+Recomputing rates from the raw JSONL reproduced `ab/report.md`. The table
+excludes eight warmups and uses six samples per cell from two processes.
+
+| Decode mode | Off, tok/s | On, tok/s | Change | Off → on by process pair |
+|---|---:|---:|---:|---|
+| Target only | 49.72 | 50.09 | +0.76% | 49.70 → 50.05 and 49.84 → 50.13 |
+| Adaptive MTP | 68.11 | 68.22 | +0.16% | 68.11 → 68.22 and 68.12 → 68.23 |
+
+Both target-only pairs improved and their sample ranges were separate. MTP
+ranges overlapped (67.87–68.23 off, 68.11–68.29 on). Neither gain reached
+the [older 3% throughput criterion](../BENCHMARK.md#74-candidate--qualification-protocol).
+This CLI run does not exercise that full HTTP protocol.
+
+- All 32 continuations, including warmups and both modes, had identical
+  token IDs. MTP accepted 64 of 100 proposals every time. Both enabled
+  processes rewrote 168 edges on each of graphs 1–6. The standalone graph
+  and INT4 tests passed. Memcheck reported zero errors for `test_low`.
+- In the 88 telemetry samples with at least 90% GPU utilization, SM clocks
+  ran at 2,171–2,190 MHz (median 2,190) and temperature peaked at 54 °C.
+- The reported engine SHA-256 was
+  `579a06cbf30491251f3148afe0f5995358ccc9c2fc66262c7f9a0aa4b0e390b2`.
+  The local cross-build was
+  `cc2ef23de4fd89ea8bcf6bf1a34c2e15a93ff3b9625af73aad212f7f236564e6`.
+  The receipt lacks a source revision and build flags. Attribute these
+  measurements to the reported binary. Record the build commit, local diff,
+  profile, compiler versions and binary hash alongside the next run.
+
+### Where decode time went
+
+Both Nsight Systems exports contain 31 target-only graph launches with 1,297
+kernels each. Filtering to graph nodes removes startup weight packing and
+prefill from the ranking. The percentages below divide summed kernel time
+by the baseline's 574.30 ms of graph kernel time. Overlapping kernels can
+contribute simultaneously, so these fractions are not projected speedups.
+
+| Baseline kernel group | ms per replay | Share |
+|---|---:|---:|
+| INT4 projections, all widths including vocabulary | 9.18 | 49.5% |
+| ↳ PDL-eligible 3,072-column projections alone | 5.60 | 30.2% |
+| Routed experts (`expert_mv`) | 4.41 | 23.8% |
+| BF16 matrix-vector products (`matvec`) | 2.26 | 12.2% |
+| Normalization (`norm`) | 1.03 | 5.6% |
+
+The mean interval from first kernel start to last kernel end went from
+19.21 to 19.11 ms per replay. Total overlapping kernel time across 31
+replays rose from about 0.002 to 10.39 ms, while summed kernel durations
+also increased. This is consistent with a small net gain. Use the unprofiled
+measurements above for throughput.
+
+**Follow-up design.** Keep PDL off and test `NANO_NATIVE_EXPERT=1` alone
+first. It covers both target and draft expert projections and fuses an
+activation. Then test `NANO_GB10_PROJECTIONS=1` alone for grouped mixer
+projections and head rescoring. Compare each to the same unmodified baseline
+with matching greedy IDs, draft counts and repeated timings on code and
+prose as well as the tide log. The [server benchmark](../tests/performance.py)
+has `native-expert` and `projections` variants. The PDL runner deliberately
+clears inherited `NANO_*` flags. Setting those flags around it will have no
+effect. Capture a separate adaptive MTP trace before tuning draft kernels.
+
+To reproduce the ranking from these exports, run this from the checkout.
+
+```bash
+python3 - <<'PY'
+import sqlite3
+from pathlib import Path
+
+run = Path("receipts/spark-20261219T170032Z")
+for flag in (0, 1):
+    db = sqlite3.connect(f"file:{run}/trace-{flag}.sqlite?mode=ro", uri=True)
+    launches, nodes, total = db.execute("""
+        SELECT count(DISTINCT correlationId), count(*), sum(end-start)
+        FROM CUPTI_ACTIVITY_KIND_KERNEL WHERE graphNodeId > 0
+    """).fetchone()
+    assert (launches, nodes) == (31, 31 * 1297)
+    print(f"PDL={flag}, {launches} replays, {total / 1e6:.2f} ms summed")
+    for name, ns in db.execute("""
+        SELECT s.value, sum(k.end-k.start) AS ns
+        FROM CUPTI_ACTIVITY_KIND_KERNEL k JOIN StringIds s ON k.shortName=s.id
+        WHERE k.graphNodeId > 0 GROUP BY s.value ORDER BY ns DESC LIMIT 10
+    """):
+        print(f"{name:20} {ns / launches / 1e6:.2f} ms/replay {ns / total:.1%}")
+    db.close()
+PY
+```
+
+## Reproduce the original PDL run
 
 Use an idle Linux ARM64 DGX Spark, Python 3.10 or later, the CUDA 13 runtime
 and cuBLAS 13, and the complete local NemoChonk Nano checkpoint. Stop other
@@ -122,11 +297,15 @@ so confirm any hypothesis with the model comparison.
 
 ```bash
 ncu --set basic --kernel-name-base demangled \
-  --kernel-name 'regex:low::project<false, 8, 3072, true>' \
+  --kernel-name 'regex:low::project<[(]bool[)]0, [(]int[)]8, [(]int[)]3072, [(]bool[)]1>' \
   --launch-count 1 -o "$run/int4" target/spark/test_low
 compute-sanitizer --tool memcheck --error-exitcode 42 target/spark/test_low
 ```
 
+The first `ncu-out.txt` reported `No kernels were profiled.` The old filter
+expected `false` and `true`. The corrected expression matches entry 41 in
+that file's kernel list. Verify that a report with counters is produced on
+the Spark. Until then the traces cannot establish a memory or compute limit.
 If GPU counters are restricted, keep the Systems trace and comparison files.
 For a context-dependent slowdown, use the [HTTP sweep and plot tools](README.md)
 against separate idle servers, holding all options except PDL constant. Use
@@ -162,8 +341,8 @@ The offline Python checks and ShellCheck passed. A synthetic end-to-end
 fixture exercised the runner, log files and Markdown deltas without a GPU.
 `bash scripts/check-cpu.sh`
 reached `tests/install.sh` and stopped with `Linux ARM64 required.` on the
-x86_64 build host. GPU execution, profiling, installer verification and live
-model results remain pending on the Spark.
+x86_64 build host. The returned run covers GPU tests, Systems traces and
+the live CLI comparison. Installer verification and Compute counters remain open.
 
 To rebuild from source on a Spark with Rust, CUDA 13 development tools and
 cuBLAS headers, use a fresh checkout of these changes. Keep original handoff
@@ -175,10 +354,11 @@ export CUDA_HOME=${CUDA_HOME:-/usr/local/cuda}
 cargo build --locked --release
 mkdir -p target/spark
 cp target/release/nosia-nano target/spark/
-for test in test_graph test_low; do
+for test in test_graph test_low test_mixer_decode test_expert_decode; do
   "$CUDA_HOME/bin/nvcc" -gencode=arch=compute_121a,code=sm_121a \
     -O3 -std=c++17 --default-stream=per-thread "cuda/$test.cu" -o "target/spark/$test"
 done
 python3 tools/spark_pdl.py --self-test
-bash tools/check-spark.sh
+python3 tools/spark_decode.py --self-test
+bash tools/check-spark.sh --decode
 ```

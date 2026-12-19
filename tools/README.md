@@ -1,5 +1,11 @@
 # Benchmark tools
 
+For the [second Spark run](SPARK.md#second-spark-run), use
+`MODEL_DIR=/path/to/checkpoint bash tools/check-spark.sh --decode`.
+`spark_decode.py` compares five configurations and checks greedy tokens and
+draft counts. It can also summarize adaptive MTP graph kernels with Nsight
+Systems. Run `python3 tools/spark_decode.py --self-test` offline.
+
 For the opt-in INT4 decode experiment, see the [DGX Spark runbook](SPARK.md).
 `spark_pdl.py` compares the same engine with `NANO_PDL=0` and `1` and writes
 a Markdown report after checking graph rewrites and greedy token parity.

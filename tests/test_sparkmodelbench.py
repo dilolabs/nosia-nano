@@ -1382,6 +1382,11 @@ class Workflow(Fixture):
                 self.metrics[key] = 2
                 with self.assertRaises(ValueError):
                     bench.observe(self.client, self.meta)
+        with patch.dict(self.metrics, {"nosia_gb10_expert_reuse_enabled": 1}):
+            with self.assertRaisesRegex(ValueError, "requires native experts"):
+                bench.observe(self.client, self.meta)
+            self.metrics["nosia_native_expert_enabled"] = 1
+            self.assertEqual(bench.observe(self.client, self.meta)["metrics"], self.metrics)
         with patch.dict(self.metrics, {"nosia_sparse_draft_enabled": 1}):
             with self.assertRaises(ValueError):
                 bench.observe(self.client, self.meta)

@@ -17,7 +17,7 @@ git archive HEAD -- .gitignore .gitattributes Cargo.toml Cargo.lock build.rs \
     examples/opencode-512k.json \
     install.sh model.sha256 check.sh test_sessions.py sparkbench.py src cuda tests scripts \
     tools/README.md tools/SPARK.md tools/check-spark.sh tools/spark_pdl.py \
-    tools/bench_sweep.py tools/plot_bench.py |
+    tools/spark_decode.py tools/bench_sweep.py tools/plot_bench.py |
     tar -xf - -C "$src"
 export CUDA_HOME=${CUDA_HOME:-/usr/local/cuda}
 export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$work=/build"$'\x1f'"--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"$'\x1f'"--remap-path-prefix=$HOME=/builder"

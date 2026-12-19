@@ -44,12 +44,24 @@ struct Test {
         assert(!cudaDeviceSynchronize());
     }
 
-    void run(int batch, bool native, bool draft = false) {
+    void routes(int shared) {
+        Route routes[8]{};
+        for (int i = 0; i < 8; ++i)
+            for (int j = 0; j < 10; ++j)
+                routes[i].id[j] = (i / 2 * 7 + (i % 2 ? 19 - shared - j : j)) % 32;
+        assert(!cudaMemcpy(r, routes, sizeof(routes), cudaMemcpyHostToDevice));
+    }
+
+    void run(int batch, bool native, bool draft = false, bool reuse = false) {
         assert(!draft || batch == 1);
         dim3 up = draft ? dim3(512, 10) : dim3(32, 10 * batch, 16);
         dim3 down = draft ? dim3(96, 10) : dim3(4, 10 * batch, 24);
         auto *z = y + batch * 10 * 4096;
-        if (native) {
+        if (reuse) {
+            expert_mv<false, true, true><<<up, 256>>>(w, s, x, r, y, 4096, 768);
+            expert_mv<true, true, true><<<down, 256>>>(w + weights, s + weights / 16, y, r, z,
+                                                       768, 4096);
+        } else if (native) {
             expert_mv<false, true><<<up, 256>>>(w, s, x, r, y, 4096, 768);
             expert_mv<true, true><<<down, 256>>>(w + weights, s + weights / 16, y, r, z, 768, 4096);
         } else {
@@ -72,13 +84,17 @@ struct Test {
             assert(!cudaMemcpy(actual.data(), y, bytes, cudaMemcpyDeviceToHost));
             assert(expected == actual);
         }
+        assert(!cudaMemset(y, 255, bytes));
+        run(batch, true, false, true);
+        assert(!cudaMemcpy(actual.data(), y, bytes, cudaMemcpyDeviceToHost));
+        assert(expected == actual);
     }
 
-    float time(int batch, bool native) {
+    float time(int batch, bool native, bool reuse = false) {
         cudaGraph_t graph;
         cudaGraphExec_t exec;
         assert(!cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeThreadLocal));
-        run(batch, native);
+        run(batch, native, false, reuse);
         assert(!cudaStreamEndCapture(cudaStreamPerThread, &graph));
         assert(!cudaGraphInstantiate(&exec, graph, 0));
         cudaEvent_t a, b;
@@ -128,4 +144,19 @@ int main() {
                     us[j] = t.time(batch, j);
                 printf("rows=%d run=%d reference_us=%.3f native_us=%.3f\n", batch, i, us[0], us[1]);
             }
+    for (int shared : {0, 1, 5, 10}) {
+        t.routes(shared);
+        for (int batch = 2; batch <= 8; ++batch)
+            t.compare(batch);
+        if (std::getenv("NANO_BENCH_EXPERT"))
+            for (int batch : {2, 3, 4, 6})
+                for (int i = 0; i < 5; ++i) {
+                    float us[2];
+                    for (int j : {i % 2, 1 - i % 2})
+                        us[j] = t.time(batch, true, j);
+                    printf("rows=%d shared=%d run=%d native_us=%.3f reuse_us=%.3f\n",
+                           batch, shared, i, us[0], us[1]);
+                }
+    }
+    puts("Expert reuse: disjoint, partial and reversed routes bitwise equal for rows 2..8");
 }

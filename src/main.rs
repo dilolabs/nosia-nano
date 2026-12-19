@@ -58,6 +58,7 @@ struct Tuning {
     fast_top_k: bool,
     fused_prefill: bool,
     native_expert: bool,
+    expert_reuse: bool,
     gb10_kernels: bool,
     shared_int4: bool,
     gb10_pipeline: bool,
@@ -89,6 +90,12 @@ impl Tuning {
             _ => bail!("expected 0 or 1 for {name}"),
         };
         let pairs = flag("NANO_CONSTRAINED_MTP")?;
+        let native_expert = flag("NANO_NATIVE_EXPERT")?;
+        let expert_reuse = flag("NANO_GB10_EXPERT_REUSE")?;
+        ensure!(
+            !expert_reuse || native_expert,
+            "NANO_GB10_EXPERT_REUSE requires NANO_NATIVE_EXPERT=1"
+        );
         let sparse_draft = flag("NANO_SPARSE_DRAFT")?;
         ensure!(
             !sparse_draft || pairs,
@@ -112,7 +119,8 @@ impl Tuning {
             partial: flag("NANO_PARTIAL_TOP_K")?,
             fast_top_k: flag("NANO_FAST_TOP_K")?,
             fused_prefill: flag("NANO_FUSED_PREFILL")?,
-            native_expert: flag("NANO_NATIVE_EXPERT")?,
+            native_expert,
+            expert_reuse,
             gb10_kernels: flag("NANO_GB10_KERNELS")?,
             shared_int4: flag("NANO_SHARED_INT4")?,
             gb10_pipeline: flag("NANO_GB10_PIPELINE")?,
@@ -872,6 +880,8 @@ mod tests {
         assert_eq!(all.prefix, PrefixPolicy::Last);
         assert!(all.fused_prefill);
         assert!(all.native_expert);
+        assert!(all.expert_reuse);
+        assert!(Tuning::parse(|k| (k == "NANO_GB10_EXPERT_REUSE").then(|| "1".into())).is_err());
         assert!(all.kv_nvfp4);
         assert!(all.pdl);
         assert!(all.sparse_draft && !tuning().sparse_draft);
