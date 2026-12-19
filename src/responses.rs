@@ -41,6 +41,36 @@ fn text(content: &Value, role: &str) -> Result<String> {
     Ok(texts.join("\n\n"))
 }
 
+fn content(input: &Value, role: &str) -> Result<Value> {
+    let Some(parts) = input
+        .as_array()
+        .filter(|v| role == "user" && v.iter().any(|p| p["type"] == "input_image"))
+    else {
+        return Ok(Value::String(text(input, role)?));
+    };
+    let mut chunks = Vec::with_capacity(parts.len());
+    for part in parts {
+        chunks.push(match required(part, "type")? {
+            "input_image" => {
+                only(part, "type image_url detail")?;
+                let url = required(part, "image_url")?;
+                ensure!(url.starts_with("data:image/"), "expected an inline image");
+                ensure!(
+                    part.get("detail").is_none_or(|v| v == "auto"),
+                    "only auto image detail is supported"
+                );
+                json!({"type":"image_url","image_url":{"url":url}})
+            }
+            "input_text" => {
+                only(part, "type text")?;
+                json!({"type":"text","text":part["text"].as_str().context("expected text")?})
+            }
+            _ => bail!("unsupported input content type"),
+        });
+    }
+    Ok(Value::Array(chunks))
+}
+
 fn message(item: &Value) -> Result<Value> {
     match item.get("type").map_or(Some("message"), Value::as_str) {
         Some("message") => {
@@ -50,7 +80,7 @@ fn message(item: &Value) -> Result<Value> {
                 matches!(role, "user" | "assistant" | "developer" | "system"),
                 "unsupported role"
             );
-            Ok(json!({"role":role,"content":text(&item["content"], role)?}))
+            Ok(json!({"role":role,"content":content(&item["content"], role)?}))
         }
         Some("function_call") => {
             only(item, "type id status call_id name arguments")?;
@@ -679,6 +709,24 @@ mod tests {
             input["tool_choice"] = json!(choice);
             assert_eq!(request(input)?.0["tool_choice"], choice);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn image_input_preserves_order() -> Result<()> {
+        let url = crate::images::fixture(48, 28);
+        let mut body = json!({"input":[{"role":"user","content":[
+            {"type":"input_text","text":"before"},{"type":"input_image","image_url":url,"detail":"auto"},
+            {"type":"input_text","text":"after"}]}]});
+        let (chat, _) = request(body.clone())?;
+        assert_eq!(
+            chat["messages"][0]["content"],
+            json!([
+            {"type":"text","text":"before"},{"type":"image_url","image_url":{"url":url}},
+            {"type":"text","text":"after"}])
+        );
+        body["input"][0]["role"] = json!("system");
+        assert!(request(body).is_err());
         Ok(())
     }
 

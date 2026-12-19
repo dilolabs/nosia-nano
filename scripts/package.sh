@@ -37,7 +37,7 @@ if grep -qF -e "$HOME/" -e "$work/" -e '/home/' -e '/tmp/' -e 'tmpxft_' "$work/s
 fi
 cp "$src"/{README.md,CHANGELOG.md,BENCHMARK.md,ROADMAP.md,LICENSE,NOTICE,THIRD_PARTY_NOTICES.md,MODEL-LICENSE.md,install.sh,model.sha256} "$pkg/"
 cp -r "$src/examples" "$pkg/"
-cp "$src/scripts/nosia-nano" "$pkg/scripts/"
+cp "$src/scripts/"{nosia-nano,host.sh} "$pkg/scripts/"
 cp "$(rustc --print sysroot)/share/doc/rust/COPYRIGHT-library.html" "$pkg/"
 (cd "$pkg" && sha256sum bin/nosia-nano > binary.sha256)
 epoch=$(git log -1 --format=%ct)

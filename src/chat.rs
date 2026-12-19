@@ -152,6 +152,7 @@ struct Message {
 
 enum Part<'a> {
     Text(&'a str),
+    Image(&'a str),
     Thinking(&'a str, bool),
 }
 
@@ -168,6 +169,14 @@ impl Message {
                 for chunk in chunks {
                     parts.push(match chunk["type"].as_str() {
                         Some("text") => Part::Text(chunk["text"].as_str().context("missing text")?),
+                        Some("image_url") if self.role == "user" => {
+                            let image = &chunk["image_url"];
+                            ensure!(
+                                image.get("detail").is_none_or(|v| v == "auto"),
+                                "only auto image detail is supported"
+                            );
+                            Part::Image(image["url"].as_str().context("missing image_url.url")?)
+                        }
                         Some("thinking") => Part::Thinking(
                             chunk["thinking"].as_str().context("missing thinking")?,
                             chunk["closed"].as_bool().unwrap_or(true),
@@ -330,7 +339,19 @@ impl Chat {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn encode(&self, tok: &Tekken) -> Result<Vec<u32>> {
+        let mut images = vec![];
+        let ids = self.encode_with_images(tok, &mut images)?;
+        ensure!(images.is_empty(), "expected text prompt");
+        Ok(ids)
+    }
+
+    pub fn encode_with_images(
+        &self,
+        tok: &Tekken,
+        images: &mut Vec<crate::images::Image>,
+    ) -> Result<Vec<u32>> {
         let messages = self.messages.as_deref().context("missing messages")?;
         let mut ids = vec![1];
         let mut first_user = true;
@@ -351,11 +372,23 @@ impl Chat {
                         self.settings(tok, &mut ids)?;
                         first_user = false;
                     }
-                    let texts = group
-                        .iter()
-                        .map(Message::text)
-                        .collect::<Result<Vec<_>>>()?;
                     ids.push(3);
+                    let mut texts = vec![];
+                    for m in group {
+                        for part in m.parts()? {
+                            match part {
+                                Part::Text(t) => texts.push(t),
+                                Part::Image(url) => {
+                                    tok.encode(&texts.join("\n\n"), &mut ids)?;
+                                    texts.clear();
+                                    crate::images::append(url, &mut ids, images)?;
+                                }
+                                Part::Thinking(..) => {
+                                    bail!("thinking is only valid in assistant messages")
+                                }
+                            }
+                        }
+                    }
                     tok.encode(&texts.join("\n\n"), &mut ids)?;
                     ids.push(4);
                 }
@@ -406,6 +439,7 @@ fn encode_assistant<'a>(
         for part in m.parts()? {
             match part {
                 Part::Text(s) => texts.push(s),
+                Part::Image(_) => bail!("images require a user message"),
                 Part::Thinking(reasoning, closed) => {
                     tok.encode(&texts.join("\n\n"), ids)?;
                     texts.clear();
@@ -679,6 +713,37 @@ impl Reply {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "set TEKKEN_JSON to NemoChonk Nano's tekken.json"]
+    fn image_messages_preserve_text_and_positions() -> Result<()> {
+        let tok = Tekken::load(std::path::Path::new(
+            &std::env::var_os("TEKKEN_JSON").context("missing tokenizer")?,
+        ))?;
+        let image = json!({"type":"image_url","image_url":{"url":crate::images::fixture(48,28)}});
+        let mut req = json!({"messages":[{"role":"user","content":[
+            {"type":"text","text":"before"},image,{"type":"text","text":"after"},image
+        ]}]});
+        let mut images = vec![];
+        let ids =
+            serde_json::from_value::<Chat>(req.clone())?.encode_with_images(&tok, &mut images)?;
+        assert_eq!(images.len(), 2);
+        let (a, b) = (images[0].start, images[1].start);
+        assert_eq!(&ids[a..a + 3], &[10, 10, 13]);
+        assert_eq!(&ids[b..], &[10, 10, 13, 4]);
+        let mut after = vec![];
+        tok.encode("after", &mut after)?;
+        assert_eq!(ids[a + 3..b], after);
+        for role in ["system", "assistant", "tool", "developer"] {
+            req["messages"][0]["role"] = json!(role);
+            assert!(
+                serde_json::from_value::<Chat>(req.clone())?
+                    .encode_with_images(&tok, &mut vec![])
+                    .is_err()
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn never_finish_an_incomplete_call_as_executable() {

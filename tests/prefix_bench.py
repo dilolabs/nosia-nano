@@ -3,6 +3,8 @@
     python3 tests/prefix_bench.py --policy last-only --output last.json
     python3 tests/prefix_bench.py --policy adaptive --output adaptive.json
     python3 tests/prefix_bench.py --compare last.json adaptive.json
+    python3 tests/prefix_bench.py --policy tail --output tail.json
+    python3 tests/prefix_bench.py --compare adaptive.json tail.json
 
 Use NANO_BASE_URL and NANO_API_KEY_FILE as in nano_http.py. Switch servers
 between runs, keeping session count and model fixed. Timings are client wall
@@ -25,10 +27,11 @@ from urllib.parse import urlsplit
 
 INPUT = 500_000
 OUTPUT = 64
-BANKS = {"last-only": 2, "adaptive": 6}
+BANKS = {"last-only": 2, "adaptive": 6, "tail": 6}
 EDITS = {"90%": 450_000, "50%": 250_000, "10%": 50_000}
 # First prefill boundary at or past each fifth of the aligned 499712 IDs.
 ADAPTIVE_HITS = {"90%": 403_456, "50%": 202_752, "10%": 0}
+TAIL_HITS = {"90%": 436_224, "50%": 249_856, "10%": 0}
 SNAPSHOTS = "nosia_prefix_snapshots_per_session"
 STORAGE = "nosia_prefix_snapshot_bytes_per_session"
 COPIES = "nosia_prefix_copy_seconds_count"
@@ -74,6 +77,10 @@ def metrics(http, policy):
         "need the 512K profile with at least two sessions",
     )
     require(stats[SNAPSHOTS] == BANKS[policy], f"server is not running {policy}")
+    require(
+        samples.get("nosia_prefix_tail_enabled", "0") == str(int(policy == "tail")),
+        "wrong tail checkpoint setting",
+    )
     require(stats[STORAGE] > 0, "missing snapshot allocation")
     require(
         not stats["vllm:num_requests_running"]
@@ -212,10 +219,10 @@ def validate_case(policy, name, case):
     elif policy == "last-only":
         require(reuse == 0, f"{name}: unexpected last-only hit")
     else:
-        # The first quintile can be beyond the 10% edit.
+        hits = TAIL_HITS if policy == "tail" else ADAPTIVE_HITS
         require(
-            reuse == ADAPTIVE_HITS[name],
-            f"{name}: invalid adaptive checkpoint {reuse}",
+            reuse == hits[name],
+            f"{name}: invalid {policy} checkpoint {reuse}",
         )
 
 
@@ -265,9 +272,15 @@ def benchmark(http, policy, *, verbose=False):
     }
 
 
-def compare(last, adaptive):
-    model = last["cases"]["fork"]["cold"]["model"]
-    sessions = last["sessions"]
+def compare(reference, candidate):
+    pair = (reference["policy"], candidate["policy"])
+    require(
+        pair
+        in (("last-only", "adaptive"), ("last-only", "tail"), ("adaptive", "tail")),
+        "expected last-only vs adaptive/tail, or adaptive vs tail",
+    )
+    model = reference["cases"]["fork"]["cold"]["model"]
+    sessions = reference["sessions"]
     require(model and sessions >= 2, "invalid model or session count")
     summary = {
         "model": model,
@@ -275,7 +288,7 @@ def compare(last, adaptive):
         "prompt_tokens": INPUT,
         "completion_tokens": OUTPUT,
     }
-    for policy, report in (("last-only", last), ("adaptive", adaptive)):
+    for policy, report in zip(pair, (reference, candidate)):
         require(
             report["policy"] == policy
             and report["snapshots_per_session"] == BANKS[policy],
@@ -293,7 +306,7 @@ def compare(last, adaptive):
         for name, case in cases.items():
             validate_case(policy, name, case)
             warm, cold = case["warm"], case["cold"]
-            other = last["cases"][name]
+            other = reference["cases"][name]
             require(
                 case["prompt_sha256"] == other["prompt_sha256"]
                 and cold["model"] == model
@@ -313,8 +326,14 @@ def compare(last, adaptive):
             "clone_seconds": report["clone_seconds"],
             "cases": rows,
         }
-    delta = adaptive["snapshot_bytes_per_session"] - last["snapshot_bytes_per_session"]
-    require(delta > 0, "expected additional snapshot storage")
+    delta = (
+        candidate["snapshot_bytes_per_session"]
+        - reference["snapshot_bytes_per_session"]
+    )
+    require(
+        delta == 0 if pair[0] == "adaptive" else delta > 0,
+        "unexpected snapshot storage",
+    )
     summary.update(
         extra_snapshot_bytes_per_session=delta,
         extra_snapshot_bytes_total=delta * sessions,
@@ -359,7 +378,7 @@ def gpu_memory(base, requested_pid=None):
 
 
 def self_test():
-    """Run both policies on synthetic HTTP responses, without a key, GPU or server."""
+    """Run all policies on synthetic HTTP responses, without a key, GPU or server."""
     from contextlib import nullcontext
     from copy import deepcopy
     from io import BytesIO
@@ -373,6 +392,7 @@ def self_test():
         banks = 2 if policy == "last-only" else 6
         stats = {
             "nosia_context_tokens": 524288,
+            "nosia_prefix_tail_enabled": int(policy == "tail"),
             "nosia_sessions": 4,
             "nosia_prefix_snapshots_per_session": banks,
             "nosia_prefix_snapshot_bytes_per_session": banks * 100,
@@ -435,6 +455,8 @@ def self_test():
                 cached = 500000
             if banks == 6 and i in (2, 3):
                 cached = (197 if i == 2 else 99) * 2048
+                if policy == "tail":
+                    cached = (213 if i == 2 else 122) * 2048
             stats["nosia_prefill_computed_tokens_total"] += 500000 - cached
             return nullcontext(events(i, cached))
 
@@ -456,6 +478,13 @@ def self_test():
         return json.loads(json.dumps(report))
 
     last, adaptive = run("last-only"), run("adaptive")
+    tail = run("tail")
+    test.assertEqual(compare(adaptive, tail)["extra_snapshot_bytes_per_session"], 0)
+    test.assertEqual(compare(last, tail)["tail"]["cases"]["90%"]["reused"], 436_224)
+    with test.assertRaises(ValueError):
+        run("adaptive", nosia_prefix_tail_enabled=1)
+    with test.assertRaises(ValueError):
+        run("tail", nosia_prefix_tail_enabled=0)
     summary = compare(last, adaptive)
     test.assertEqual(summary["extra_snapshot_bytes_per_session"], 400)
     test.assertEqual(summary["extra_snapshot_bytes_total"], 1600)
@@ -525,7 +554,7 @@ def main():
         "--compare",
         nargs=2,
         type=Path,
-        metavar=("LAST", "ADAPTIVE"),
+        metavar=("REFERENCE", "CANDIDATE"),
         help="validate and compare two JSON files offline",
     )
     mode.add_argument(

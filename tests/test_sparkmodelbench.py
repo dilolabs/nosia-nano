@@ -1228,6 +1228,8 @@ class Workflow(Fixture):
             "nosia_gb10_projections_enabled": 0,
             "nosia_gb10_first_pair_enabled": 0,
             "nosia_gb10_decode_attention_enabled": 0,
+            "nosia_split_mtp_enabled": 0,
+            "nosia_prefix_tail_enabled": 0,
             "nosia_grammar_cache_mib": 0,
         }
         self.version = "Nosia Nano 9.2.1"
@@ -1399,6 +1401,8 @@ class Workflow(Fixture):
 
     def test_original_seven_series_uses_six_switches(self):
         self.version = "Nosia Nano 7.7.0"
+        del self.metrics["nosia_split_mtp_enabled"]
+        del self.metrics["nosia_prefix_tail_enabled"]
         del self.metrics["nosia_gb10_decode_attention_enabled"]
         del self.metrics["nosia_gb10_first_pair_enabled"]
         del self.metrics["nosia_gb10_fusion_enabled"]
@@ -1411,8 +1415,26 @@ class Workflow(Fixture):
         with self.assertRaises(ValueError):
             bench.observe(self.client, meta)
 
+    def test_v9_requires_both_experiment_flags_and_matching_snapshot_count(self):
+        self.version = "Nosia Nano 9.0.0"
+        meta = dict(self.meta, version=self.version)
+        with patch.dict(self.metrics):
+            del self.metrics["nosia_split_mtp_enabled"]
+            del self.metrics["nosia_prefix_tail_enabled"]
+            with self.assertRaisesRegex(ValueError, "missing acceleration switch"):
+                bench.observe(self.client, meta)
+        self.metrics.update(nosia_prefix_tail_enabled=1, nosia_split_mtp_enabled=1)
+        self.assertEqual(bench.observe(self.client, meta)["metrics"], self.metrics)
+        self.metrics["nosia_prefix_snapshots_per_session"] = 2
+        with self.assertRaisesRegex(ValueError, "tail"):
+            bench.observe(self.client, meta)
+        self.metrics["nosia_prefix_tail_enabled"] = 0
+        bench.observe(self.client, meta)
+
     def test_paging_and_integrated_builds_share_a_version_but_not_switches(self):
         self.version = "Nosia Nano 8.0.0"
+        del self.metrics["nosia_split_mtp_enabled"]
+        del self.metrics["nosia_prefix_tail_enabled"]
         initial = dict(
             self.meta,
             version=self.version,

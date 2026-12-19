@@ -1,6 +1,7 @@
 """Exercise an authorized, isolated Nano server on the local GB10.
 
     python3 tests/endurance.py --self-test
+    python3 tests/endurance.py --check --gpu-pid 1234
     python3 tests/endurance.py --duration 120 --smoke --output trial
     python3 tests/endurance.py --duration 86400 --output day-1 --gpu-pid 1234
     python3 tests/endurance.py --validate day-1
@@ -753,14 +754,32 @@ def validate(lines, report):
 
 def parse_metrics(data):
     names = {name: key for key, name in METRICS.items()}
+    # These settings are preconditions for the recorded edit workload.
+    # Preserve the raw trace format for historical offline validation.
+    expected = {
+        "nosia_draining": "0",
+        "nosia_prefix_snapshots_per_session": "6",
+        "nosia_prefix_tail_enabled": "0",
+    }
+    seen = set()
     stats = {}
     for line in data.splitlines():
         name, _, raw = line.partition(" ")
+        if name in expected:
+            require(
+                name not in seen and raw == expected[name],
+                f"unsuitable setting: {name}",
+            )
+            seen.add(name)
         if name in names:
             key = names[name]
             require(key not in stats, "duplicate metric")
             stats[key] = count(int(raw))
-    require(len(stats) == len(names), "missing server metrics")
+    require(
+        len(stats) == len(names)
+        and expected.keys() - seen <= {"nosia_prefix_tail_enabled"},
+        "missing server metrics",
+    )
     return stats
 
 
@@ -894,6 +913,8 @@ def collect(stream, duration, request, probe, clock=time.monotonic_ns):
 
     write("run", **metadata(run_id, duration))
     sample()
+    if duration >= DAY:
+        require(not readings.missing, "missing GPU telemetry before first request")
     with ThreadPoolExecutor(max_workers=4) as pool:
         try:
             pending = {pool.submit(worker, agent) for agent in AGENTS}
@@ -1392,10 +1413,18 @@ def self_test():
         summarize(list(fixture(480))[:-1])
 
     before = decode(list(fixture(120))[1])
-    scrape = "".join(
+    settings = "nosia_draining 0\nnosia_prefix_snapshots_per_session 6\n"
+    scrape = settings + "".join(
         f"{key} {before['stats'][name]}\n" for name, key in METRICS.items()
     )
     test.assertEqual(parse_metrics(scrape), before["stats"])
+    for bad in (
+        scrape + "nosia_prefix_tail_enabled 1\n",
+        scrape.replace("draining 0", "draining 1"),
+        scrape.replace("session 6", "session 2"),
+    ):
+        with test.assertRaisesRegex(Invalid, "unsuitable setting"):
+            parse_metrics(bad)
     for bad in ("", scrape * 2, scrape.replace(" 0\n", " -1\n")):
         with test.assertRaises(ValueError):
             parse_metrics(bad)
@@ -1416,6 +1445,14 @@ def self_test():
     }
     barrier = Barrier(4, timeout=2)
     log = StringIO()
+
+    def forbidden(*_):
+        test.fail("started an inference request with incomplete telemetry")
+
+    for field in ("mib", "watts"):
+        invalid = dict(before, **{field: None})
+        with test.assertRaisesRegex(Invalid, "missing GPU telemetry"):
+            collect(StringIO(), DAY, forbidden, lambda: invalid)
 
     def request(agent, body, start):
         test.assertTrue(isinstance(body, bytes), "serialize before timing the POST")
@@ -1551,7 +1588,7 @@ def self_test():
             connection = server.client.return_value
             response = connection.getresponse.return_value.__enter__.return_value
             response.status = 200
-            raw = "".join(
+            raw = settings + "".join(
                 f"{name} {before['stats'][key]}\n" for key, name in METRICS.items()
             )
             response.read.return_value = (
@@ -1565,6 +1602,21 @@ def self_test():
                 test.assertEqual(sample["mib"], 89000)
                 test.assertEqual(sample["watts"], 45)
             connection.close.assert_called_once()
+            with (
+                patch.object(
+                    sys, "argv", ["endurance.py", "--check", "--gpu-pid", "17"]
+                ),
+                patch.dict(globals(), Server=Mock(return_value=server)),
+                patch.object(
+                    subprocess, "check_output", side_effect=["17, 89000", "45"]
+                ),
+                redirect_stdout(StringIO()) as checked,
+            ):
+                test.assertEqual(main(), 0)
+                test.assertEqual(decode(checked.getvalue())["status"], "preflight_only")
+                test.assertEqual(
+                    connection.request.call_args.args[:2], ("GET", "/metrics")
+                )
             test.assertEqual(
                 connection.request.call_args.args[3]["Authorization"],
                 "Bearer metrics-fixture",
@@ -1618,6 +1670,11 @@ def main():
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--self-test", action="store_true", help="offline fixtures")
     mode.add_argument(
+        "--check",
+        action="store_true",
+        help="check full-run prerequisites via GPU telemetry and GET /metrics only",
+    )
+    mode.add_argument(
         "--validate", type=Path, metavar="DIRECTORY", help="offline full gate"
     )
     mode.add_argument(
@@ -1631,6 +1688,27 @@ def main():
         "--gpu-pid", type=int, help="expected inference PID on the host"
     )
     args = parser.parse_args()
+    if args.check:
+        if args.output or args.smoke or (args.gpu_pid is not None and args.gpu_pid < 1):
+            parser.error("--check accepts only an optional positive --gpu-pid")
+        try:
+            probe = Server(args.gpu_pid).probe()
+            readings = Resources()
+            readings.add(probe)
+            require(not readings.missing, "missing GPU telemetry")
+        except LIVE_ERRORS as exc:
+            sys.exit(f"preflight failed: {diagnostic(exc)}")
+        print(
+            canonical(
+                {
+                    "status": "preflight_only",
+                    "gpu_pid": probe["pid"],
+                    "sessions": probe["stats"]["sessions"],
+                    "context": probe["stats"]["context"],
+                }
+            )
+        )
+        return 0
     if args.duration is None:
         if args.output or args.smoke or args.gpu_pid is not None:
             parser.error("live options require --duration")

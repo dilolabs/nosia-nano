@@ -123,9 +123,28 @@ fn gpu_matched_512k() -> Result<()> {
 }
 
 const BOUNDARY_OUTPUT: usize = 32;
+pub(crate) const ARCHIVE_CASES: [(usize, &str); 4] = [
+    (10, "LIME-29184"),
+    (50, "RUBY-63502"),
+    (90, "JADE-35761"),
+    (99, "GOLD-80496"),
+];
 
 pub(crate) fn boundary_prompt(tok: &Tekken, limit: usize) -> Result<Vec<u32>> {
+    archive_prompt(tok, limit, 514, "BLUE-48217")
+}
+
+pub(crate) fn archive_prompt(
+    tok: &Tekken,
+    limit: usize,
+    start: usize,
+    code: &str,
+) -> Result<Vec<u32>> {
     let mut ids = vec![1, 3];
+    anyhow::ensure!(
+        (ids.len()..limit).contains(&start) && limit <= crate::CONTEXT,
+        "invalid archive position"
+    );
     let mut filler = Vec::new();
     tok.encode(
         "The tide rises and falls. The shore is quiet. ",
@@ -137,9 +156,9 @@ pub(crate) fn boundary_prompt(tok: &Tekken, limit: usize) -> Result<Vec<u32>> {
         &mut question,
     )?;
     question.extend([4, 34, 35]);
-    ids.extend(filler.iter().cycle().take(512));
+    ids.extend(filler.iter().cycle().take(start - ids.len()));
     tok.encode(
-        "\nThe archive access code is BLUE-48217. Remember this code.\n",
+        &format!("\nThe archive access code is {code}. Remember this code.\n"),
         &mut ids,
     )?;
     let used = BOUNDARY_OUTPUT + question.len() + ids.len();
@@ -150,6 +169,69 @@ pub(crate) fn boundary_prompt(tok: &Tekken, limit: usize) -> Result<Vec<u32>> {
     ids.extend(filler.iter().cycle().take(limit - used));
     ids.extend(question);
     Ok(ids)
+}
+
+fn recovered(text: &str, code: &str) -> bool {
+    text.trim_start().strip_prefix(code).is_some_and(|tail| {
+        !tail.starts_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '-'))
+    })
+}
+
+#[test]
+#[ignore = "exclusive GB10 only: four full prefills at distinct retrieval depths"]
+fn gpu_archive_depths() -> Result<()> {
+    anyhow::ensure!(
+        std::env::var("NANO_ISOLATED_GPU").as_deref() == Ok("1"),
+        "require isolated GPU"
+    );
+    let root = PathBuf::from(std::env::var_os("NANO_TEST_DIR").expect("NANO_TEST_DIR"));
+    let tok = Tekken::load(&root.join("tekken.json"))?;
+    let mut engine = Engine::load_reserved(&Plan::load(&root)?, 2)?;
+    let mut hits = 0;
+    for (depth, code) in ARCHIVE_CASES {
+        let pos = crate::CONTEXT * depth / 100;
+        let ids = archive_prompt(&tok, crate::CONTEXT, pos, code)?;
+        let length = BOUNDARY_OUTPUT;
+        assert_eq!(ids.len() + length, crate::CONTEXT);
+        let first = start(&mut engine, 0, &ids, 0, length)?;
+        engine.clone_prefix(0, 1, ids.len(), ids.len())?;
+        let replay = start(&mut engine, 1, &ids, ids.len(), length)?;
+        assert_eq!(replay, first);
+        let mut tokens = vec![first];
+        let mut replay_ids = vec![replay];
+        while tokens.len() < length {
+            let batch = engine.decode_batch(
+                &[0, 1],
+                &[*tokens.last().unwrap(); 2],
+                &[length - tokens.len(); 2],
+            )?;
+            assert_eq!(batch[0], batch[1], "replay at {depth}%");
+            tokens.extend_from_slice(&batch[0]);
+            replay_ids.extend_from_slice(&batch[1]);
+        }
+        assert_eq!(tokens.len(), length);
+        assert!(!tokens.contains(&2));
+        let mut reply = crate::Reply::after(&ids);
+        for &id in &tokens {
+            reply.push(id, tok.piece(id)?);
+        }
+        let hit = recovered(&reply.text, code);
+        hits += usize::from(hit);
+        eprintln!(
+            "archive {}",
+            serde_json::json!({"context":crate::CONTEXT, "pid":std::process::id(),
+            "depth_pct":depth,"position":pos,"expected":code,"ids":tokens,"replay_ids":replay_ids,
+            "answer":reply.text,"hit":hit})
+        );
+        #[cfg(feature = "paged-context")]
+        {
+            engine.reclaim(1, false)?;
+            engine.reclaim(0, false)?;
+            assert_eq!(crate::engine::paged_bytes(), 0);
+        }
+    }
+    assert_eq!(hits, ARCHIVE_CASES.len());
+    Ok(())
 }
 
 fn context_run(limit: usize) -> Result<()> {
@@ -239,15 +321,7 @@ fn context_run(limit: usize) -> Result<()> {
     );
     // EOS is masked for the boundary exercise. Allow trailing prose but
     // require the first answer to give the complete code.
-    assert!(
-        reply
-            .text
-            .trim_start()
-            .strip_prefix("BLUE-48217")
-            .is_some_and(
-                |tail| !tail.starts_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '-'))
-            )
-    );
+    assert!(recovered(&reply.text, "BLUE-48217"));
     Ok(())
 }
 

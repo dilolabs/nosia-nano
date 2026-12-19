@@ -14,9 +14,11 @@ candidate (`dbacc635d1ef210b4ec00511c3054a0740fff17b`) expose six switches.
 The pipeline builds (`0159ac4` and `23f755f`) also report sparse draft,
 GB10 kernels, shared INT4 and the GB10 pipeline. The projected build
 (`7c0dcb8`) adds GB10 fusion and grouped projections. The grouped prefill
-build (`7f34d08`) adds `nosia_gb10_first_pair_enabled`. Current builds also
-report `nosia_gb10_decode_attention_enabled`, for a total of fourteen binary
-switches. Partial sets are rejected, including a newer field without the
+build (`7f34d08`) adds `nosia_gb10_first_pair_enabled`. The final 8.0 build
+also reports `nosia_gb10_decode_attention_enabled`. Version 9.0 requires
+`nosia_split_mtp_enabled` and `nosia_prefix_tail_enabled` for a total of
+sixteen binary switches. The tail policy requires six snapshots. Partial
+sets are rejected, including a newer field without the
 preceding group. The source checkout must still match the prepared commit,
 including for offline validation.
 

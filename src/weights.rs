@@ -61,6 +61,7 @@ pub struct Layer {
 
 #[derive(Default)]
 pub struct Plan {
+    pub dir: std::path::PathBuf,
     shards: Vec<Shard>,
     copies: Vec<CopyRange>,
     pub bytes: u64,
@@ -79,7 +80,7 @@ struct Builder {
 }
 
 impl Plan {
-    pub fn load(dir: &Path) -> Result<Self> {
+    fn headers(dir: &Path) -> Result<Builder> {
         let p: Value = serde_json::from_reader(File::open(dir.join("params.json"))?)?;
         ensure!(
             p["max_position_embeddings"]
@@ -133,7 +134,10 @@ impl Plan {
             "expected Nano MTP head"
         );
         let mut b = Builder {
-            plan: Plan::default(),
+            plan: Plan {
+                dir: dir.to_owned(),
+                ..Default::default()
+            },
             tensors: HashMap::new(),
         };
         for i in 0..4 {
@@ -164,6 +168,69 @@ impl Plan {
                 length: length - n - 8,
             });
         }
+        Ok(b)
+    }
+
+    // The language model and visual encoder have separate allocations. Reopen
+    // the read-only checkpoint only on first use; no vision cost at startup.
+    pub fn vision(dir: &Path) -> Result<(Self, [u64; 276])> {
+        let p: Value = serde_json::from_reader(File::open(dir.join("params.json"))?)?;
+        let cfg = &p["vision_encoder"];
+        ensure!(
+            cfg["mm_projector_id"] == "patch_merge"
+                && cfg["num_hidden_layers"] == 30
+                && cfg["hidden_size"] == 2048
+                && cfg["intermediate_size"] == 6144
+                && cfg["num_attention_heads"] == 16
+                && cfg["patch_size"] == 14
+                && cfg["spatial_merge_size"] == 2
+                && cfg["max_image_size"] == 1540
+                && cfg["num_channels"] == 3
+                && cfg["image_token_id"] == 10
+                && cfg["image_break_token_id"] == 12
+                && cfg["image_end_token_id"] == 13
+                && cfg["rope_theta"] == 10000.0
+                && cfg["add_pre_mm_projector_layer_norm"] == true
+                && cfg["adapter_bias"] == false
+                && cfg["projector_gelu_tanh_approximate"] == true,
+            "unsupported vision encoder"
+        );
+        let mut b = Self::headers(dir)?;
+        let mut offsets = [0; 276];
+        offsets[0] = b.add(
+            "vision_encoder.patch_conv.weight",
+            "BF16",
+            &[2048, 3, 14, 14],
+        )?;
+        offsets[1] = b.add("vision_encoder.ln_pre.weight", "BF16", &[2048])?;
+        for i in 0..30 {
+            let prefix = format!("vision_encoder.transformer.layers.{i}.");
+            let mut add =
+                |name: &str, dims: &[u64]| b.add(&format!("{prefix}{name}.weight"), "BF16", dims);
+            let layer = &mut offsets[2 + i * 9..][..9];
+            layer[0] = add("attention_norm", &[2048])?;
+            for (j, key) in ["wq", "wk", "wv", "wo"].iter().enumerate() {
+                layer[1 + j] = add(&format!("attention.{key}"), &[2048, 2048])?;
+            }
+            layer[5] = add("ffn_norm", &[2048])?;
+            layer[6] = add("feed_forward.w1", &[6144, 2048])?;
+            layer[7] = add("feed_forward.w2", &[2048, 6144])?;
+            layer[8] = add("feed_forward.w3", &[6144, 2048])?;
+        }
+        offsets[272] = b.add("pre_mm_projector_norm.weight", "BF16", &[2048])?;
+        offsets[273] = b.add("patch_merger.merging_layer.weight", "BF16", &[2048, 8192])?;
+        offsets[274] = b.add("vision_language_adapter.w_in.weight", "BF16", &[3072, 2048])?;
+        offsets[275] = b.add(
+            "vision_language_adapter.w_out.weight",
+            "BF16",
+            &[3072, 3072],
+        )?;
+        b.plan.copies.sort_unstable_by_key(|r| (r.shard, r.src));
+        Ok((b.plan, offsets))
+    }
+
+    pub fn load(dir: &Path) -> Result<Self> {
+        let mut b = Self::headers(dir)?;
         b.plan.model = [
             b.add("tok_embeddings.weight", "BF16", &[262144, 3072])?,
             b.add("wide_residual_readout.read_logit", "BF16", &[3])?,
@@ -381,6 +448,14 @@ mod tests {
             return Ok(());
         };
         let plan = Plan::load(std::path::Path::new(&dir))?;
+        let (vision, offsets) = Plan::vision(&plan.dir)?;
+        assert_eq!(vision.bytes, 3_339_231_232);
+        assert_eq!(offsets.len(), 276);
+        assert_eq!(vision.copies.len(), 276);
+        assert_eq!(offsets[0], 0);
+        assert!(offsets.windows(2).all(|p| p[1] > p[0] && p[1] % 128 == 0));
+        assert_eq!(offsets[275] + 3072 * 3072 * 2, vision.bytes);
+        assert!(plan.copies.iter().all(|r| r.dst + r.size <= plan.bytes));
         assert_eq!(plan.layers.len(), 74);
         assert_eq!(plan.layers[72].kind, b'*' as u32);
         assert_eq!(plan.layers[73].kind, b'E' as u32);

@@ -34,7 +34,7 @@ def main(port, key):
         }
         total = 0
         for api in tasks.ROUTES:
-            for task in tasks.TASKS:
+            for task in tasks.EXTENDED_TASKS:
                 row = tasks.evaluate(api, task, case, send)
                 test.assertTrue(row["success"], (api, task, row["failure"]))
                 turns = row["requests"]
@@ -44,7 +44,7 @@ def main(port, key):
                     test.assertNotIn("result", turns[0])
                     test.assertEqual(turns[0]["usage"]["output_tokens"], 8)
                     test.assertEqual(turns[1]["result"]["sku"], case["sku"])
-        test.assertEqual(total, 16)
+        test.assertEqual(total, 26)
         client = endurance.Server(71, smoke=True)
         with patch.object(
             endurance, "nvidia_smi", side_effect=["71, 320\n72, 400", "45"]
@@ -74,7 +74,7 @@ def main(port, key):
                 test.assertEqual(row["prompt_tokens"], 45090)
                 test.assertEqual(row["cached_tokens"], (0, 0, 45090, 18432)[index])
         print(
-            "Fixture only: 6 tool tasks, 16 HTTP turns, 7 endurance requests and 1 metrics probe"
+            "Fixture only: 10 tool tasks, 26 HTTP turns, 7 endurance requests and 1 metrics probe"
         )
 
 

@@ -13,11 +13,11 @@ assert service["ports"][0]["host_ip"]=="127.0.0.1"
 assert service["read_only"] and service["cap_drop"]==["ALL"]
 assert len(service["volumes"])==8 and all(v["read_only"] for v in service["volumes"])
 assert service["build"]["args"]["PROFILE"]=="1m-experimental"
-assert service["image"]=="nosia-nano:8.0.0-1m-experimental"
+assert service["image"]=="nosia-nano:9.0.0-1m-experimental"
 assert service["environment"].get("NANO_SESSIONS") is None
 '
 image=$(docker compose -f compose.yaml config --images)
-[[ $(docker image inspect "$image" --format '{{index .Config.Labels "org.opencontainers.image.version"}}') == 8.0.0 ]]
+[[ $(docker image inspect "$image" --format '{{index .Config.Labels "org.opencontainers.image.version"}}') == 9.0.0 ]]
 run=(docker run --gpus all --rm --pull=never --network none --read-only --cap-drop ALL)
 while read -r _ name; do
     run+=(--mount "type=bind,src=$MODEL_DIR/$name,dst=/model/$name,readonly")

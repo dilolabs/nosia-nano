@@ -1,6 +1,6 @@
 # Nosia Nano releases
 
-## 8.1.0 — NVFP4 KV cache candidate
+## 9.0.0 — 270K and 512K candidate
 
 - Add `NANO_KV_CACHE=nvfp4` alongside the default `e4m3` cache. Pack 16-value
   sub-blocks with UE4M3 scales and E2M1 nibbles in 36 bytes, following the
@@ -34,6 +34,20 @@
   skip the single-position ragged combination in the NVFP4 decode-head test
   that the device API does not support. The paged memcheck and initcheck
   suites pass with zero errors.
+- Check a host with `./install.sh --check` and an installation with
+  `nosia-nano doctor`. Add `--profile auto` for capacity-based installation
+  and `./install.sh --update` to retain the selected model and profile.
+- Build local ARM64 images from a specific revision and use
+  `NANO_IMAGE_PREFIX` in Compose. The image workflow has read-only permissions.
+- Expose a host-only `budget` command across profiles. Test four additional
+  retrieval depths separately from the matched 512K/1M comparison.
+- Add opt-in `NANO_SPLIT_MTP=1` and `NANO_PREFIX_POLICY=tail`. The default
+  scheduling, cache policy and experimental status of 1M are unchanged.
+- Extend the local agent scenarios, compare fidelity receipts offline and
+  preflight 24-hour endurance runs before sending inference requests.
+- Require the split MTP and tail policy metrics in 9.0 benchmark receipts.
+  Verify all four archive positions, original and replayed token IDs and
+  independently decoded answers for the experimental context comparison.
 
 ## 8.0.0 — Experimental context candidate
 

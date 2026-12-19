@@ -219,6 +219,13 @@ for suffix in ("", "-sparse"):
         **VARIANTS["decode-attention"],
     }
 
+VARIANTS["split-mtp"] = {"nosia_split_mtp_enabled": 1}
+VARIANTS["throughput-split-sparse"] = {
+    **VARIANTS["throughput-attention-sparse"],
+    **VARIANTS["split-mtp"],
+}
+VARIANTS["tail"] = {"nosia_prefix_tail_enabled": 1}
+
 
 def verify_switches(version, switches, variant):
     require(variant in VARIANTS, "unknown variant")

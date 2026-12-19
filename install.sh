@@ -3,15 +3,19 @@ set -euo pipefail
 
 usage() {
     cat <<'EOF'
-Usage: ./install.sh [--prefix DIR] [--model-dir DIR] [--offline | --download] [--long-context]
+Usage: ./install.sh [--check | --update] [--prefix DIR] [--model-dir DIR]
+                    [--offline | --download] [--profile auto|270k|512k]
        ./install.sh [--prefix DIR] --uninstall
 
-Install Nosia Nano 8.0.0 for Linux ARM64 / DGX Spark GB10.
+Install Nosia Nano 9.0.0 for Linux ARM64 / DGX Spark GB10.
   --prefix DIR      Install in DIR/bin and DIR/lib (default: ~/.local)
   --model-dir DIR   Use an existing checkpoint, without modifying it
+  --check           Check requirements and local model without changing files
+  --update          Reuse the installed model and profile with this release
+  --profile NAME    270k (default), 512k (source only), or auto by free memory
   --offline         Disable model and Cargo downloads
   --download        Allow downloading missing model files without a prompt
-  --long-context    Build for 524288 tokens and 2–4 server sessions (source only)
+  --long-context    Alias for --profile 512k
   --uninstall       Remove this installation, keeping the model
   -h, --help        Show help
 EOF
@@ -21,7 +25,10 @@ need() { command -v "$1" >/dev/null || die "Missing command: $1"; }
 
 prefix=${PREFIX:-"$HOME/.local"}
 model=${MODEL_DIR:-}
-offline=0 download=0 remove=0 long_context=0
+offline=0 download=0 remove=0 update=0 check=0 profile='' sessions=''
+root=$(dirname "$(realpath "$0")")
+binary=0
+if [[ -f $root/binary.sha256 || -e $root/bin/nosia-nano ]]; then binary=1; fi
 while (( $# )); do
     case $1 in
         --prefix|--model-dir)
@@ -30,7 +37,18 @@ while (( $# )); do
             shift ;;
         --offline) offline=1 ;;
         --download) download=1 ;;
-        --long-context) long_context=1 ;;
+        --check) check=1 ;;
+        --update) update=1 ;;
+        --profile|--long-context)
+            [[ -z $profile ]] || die 'Choose one profile only'
+            if [[ $1 == --long-context ]]; then
+                profile=512k
+            else
+                case ${2:-} in
+                    auto|270k|512k) profile=$2; shift ;;
+                    *) die 'Choose --profile auto, 270k or 512k' ;;
+                esac
+            fi ;;
         --uninstall) remove=1 ;;
         --help|-h) usage; exit ;;
         *) die "Unknown option: $1 (see --help)" ;;
@@ -38,15 +56,33 @@ while (( $# )); do
     shift
 done
 (( !offline || !download )) || die '--download and --offline conflict'
+(( remove + update + check <= 1 )) || die 'Choose one of --check, --update or --uninstall'
+(( !check || !download )) || die '--check never downloads'
 prefix=$(realpath -m -- "$prefix")
 [[ $prefix != / && $prefix != *$'\n'* ]] || die 'Invalid installation prefix'
-if (( !remove )); then mkdir -p -- "$prefix"; fi
-need flock
-exec 9< "$prefix"
-flock -n 9 || die "Another installer is using $prefix"
 cli=$prefix/bin/nosia-nano
 dest=$prefix/lib/nosia-nano
 link=../lib/nosia-nano/nosia-nano
+revision=9cd610c3f4de49ebdaed5ca745acee74757713d6
+repo=mistralai/NemoChonk-Nano-95B-A7B-Preview
+cache=${XDG_CACHE_HOME:-"$HOME/.cache"}
+hf_home=${HF_HOME:-"$cache/huggingface"}
+hub=${HF_HUB_CACHE:-${HUGGINGFACE_HUB_CACHE:-"$hf_home/hub"}}
+snapshot=$hub/models--${repo/\//--}/snapshots/$revision
+local_model=$cache/nosia-nano/$revision
+complete() {
+    local name
+    while read -r _ name; do
+        [[ -s $1/$name && -f $1/$name && -r $1/$name ]] || return 1
+    done < "$root/model.sha256"
+}
+need flock
+if (( !check )); then
+    if (( !remove && !update )); then mkdir -p -- "$prefix"; fi
+    [[ -d $prefix ]] || die "No installation under $prefix"
+    exec 9< "$prefix"
+    flock -n 9 || die "Another installer is using $prefix"
+fi
 check_model_path() {
     local path managed
     path=$(realpath -m -- "$1")
@@ -65,7 +101,7 @@ if [[ -e $dest || -L $dest ]]; then
         for file in "$dest"/*; do
             [[ -f $file && ! -L $file ]] || die "Unexpected entry: $file"
             case ${file##*/} in
-                .nosia-install|engine|nosia-nano|model-dir|cuda-dir|LICENSE|NOTICE|MODEL-LICENSE.md|THIRD_PARTY_NOTICES.md|COPYRIGHT-library.html) ;;
+                .nosia-install|engine|nosia-nano|host.sh|profile|sessions|model.sha256|model-dir|cuda-dir|LICENSE|NOTICE|MODEL-LICENSE.md|THIRD_PARTY_NOTICES.md|COPYRIGHT-library.html) ;;
                 *) die "Unmanaged file: $file" ;;
             esac
         done
@@ -79,29 +115,90 @@ if (( remove )); then
     exit
 fi
 
-[[ $(uname -s) == Linux && $(uname -m) == aarch64 ]] || die 'Linux ARM64 required'
-need nvidia-smi
-gpu=$(nvidia-smi --query-gpu=name,compute_cap --format=csv,noheader) || die 'Check the NVIDIA driver'
-[[ ${gpu%%$'\n'*} == *'GB10, 12.1' ]] || die "Expected a GB10 (SM121); found: $gpu"
+if (( update )); then
+    [[ -f $dest/.nosia-install && -s $dest/model-dir ]] || die 'No managed installation to update'
+    if [[ -z $profile ]]; then
+        [[ -s $dest/profile && -s $dest/sessions ]] || die 'Legacy installation: specify --profile 270k or 512k'
+        profile=$(<"$dest/profile")
+        sessions=$(<"$dest/sessions")
+        [[ $profile == 270k || $profile == 512k ]] || die 'Invalid installed profile'
+    fi
+    if [[ -z $model ]]; then model=$(<"$dest/model-dir"); fi
+    if [[ -z ${CUDA_HOME:-} && -s $dest/cuda-dir ]]; then CUDA_HOME=$(<"$dest/cuda-dir"); fi
+fi
+# shellcheck source=scripts/host.sh
+source "$root/scripts/host.sh"
+nano_gpu
 need sha256sum
-root=$(dirname "$(realpath "$0")")
 [[ -z $model ]] || model=$(realpath -e -- "$model") || die 'Model directory not found'
+profile=${profile:-270k}
+if [[ $profile == auto ]]; then
+    available=$(nano_memory)
+    selected=$(nano_auto "$available" "$binary" "${NANO_SESSIONS:-}")
+    read -r profile sessions <<< "$selected"
+fi
+if [[ $profile == 512k ]]; then
+    (( !binary )) || die '512k requires a source archive or Git checkout'
+    sessions=${sessions:-4}
+else
+    sessions=${sessions:-8}
+fi
+nano_required "$profile" "$sessions" >/dev/null
+echo "Selected: $profile x $sessions"
 export CUDA_HOME=${CUDA_HOME:-/usr/local/cuda}
 CUDA_HOME=$(realpath -m -- "$CUDA_HOME")
 if [[ -d $CUDA_HOME/lib64 ]]; then
     export LD_LIBRARY_PATH="$CUDA_HOME/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 fi
-if [[ -f $root/binary.sha256 || -e $root/bin/nosia-nano ]]; then
-    (( !long_context )) || die '--long-context requires a source archive or Git checkout'
+if (( binary )); then
     (cd "$root" && sha256sum --strict -c binary.sha256) || die 'Binary checksum failed'
     engine=$root/bin/nosia-nano
 else
     need cargo
+    need rustc
     need g++
     [[ -x $CUDA_HOME/bin/nvcc ]] || die 'CUDA Toolkit 13 required. Set CUDA_HOME.'
+fi
+if (( check )); then
+    status=0
+    if (( binary )); then
+        nano_libraries "$engine" || status=1
+    else
+        export RUSTUP_AUTO_INSTALL=0
+        for tool in rustc cargo; do
+            version=$(cd "$root" && "$tool" --version) || die "No local $tool toolchain"
+            [[ $version =~ ^[^[:space:]]+[[:space:]]([0-9]+)\.([0-9]+)\. ]] ||
+                die "Cannot determine version: $version"
+            (( BASH_REMATCH[1] > 1 || (BASH_REMATCH[1] == 1 && BASH_REMATCH[2] >= 88) )) ||
+                die "Rust 1.88+ required; found $version"
+            echo "$version"
+        done
+        "$CUDA_HOME/bin/nvcc" --version | grep 'release 13\.' || die 'CUDA Toolkit 13 required'
+        for file in include/{cuda_runtime,cuda_fp4,cublas_v2,cublasLt,curand_kernel}.h \
+                    lib64/lib{cudart,cublas,cublasLt}.so; do
+            [[ -r $CUDA_HOME/$file ]] || die "Missing $file. Check CUDA_HOME and CUDA 13 development packages."
+        done
+        for file in cub/{block/block_{scan,reduce,radix_sort},device/device_radix_sort}.cuh; do
+            [[ -r $CUDA_HOME/include/cccl/$file || -r $CUDA_HOME/include/$file ]] ||
+                die "Missing $file. Install CUDA 13 CCCL headers."
+        done
+    fi
+    if [[ -z $model ]]; then
+        if complete "$snapshot"; then model=$snapshot; else model=$local_model; fi
+    fi
+    if complete "$model"; then
+        echo "Checkpoint: seven local files found (hashes checked during installation)."
+    else
+        echo 'Checkpoint missing or incomplete. Use --model-dir DIR or install with --download.' >&2
+        status=1
+    fi
+    nano_capacity "$profile" "${NANO_SESSIONS:-$sessions}" || status=1
+    exit "$status"
+fi
+if (( !binary )); then
     target=$root/target
     flags=(--locked --release)
-    if (( long_context )); then
+    if [[ $profile == 512k ]]; then
         flags+=(--features=long-context)
         target=$root/target/long
     fi
@@ -113,24 +210,8 @@ else
     (cd "$root" && cargo build "${flags[@]}" --target-dir "$target")
     engine=$target/release/nosia-nano
 fi
-if ! libs=$(LC_ALL=C ldd "$engine" 2>&1) || [[ $libs == *"not found"* ]]; then
-    die "Cannot load engine. Check glibc, CUDA 13 runtime and cuBLAS: $libs"
-fi
+nano_libraries "$engine"
 
-revision=9cd610c3f4de49ebdaed5ca745acee74757713d6
-repo=mistralai/NemoChonk-Nano-95B-A7B-Preview
-cache=${XDG_CACHE_HOME:-"$HOME/.cache"}
-hf_home=${HF_HOME:-"$cache/huggingface"}
-hub=${HF_HUB_CACHE:-${HUGGINGFACE_HUB_CACHE:-"$hf_home/hub"}}
-snapshot=$hub/models--${repo/\//--}/snapshots/$revision
-local_model=$cache/nosia-nano/$revision
-
-complete() {
-    local name
-    while read -r _ name; do
-        [[ -s $1/$name ]] || return 1
-    done < "$root/model.sha256"
-}
 fetch_model() {
     local hash name part
     if (( offline )) || [[ ${HF_HUB_OFFLINE:-0} == 1 ]]; then
@@ -200,6 +281,9 @@ trap cleanup EXIT
 mkdir "$stage/new"
 install -m 755 "$engine" "$stage/new/engine"
 install -m 755 "$root/scripts/nosia-nano" "$stage/new/nosia-nano"
+install -m 644 "$root/scripts/host.sh" "$root/model.sha256" "$stage/new/"
+printf '%s\n' "$profile" > "$stage/new/profile"
+printf '%s\n' "$sessions" > "$stage/new/sessions"
 install -m 644 "$root"/{LICENSE,NOTICE,THIRD_PARTY_NOTICES.md,MODEL-LICENSE.md} "$stage/new/"
 if [[ -f $root/COPYRIGHT-library.html ]]; then
     install -m 644 "$root/COPYRIGHT-library.html" "$stage/new/"
@@ -212,4 +296,5 @@ if [[ -d $dest ]]; then mv -T "$dest" "$stage/old"; fi
 mv -T "$stage/new" "$dest"
 if [[ ! -L $cli ]]; then ln -s -- "$link" "$cli"; fi
 echo "Installed $cli"
+printf 'Check: %q doctor\n' "$cli"
 printf 'Run: %q serve\n' "$cli"

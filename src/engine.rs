@@ -97,6 +97,7 @@ unsafe extern "C" {
         context: usize,
         reserved: usize,
         banks: i32,
+        tail: bool,
         fast_top_k: bool,
         fused_prefill: bool,
         native_expert: bool,
@@ -130,7 +131,6 @@ unsafe extern "C" {
     fn nc_snapshot_bytes() -> usize;
     #[cfg(feature = "paged-context")]
     fn nc_paged_bytes() -> usize;
-    #[cfg(feature = "paged-context")]
     fn nc_memory_budget(
         bytes: u64,
         layers: *const Layer,
@@ -193,6 +193,9 @@ unsafe extern "C" {
         top_k: i32,
         top_p: f64,
         stop: usize,
+        positions: *const u32,
+        visual: *const u16,
+        count: usize,
     ) -> *const c_char;
     fn nc_clone_prefix(
         handle: *mut c_void,
@@ -209,7 +212,13 @@ unsafe extern "C" {
         count: usize,
     ) -> *const c_char;
     #[cfg(test)]
-    fn nc_plan_checkpoints(lengths: *mut usize, count: usize, start: usize, n: usize) -> bool;
+    fn nc_plan_checkpoints(
+        lengths: *mut usize,
+        count: usize,
+        start: usize,
+        n: usize,
+        tail: bool,
+    ) -> bool;
     fn nc_decode(
         handle: *mut c_void,
         size: usize,
@@ -282,7 +291,7 @@ impl Mode {
     }
 }
 
-fn check(error: *const c_char) -> Result<()> {
+pub(crate) fn check(error: *const c_char) -> Result<()> {
     if !error.is_null() {
         // All errors are static C strings from CUDA or the native backend.
         bail!(
@@ -293,7 +302,7 @@ fn check(error: *const c_char) -> Result<()> {
     Ok(())
 }
 
-pub struct Engine(*mut c_void, bool);
+pub struct Engine(*mut c_void, bool, crate::vision::Encoder);
 
 pub fn snapshot_bytes() -> usize {
     // Size of the CUDA struct including any padding in this build.
@@ -312,7 +321,6 @@ pub(crate) const fn kv_cache_bytes(tokens: usize, kv_nvfp4: bool) -> usize {
     tokens * kv_cache_bytes_per_token(kv_nvfp4)
 }
 
-#[cfg(feature = "paged-context")]
 #[repr(C)]
 #[derive(Default, Serialize)]
 pub struct MemoryBudget {
@@ -323,7 +331,6 @@ pub struct MemoryBudget {
     pub required_bytes: u64,
 }
 
-#[cfg(feature = "paged-context")]
 pub fn memory_budget(plan: &Plan, sessions: usize) -> Result<MemoryBudget> {
     ensure!(
         plan.layers.len() == 74 && size_of::<Layer>() == 168,
@@ -351,8 +358,13 @@ pub fn paged_bytes() -> usize {
 
 #[cfg(test)]
 pub(crate) fn plan_checkpoints(lengths: &mut Checkpoints, start: usize, n: usize) {
+    plan_prefix(lengths, start, n, false);
+}
+
+#[cfg(test)]
+pub(crate) fn plan_prefix(lengths: &mut Checkpoints, start: usize, n: usize, tail: bool) {
     // Same host-only policy as nc_part, without creating a GPU context.
-    assert!(unsafe { nc_plan_checkpoints(lengths.as_mut_ptr(), lengths.len(), start, n) });
+    assert!(unsafe { nc_plan_checkpoints(lengths.as_mut_ptr(), lengths.len(), start, n, tail) });
 }
 
 impl Drop for Engine {
@@ -410,7 +422,7 @@ impl Engine {
 
     #[cfg(test)]
     pub fn sampler_fixture() -> Result<Self> {
-        let mut engine = Self(ptr::null_mut(), false);
+        let mut engine = Self(ptr::null_mut(), false, Default::default());
         engine.prefer_token(2)?;
         Ok(engine)
     }
@@ -497,7 +509,11 @@ impl Engine {
             plan.layers.len() == 74 && size_of::<Layer>() == 168,
             "invalid GPU descriptors"
         );
-        let mut engine = Self(ptr::null_mut(), crate::tuning().partial);
+        let mut engine = Self(
+            ptr::null_mut(),
+            crate::tuning().partial,
+            crate::vision::Encoder::new(plan.dir.clone()),
+        );
         // nc_open copies the host descriptors. nc_copy consumes the borrowed
         // staging buffer synchronously, including on the last chunk.
         unsafe {
@@ -509,6 +525,7 @@ impl Engine {
                 crate::CONTEXT,
                 reserved,
                 crate::tuning().banks() as i32,
+                crate::tuning().prefix == crate::PrefixPolicy::Tail,
                 crate::tuning().fast_top_k,
                 crate::tuning().fused_prefill,
                 crate::tuning().native_expert,
@@ -572,6 +589,11 @@ impl Engine {
         self.prefill_segment(slot, ids, decoding, start..end, resume, scores)
     }
 
+    pub(crate) fn encoder(&mut self) -> &mut crate::vision::Encoder {
+        &mut self.2
+    }
+
+    #[cfg(test)]
     pub(crate) fn prefill_segment(
         &mut self,
         slot: usize,
@@ -581,7 +603,24 @@ impl Engine {
         resume: bool,
         scores: &mut [f32],
     ) -> Result<Option<u32>> {
+        self.prefill_input(slot, (ids, None), decoding, segment, resume, scores)
+    }
+
+    pub(crate) fn prefill_input(
+        &mut self,
+        slot: usize,
+        (ids, visual): (&[u32], Option<&crate::vision::Projected>),
+        decoding: Decoding,
+        segment: std::ops::Range<usize>,
+        resume: bool,
+        scores: &mut [f32],
+    ) -> Result<Option<u32>> {
         ensure!(slot < SLOTS, "invalid GPU slot");
+        ensure!(
+            segment.start <= segment.end && segment.end <= ids.len(),
+            "invalid segment"
+        );
+        let (positions, rows) = visual.map(|p| p.block(segment.clone())).unwrap_or_default();
         ensure!(
             scores.is_empty() || scores.len() == ids.len(),
             "invalid score buffer"
@@ -609,6 +648,9 @@ impl Engine {
                 decoding.top_k,
                 decoding.top_p,
                 segment.end,
+                positions.as_ptr(),
+                rows.as_ptr(),
+                positions.len(),
             ))?;
         }
         Ok((result >= 0).then_some(result as u32))

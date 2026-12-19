@@ -24,6 +24,7 @@
 #include "gate_packing.cuh"
 #include "route_tiles.cuh"
 #include "latent.cuh"
+#include "vision.cuh"
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -48,7 +49,7 @@ constexpr int SPARSE_DRAFT_GRAPH = GRAPHS; // captured on demand, staged pairs o
 // The strongest requirement in a batch wins. A single filtered row with
 // k > 64 needs the full sort even if all other rows can take the shortcut.
 enum class Filter { Off, Partial, Full };
-constexpr int GRAPH_SETS = 6; // dense/sparse attention × three filter paths
+constexpr int GRAPH_SETS = 9; // dense, compact sparse, full sparse × three filter paths
 static Filter filter_kind(sampling::Options opt, bool partial) {
     if (!opt.filtered())
         return Filter::Off;
@@ -330,6 +331,7 @@ struct Engine {
     cudaGraphExec_t multi[GRAPH_SETS][2 * SLOTS + 1]{};
     size_t pending = 0, pending_slots[SLOTS / 2]{};
     int pair_limit = 4;
+    bool tail_checkpoints = false;
     bool dense_only = false, fast_top_k = false, fused_prefill = false;
     bool native_expert = false;
     bool gb10_kernels = false;
@@ -342,7 +344,10 @@ struct Engine {
     int group_trial = 0;
     Filter filter = Filter::Off;
     cudaError_t sampling_error = cudaSuccess;
-    int graph_set() const { return int(dense_only) + 2 * int(filter); }
+    int key_limit = CONTEXT;
+    int graph_set() const {
+        return (dense_only ? 0 : key_limit == dsa::compact ? 1 : 2) + 3 * int(filter);
+    }
     void *scratch = nullptr;
     GdpStream gdp;
     cublasHandle_t handle = nullptr;
@@ -361,7 +366,7 @@ struct Engine {
     Layer layer[74];
     uint64_t top[9];
     int position = 0;
-    void bind(Session &seq, bool short_prefix = false) {
+    void bind(Session &seq, int limit = CONTEXT) {
 #ifdef NANO_PAGED_CONTEXT
         bound = &seq;
 #endif
@@ -370,7 +375,8 @@ struct Engine {
         keys = seq.keys();
         capacity = seq.capacity;
         position = seq.pos;
-        dense_only = short_prefix;
+        key_limit = limit;
+        dense_only = limit == WINDOW;
         filter = seq.filter;
         graph = seq.graphs[graph_set()];
     }
@@ -550,7 +556,7 @@ struct Engine {
                 return;
             index_fp8<<<4 * n, 128>>>(dsa->query, dsa->query, 0, nullptr);
             select_dsa(dsa->query, key_bank, dsa->weights, dsa->selected, scratch, n,
-                       position + skip, index, lanes, slot, pipeline, nvfp4);
+                       position + skip, index, lanes, slot, pipeline, nvfp4, key_limit);
             return;
         } else {
             // These scratch rows are dead at attention entry. The main
@@ -571,7 +577,7 @@ struct Engine {
             index_fp8<<<4 * n, 128>>>(r->mixed, dsa->query, 0, nullptr);
         }
         select_dsa(dsa->query, key_bank, dsa->weights, dsa->selected, scratch, n, position, index,
-                   lanes, slot, false, nvfp4);
+                   lanes, slot, false, nvfp4, key_limit);
     }
 
     cublasStatus_t score_rows(const BF *streams, const uint32_t *next, int count) {
@@ -593,11 +599,16 @@ struct Engine {
     // fusion and K/V projections, not the query, experts or output logits.
     template <int Batch, int Capacity>
     cublasStatus_t draft_cache(Rows<Capacity> *r, const uint32_t *ids, const float *hidden, int n,
-                               const int *index, bool query = false, const Lane *lanes = nullptr) {
+                               const int *index, bool query = false, const Lane *lanes = nullptr,
+                               const BF *const *images = nullptr) {
         auto *w = layer[72].w;
         Gemm gemm{handle, prompt, n};
-        join_draft<<<2 * n, 256>>>(weight(top[0]), ids, hidden, weight(top[4]), weight(top[5]),
-                                   r->ff);
+        if (images)
+            join_draft<true><<<2 * n, 256>>>(weight(top[0]), ids, hidden, weight(top[4]),
+                                             weight(top[5]), r->ff, images);
+        else
+            join_draft<<<2 * n, 256>>>(weight(top[0]), ids, hidden, weight(top[4]), weight(top[5]),
+                                       r->ff);
         if constexpr (Capacity == CHUNK) {
             dynamic_mx<<<2 * n * D / 128, 128>>>(r->ff);
             gemm.input(r->ff, 2 * D);
@@ -837,7 +848,7 @@ struct Engine {
 
     template <int Batch = 1, bool Multi = false, int Span = 1, int Capacity>
     cublasStatus_t forward(Rows<Capacity> *r, int n, const uint32_t *ids, bool compressed,
-                           bool predict, Snapshot *mid = nullptr) {
+                           bool predict, Snapshot *mid = nullptr, const BF *const *images = nullptr) {
         constexpr bool block = Capacity == CHUNK;
         const Lane *lanes = Multi ? s->step.lanes : nullptr;
         static_assert(block || Capacity >= Batch);
@@ -845,7 +856,10 @@ struct Engine {
         const bool fast = block && (mode == Fp4 || mode == Fp4q8);
         const bool fuse = fast && fused_prefill;
         gemm.lt = lt;
-        embed<<<dim3(D / 256, n), 256>>>(weight(top[0]), r->streams, ids);
+        if (images)
+            embed<true><<<dim3(D / 256, n), 256>>>(weight(top[0]), r->streams, ids, images);
+        else
+            embed<<<dim3(D / 256, n), 256>>>(weight(top[0]), r->streams, ids);
         for (int i = 0; i < 72; i++) {
             const auto &l = layer[i];
             const auto *w = l.w;
@@ -1156,12 +1170,12 @@ static MemoryBudget memory_budget(size_t bytes, size_t extra, size_t fp4, size_t
     return {fixed, session, cache, margin, fixed + session + cache + margin};
 }
 
-#ifdef NANO_PAGED_CONTEXT
 // Host-only estimate from validated tensor metadata. Neither sizing pass
 // launches a kernel before the corresponding destination has been allocated.
 extern "C" const char *nc_memory_budget(size_t bytes, const Layer *layers, size_t sessions, int banks,
                                         bool use_nvfp4, MemoryBudget *out) {
-    if (!sessions || sessions > MAX_SESSIONS || (banks != 2 && banks != SNAPSHOTS))
+    constexpr size_t server_limit = CONTEXT == 524288 ? 4 : MAX_SESSIONS;
+    if (!sessions || sessions > server_limit || (banks != 2 && banks != SNAPSHOTS))
         return "invalid cache configuration";
     Engine sizes{};
     std::memcpy(sizes.layer, layers, sizeof(sizes.layer));
@@ -1169,6 +1183,7 @@ extern "C" const char *nc_memory_budget(size_t bytes, const Layer *layers, size_
     return nullptr;
 }
 
+#ifdef NANO_PAGED_CONTEXT
 static const char *init_pages(Session &seq, bool use_nvfp4 = false) {
     if (auto *error = seq.pages.open(use_nvfp4))
         return error;
@@ -1200,11 +1215,11 @@ extern "C" const char *nc_reclaim(Engine *e, size_t slot, bool cached) {
 #endif
 extern "C" const char *nc_open(Engine **handle, size_t bytes, const Layer *layers,
                                const uint64_t *top, size_t context, size_t reserved, int banks,
-                               bool fast_top_k, bool fused_prefill, bool native_expert,
+                               bool tail_checkpoints, bool fast_top_k, bool fused_prefill, bool native_expert,
                                bool gb10_kernels, bool shared_int4, bool pipeline, bool gb10_fusion,
                                bool gb10_projections, bool gb10_decode_attention, bool use_nvfp4) {
     if (context != CONTEXT || !reserved || reserved > MAX_SESSIONS ||
-        (banks != 2 && banks != SNAPSHOTS))
+        (banks != 2 && banks != SNAPSHOTS) || (tail_checkpoints && banks != SNAPSHOTS))
         return "invalid cache configuration";
     cudaDeviceProp prop{};
     TRY(cudaGetDeviceProperties(&prop, 0));
@@ -1216,6 +1231,7 @@ extern "C" const char *nc_open(Engine **handle, size_t bytes, const Layer *layer
     if (!e)
         return "cannot allocate engine";
     e->bytes = bytes;
+    e->tail_checkpoints = tail_checkpoints;
 #ifdef NANO_PAGED_CONTEXT
     e->session_limit = reserved;
 #endif
@@ -1717,7 +1733,8 @@ static int replacement_bank(const size_t *lengths, size_t end) {
 // This host-only planner is also used by the scheduler's model-free tests.
 // Retain actual banks from the verified prefix; never invent snapshots for
 // windows skipped by a previous prefill or a resume.
-static bool plan_checkpoints(size_t *lengths, size_t count, size_t start, size_t n, int banks) {
+static bool plan_checkpoints(size_t *lengths, size_t count, size_t start, size_t n, int banks,
+                             bool tail = false) {
     if (count != SNAPSHOTS || !n || start > n || n > INT32_MAX ||
         (start != n && start % WINDOW))
         return false;
@@ -1732,6 +1749,19 @@ static bool plan_checkpoints(size_t *lengths, size_t count, size_t start, size_t
         return true;
     }
     bool keep_all = aligned <= WINDOW + (SNAPSHOTS - 2) * CHUNK;
+    if (tail && !keep_all) {
+        // Bias the same four intermediate banks towards edits near the end.
+        // A 4096-row pass already supports saving its middle 2048-row state.
+        // On resume only schedule positions the remaining passes will visit.
+        for (size_t d : {2, 4, 8, 16}) {
+            size_t end = (aligned / WINDOW * (d - 1) / d) * WINDOW;
+            if (end > start)
+                lengths[replacement_bank(lengths, end)] = end;
+        }
+        if (aligned > start)
+            lengths[replacement_bank(lengths, aligned)] = aligned;
+        return true;
+    }
     for (size_t pos = start; pos < aligned;) {
         size_t end = pos + prefill_span(int(pos), int(n - pos));
         // For long prompts, keep the first chunk end crossing each fifth.
@@ -1741,8 +1771,8 @@ static bool plan_checkpoints(size_t *lengths, size_t count, size_t start, size_t
     }
     return true;
 }
-extern "C" bool nc_plan_checkpoints(size_t *lengths, size_t count, size_t start, size_t n) {
-    return plan_checkpoints(lengths, count, start, n, SNAPSHOTS);
+extern "C" bool nc_plan_checkpoints(size_t *lengths, size_t count, size_t start, size_t n, bool tail) {
+    return plan_checkpoints(lengths, count, start, n, SNAPSHOTS, tail);
 }
 
 extern "C" const char *nc_checkpoints(Engine *e, size_t slot, size_t *lengths, size_t count) {
@@ -1884,12 +1914,12 @@ static const char *snapshot(Session &seq, int length, bool restore, bool with_lo
 
 static const char *prefill_rows(Engine *e, const uint32_t *block, int rows, bool final,
                                 bool speculative, float *logprobs, bool checkpoint,
-                                Snapshot *mid = nullptr) {
+                                Snapshot *mid = nullptr, const BF *const *images = nullptr) {
     if (e->position)
         TRY(cudaMemcpyAsync(e->s->history + TAP_BANK, e->s->history, TAP_BANK * sizeof(float),
                             cudaMemcpyDeviceToDevice, cudaStreamPerThread));
     auto *r = &e->prompt->rows;
-    auto status = e->forward(r, rows, block, false, final, mid);
+    auto status = e->forward(r, rows, block, false, final, mid, images);
     if (status != CUBLAS_STATUS_SUCCESS)
         return cublasGetStatusString(status);
     int pairs = rows - int(final);
@@ -1909,7 +1939,8 @@ static const char *prefill_rows(Engine *e, const uint32_t *block, int rows, bool
         if (!final && checkpoint)
             TRY(cudaMemcpyAsync(e->s->last, r->extra + (pairs - 1) * D, D * sizeof(float),
                                 cudaMemcpyDeviceToDevice, cudaStreamPerThread));
-        status = e->draft_cache<1>(r, block + 1, r->extra, pairs, nullptr);
+        status = e->draft_cache<1>(r, block + 1, r->extra, pairs, nullptr, false, nullptr,
+                                   images ? images + 1 : nullptr);
         if (status != CUBLAS_STATUS_SUCCESS)
             return cublasGetStatusString(status);
     }
@@ -1992,7 +2023,8 @@ extern "C" const char *nc_prefill(Engine *e, const uint32_t *ids, size_t n, int 
 extern "C" const char *nc_part(Engine *e, size_t slot, const uint32_t *ids, size_t n,
                                size_t minimum, size_t offset, int resume, float *scores, int *out,
                                float temperature, uint64_t seed, int top_k, double top_p,
-                               size_t stop) {
+                                size_t stop, const uint32_t *positions = nullptr,
+                                const uint16_t *visual = nullptr, size_t patches = 0) {
     if (slot >= e->session_limit || !n || n >= CONTEXT || minimum > CONTEXT - n || offset > n ||
         (offset != n && offset % WINDOW) || (resume && (!offset || scores)))
         return "invalid prefix segment";
@@ -2002,6 +2034,36 @@ extern "C" const char *nc_part(Engine *e, size_t slot, const uint32_t *ids, size
     int start = int(offset), end = int(stop);
     bool final = end == int(n);
     *out = -1;
+    // Per-block staging also covers the drafter's one-token lookahead. No
+    // device pointer to a previous request survives this synchronous call.
+    std::unique_ptr<BF, decltype(&cudaFree)> storage(nullptr, cudaFree);
+    const BF **images = nullptr;
+    if (patches) {
+        if (!positions || !visual || resume || scores || stop == offset ||
+            stop - offset > CHUNK || patches > stop - offset + !final)
+            return "invalid image block";
+        const BF *map[CHUNK + 1] = {};
+        const size_t bytes = patches * D * sizeof(BF);
+        const size_t lookup = (stop - offset + !final) * sizeof(*map);
+        BF *data = nullptr;
+        if (auto *err = nc_vision::capacity(bytes + lookup))
+            return err;
+        if (auto *err = nc_vision::check(cudaMalloc(&data, bytes + lookup)))
+            return err;
+        storage.reset(data);
+        for (size_t i = 0; i < patches; ++i) {
+            size_t p = positions[i];
+            if (p < offset || p > stop || p >= n || ids[p] != 10 ||
+                (i && p <= positions[i - 1]))
+                return "invalid image row";
+            map[p - offset] = data + i * D;
+        }
+        images = reinterpret_cast<const BF **>(data + patches * D);
+        if (auto *err = nc_vision::check(cudaMemcpy(data, visual, bytes, cudaMemcpyHostToDevice)))
+            return err;
+        if (auto *err = nc_vision::check(cudaMemcpy(images, map, lookup, cudaMemcpyHostToDevice)))
+            return err;
+    }
     if (resume) {
         if ((!seq.ready && seq.cloned != start) || seq.bank(offset) < 0 ||
             std::memcmp(seq.ids.get(), ids, offset * sizeof(*ids)))
@@ -2040,7 +2102,7 @@ extern "C" const char *nc_part(Engine *e, size_t slot, const uint32_t *ids, size
             if (scores)
                 scores[0] = 0;
         }
-        if (!plan_checkpoints(seq.lengths, SNAPSHOTS, offset, n, seq.banks))
+        if (!plan_checkpoints(seq.lengths, SNAPSHOTS, offset, n, seq.banks, e->tail_checkpoints))
             return "invalid prefix plan";
         seq.prompt_length = int(n);
         std::copy_n(ids, n, seq.ids.get());
@@ -2091,7 +2153,7 @@ extern "C" const char *nc_part(Engine *e, size_t slot, const uint32_t *ids, size
         bool save = seq.bank(end) >= 0;
         int middle = end - start == CHUNK ? seq.bank(start + WINDOW) : -1;
         Snapshot *mid = middle < 0 ? nullptr : seq.saved + middle;
-        if (auto *err = prefill_rows(e, block, end - start, final, true, scores, save, mid))
+        if (auto *err = prefill_rows(e, block, end - start, final, true, scores, save, mid, images))
             return err;
         if (save) {
             if (auto *err = snapshot(seq, end, false, final))
@@ -2161,7 +2223,8 @@ extern "C" const char *nc_decode(Engine *e, size_t n, const size_t *slots, const
     if (!n || n > e->session_limit || e->pending)
         return "invalid batch size";
     Workspace::Step step{};
-    bool used[SLOTS]{}, dense = true;
+    bool used[SLOTS]{};
+    int end = 0;
     Filter filter = Filter::Off;
     bool paired = (n > 1 || staged) && n <= size_t(e->pair_limit) &&
                   *std::min_element(remaining, remaining + n) >= 2;
@@ -2185,7 +2248,7 @@ extern "C" const char *nc_decode(Engine *e, size_t n, const size_t *slots, const
         int width = paired ? 2 : n == 1 ? int(std::min<size_t>(VERIFY, remaining[i])) : 1;
         if (auto *err = reserve(seq, seq.pos + width, seq.pos))
             return err;
-        dense &= seq.pos + width <= WINDOW;
+        end = std::max(end, seq.pos + width);
         filter = std::max(filter, seq.filter);
         int row = paired ? i * 2 : i;
         step.lanes[row] = seq.lane();
@@ -2195,11 +2258,14 @@ extern "C" const char *nc_decode(Engine *e, size_t n, const size_t *slots, const
             step.lanes[row + 1].position++;
         }
     }
+    // Include all provisional rows, even if a draft will later be rejected.
+    // Slot zero can supply scratch without being one of the active lanes.
+    int limit = dsa::decode_limit(end);
     e->mode = Mtp;
     std::fill_n(count, n, 1);
     if (n == 1 && !staged) {
         auto &seq = e->sessions[slots[0]];
-        e->bind(seq, dense);
+        e->bind(seq, limit);
         if (std::find(e->graph + 1, e->graph + GRAPHS, nullptr) != e->graph + GRAPHS)
             if (auto *err = solo_graphs(e, 1))
                 return err;
@@ -2223,7 +2289,7 @@ extern "C" const char *nc_decode(Engine *e, size_t n, const size_t *slots, const
     if (paired) {
         for (size_t i = 0; i < n; ++i) {
             auto &seq = e->sessions[slots[i]];
-            e->bind(seq, dense);
+            e->bind(seq, limit);
             bool sparse = drafts && drafts[i].count;
             int graph = sparse ? SPARSE_DRAFT_GRAPH : DRAFT_GRAPH;
             if (!e->graph[graph])
@@ -2243,7 +2309,7 @@ extern "C" const char *nc_decode(Engine *e, size_t n, const size_t *slots, const
     }
     // The primary workspace supplies scratch buffers, never the positions,
     // state, history, causal cache or EOS policy for other rows.
-    e->bind(e->sessions[0], dense);
+    e->bind(e->sessions[0], limit);
     // Slot zero provides scratch, but it may not participate in this batch.
     e->filter = filter;
     int key = (staged ? DEFERRED : paired ? SLOTS : 0) + int(n);

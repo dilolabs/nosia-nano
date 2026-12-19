@@ -1,6 +1,6 @@
 # Nosia Nano — DGX Spark measurements
 
-## 8.1 NVFP4 KV cache
+## 9.0 NVFP4 KV cache
 
 Three fresh `nosia-nano` processes per cache mode on one DGX Spark GB10 compared
 `NANO_KV_CACHE=e4m3` and `NANO_KV_CACHE=nvfp4` with the same binary, checkpoint,
@@ -45,6 +45,60 @@ E4M3 measured 4,956.1 prefill and 55.68 decode tokens/s (+3.9% and +7.0% over
 the default profile); NVFP4 measured 3,618.3 and 35.26 (+2.2% and +3.6%). Both
 modes retained 0.481 MTP acceptance, and NVFP4 remained 27.0% slower in prefill
 and 36.7% slower in decode than E4M3 with the same 3.478x memory reduction.
+
+## 8.1–8.2 experiments
+
+Before measuring `NANO_SPLIT_MTP=1`, run the isolated 270K test on a free GB10:
+
+```bash
+NANO_ISOLATED_GPU=1 NANO_TEST_DIR="$MODEL_DIR" cargo test --frozen --release \
+  scheduler::gpu_tests::split_mtp_ids_match_reference -- --exact --ignored --nocapture
+```
+
+It compares generated IDs at widths 5–8, temperatures 0 and 0.7, cold and
+cached. The ordinary 64-token requests keep the batch full and change only
+the split flag. They must produce zero proposals in the unsplit run and at
+least as many proposals as initial slots in the split run. A separate mixed workload
+also enables constrained verification and sparse drafts. Then repeat the
+270K reference protocol with only the split flag changed.
+Report TTFT, visible text, throughput and accepted drafts separately.
+
+For `NANO_PREFIX_POLICY=tail`, host planner tests on a 500,000-token input
+give the following reusable lengths. These are counts of matching tokens.
+No wall time or model accuracy is inferred from them.
+
+| Edit starts at | Adaptive | Tail |
+|---|---:|---:|
+| 10% | 0 | 0 |
+| 50% | 202,752 | 249,856 |
+| 90% | 403,456 | 436,224 |
+
+Use the [500K replay test](tests/prefix_bench.py) to compare identical
+prompts against cold completions on an isolated 512K server.
+
+## 8.0 profile guide
+
+| Profile | Intended use | Evidence on one GB10 |
+|---|---|---|
+| 270K × 8 | More simultaneous clients | SparkModelBench protocol 2, all seven workloads, `df3d7fe` |
+| 512K × 4 | Longer interactive contexts | V8 API, streaming, tools and OpenCode smoke checks; no full V8 score for this profile |
+| 1M × 1–2 | Experimental paged storage | Synthetic boundary tests; full-model retrieval and endurance pending |
+
+On 2026-12-19 the 270K run used `throughput-attention-sparse`, the pinned
+Mistral revision, FP4 + MTP, FP8 K/V quantization and low reasoning effort.
+The median generation rates for code, prose and structured prompts were
+90.53, 84.77 and 118.19 tokens/s. Cold 32K and 256K reads reached 5,216.59
+and 3,216.04 tokens/s. Staggered C4 took 25.25 s. At eight simultaneous
+requests the aggregate was 187.09 tokens/s; all 45 concurrency streams
+across the four levels hit the 256-token cap during reasoning. Generation
+checks passed 15/15, retrieval 24/24 and Quality 10/12. `statement-redact`
+and `payment-recovery` failed. Short/long mean NLL: 1.499594/0.675491.
+
+Use the [complete protocol](tests/sparkmodelbench.md) for a new comparison.
+Reference suite `ecc51d7b4747dceda20e0b0f235ba353f9bf9359`, result SHA-256
+`25de493b8750e8ec230cb76b02439e83d4aca3e800824accf5014e40ec2ad7c7`.
+Reproduce the switches listed in that receipt. The default configuration
+and interactive 512K profile have different scheduling settings.
 
 ## 8.0 experimental context
 
@@ -117,6 +171,11 @@ the feature flag for 270K. The model is mocked: this measures neither
 generation quality nor GPU speed. Use the separate full-model test below
 to check that the model actually retrieves the code.
 
+The offline `scheduler::tests::archive_probes_cover_distinct_depths_at_the_context_limit`
+test also checks fixtures at 10%, 50%, 90% and 99% of each context. It
+uses the real tokenizer and checks each marker's exact position and the
+32-token output reservation. Each depth has a different expected code.
+
 ### Full-model comparison
 
 Use an exclusive GB10 with no inference server or other GPU workload. Run
@@ -147,7 +206,19 @@ run_context paged-context gpu_context_boundary full
 python3 tests/context.py --tekken "$NANO_TEST_DIR/tekken.json" \
     --compare "$out/long.log" "$out/matched.log" "$out/full.log" \
     > "$out/context.json"
+run_context long-context gpu_archive_depths depths-long
+run_context paged-context gpu_archive_depths depths-full
+python3 tests/context.py --tekken "$NANO_TEST_DIR/tekken.json" \
+    --depths "$out/depths-long.log" "$out/depths-full.log" > "$out/depths.json"
 ```
+
+The two depth runs each perform four additional cold prefills. They require
+the answer to start with the correct code and the simultaneous prefix
+clone to produce identical IDs. On the paged engine each case also checks
+that releasing both sessions returns mapped bytes to zero. Retain the
+`archive` records separately from the matched timing comparison. The reader
+requires all four positions per build in order, compares both raw token
+streams and decodes each answer independently with the pinned tokenizer.
 
 The 512K tests use the same 524,256 input IDs. Both must recover the code
 near the start of the prompt and agree on all 32 generated IDs and both MTP

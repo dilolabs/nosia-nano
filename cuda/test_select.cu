@@ -11,6 +11,10 @@
 
 namespace {
 static_assert(SELECT_BYTES <= (size_t(1536) << 20));
+static_assert(dsa::decode_limit(WINDOW) == WINDOW);
+static_assert(dsa::decode_limit(WINDOW + 1) == 16384);
+static_assert(dsa::decode_limit(16384) == 16384);
+static_assert(dsa::decode_limit(16385) == CONTEXT);
 
 void check(cudaError_t status) {
     if (status != cudaSuccess) {
@@ -117,10 +121,10 @@ struct Test {
         }
     }
 
-    void heterogeneous() {
+    void heterogeneous(bool compact) {
         Lane rows[SLOTS]{};
         Lane *lanes = allocate<Lane>(SLOTS);
-        int lengths[] = {200, 4098, 2016, 2048, 2050, 2049, 30234, 8027};
+        int lengths[] = {200, 4098, 2016, 2048, 2050, 2049, compact ? 16384 : 30234, 8027};
         for (int i = 0; i < SLOTS; i++) {
             rows[i].position = lengths[i] - 1;
             rows[i].capacity = 32768;
@@ -128,7 +132,8 @@ struct Test {
         }
         check(cudaMemcpy(lanes, rows, sizeof(rows), cudaMemcpyHostToDevice));
         check(cudaMemset(out, 0xff, SLOTS * WINDOW * sizeof(int)));
-        select_dsa(q, k, w, out, scratch, SLOTS, 0, nullptr, lanes, 1);
+        select_dsa(q, k, w, out, scratch, SLOTS, 0, nullptr, lanes, 1, false, false,
+                   dsa::decode_limit(lengths[6]));
         check(cudaMemcpy(result.data(), out, SLOTS * WINDOW * sizeof(int), cudaMemcpyDeviceToHost));
         for (int i = 0; i < SLOTS; ++i) {
             if (lengths[i] > WINDOW)
@@ -156,11 +161,11 @@ struct Test {
         }
     }
 
-    cudaGraphExec_t capture(int n) {
+    cudaGraphExec_t capture(int n, int limit = CONTEXT) {
         cudaGraph_t graph;
         cudaGraphExec_t exec;
         check(cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeThreadLocal));
-        select_dsa(q, k, w, out, scratch, n, 0, pos);
+        select_dsa(q, k, w, out, scratch, n, 0, pos, nullptr, 0, false, false, limit);
         check(cudaStreamEndCapture(cudaStreamPerThread, &graph));
         check(cudaGraphInstantiate(&exec, graph, 0));
         check(cudaGraphDestroy(graph));
@@ -169,12 +174,20 @@ struct Test {
 
     void decode(int n, std::initializer_list<int> starts) {
         auto exec = capture(n);
+        auto compact = capture(n, dsa::decode_limit(WINDOW + 1));
         for (int start : starts) {
             check(cudaMemcpy(pos, &start, sizeof(int), cudaMemcpyHostToDevice));
             check(cudaMemset(out, 0xff, n * WINDOW * sizeof(int)));
             check(cudaGraphLaunch(exec, cudaStreamPerThread));
             verify(n, start);
+            if (start + n <= 16384) {
+                check(cudaMemset(out, 0xff, n * WINDOW * sizeof(int)));
+                check(cudaMemset(scratch, 0xff, n * CONTEXT * sizeof(unsigned)));
+                check(cudaGraphLaunch(compact, cudaStreamPerThread));
+                verify(n, start);
+            }
         }
+        check(cudaGraphExecDestroy(compact));
         check(cudaGraphExecDestroy(exec));
     }
 
@@ -239,12 +252,12 @@ struct Test {
         upload(WINDOW, CONTEXT);
     }
 
-    void time(int n, int start) {
+    void time(int n, int start, int limit = CONTEXT) {
         cudaEvent_t begin, end;
         check(cudaEventCreate(&begin));
         check(cudaEventCreate(&end));
         check(cudaMemcpy(pos, &start, sizeof(int), cudaMemcpyHostToDevice));
-        auto exec = n <= 4 ? capture(n) : nullptr;
+        auto exec = n <= 8 ? capture(n, limit) : nullptr;
         auto run = [&] {
             if (exec)
                 check(cudaGraphLaunch(exec, cudaStreamPerThread));
@@ -260,8 +273,8 @@ struct Test {
         check(cudaEventSynchronize(end));
         float ms;
         check(cudaEventElapsedTime(&ms, begin, end));
-        printf("%s n=%d start=%d: %.4f ms (%d runs)\n", exec ? "decode" : "prefill", n, start,
-               ms / reps, reps);
+        printf("%s n=%d start=%d limit=%d: %.4f ms (%d runs)\n", exec ? "decode" : "prefill",
+               n, start, limit, ms / reps, reps);
         check(cudaEventDestroy(begin));
         check(cudaEventDestroy(end));
         if (exec)
@@ -428,9 +441,10 @@ int main(int argc, char **argv) {
         }
         puts("DSA prefill: exact at threshold boundaries and fallback");
         for (int n = 1; n <= 8; n++)
-            t.decode(n, {2044, 2047, 2048, 8193, 4095});
+            t.decode(n, {2044, 2047, 2048, 8193, 4095, 16384 - n, 16385 - n});
         t.decode(8, {CONTEXT - 8, 2048});
-        t.heterogeneous();
+        t.heterogeneous(false);
+        t.heterogeneous(true);
         t.prefill(WINDOW, CONTEXT - WINDOW);
         printf("CPU/GPU selection and graph replay passed (scratch %zu bytes)\n", SELECT_BYTES);
         test_nvfp4(t);
@@ -439,6 +453,10 @@ int main(int argc, char **argv) {
         if (test_only)
             return 0;
     }
+    for (int start : {2048, 4096, 8192, 16376})
+        for (int n : {1, 2, 4, 6, 8})
+            for (int limit : {CONTEXT, 16384, 16384, CONTEXT})
+                t.time(n, start, limit);
     for (int start : {8192, 262144}) {
         t.time(WINDOW, start);
         for (int n = 1; n <= 4; n++)

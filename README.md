@@ -1,4 +1,4 @@
-# Nosia Nano 8.0.0 — experimental candidate
+# Nosia Nano 9.0.0 — experimental candidate
 
 Run [NemoChonk Nano 95B-A7B Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)
 on one **NVIDIA DGX Spark GB10**. The Rust/CUDA engine serves an
@@ -8,26 +8,28 @@ established context profiles: 270,336 tokens with up to eight sessions for the s
 native build, or [524,288 tokens with up to four sessions](#512k-context)
 by default in Docker. The [experimental 1M profile](#experimental-1m-context)
 requires a separate build and an isolated GB10 for qualification.
-Choose a native executable or [Docker Compose](#docker-compose). Neither
-runtime requires Python, PyTorch or vLLM.
+Neither runtime requires Python, PyTorch or vLLM.
 
-Upgrading from 7.2.2? Keep your checkpoint, API key and context profile.
-See the [upgrade instructions](CHANGELOG.md#upgrading-from-722)
-and [roadmap to 8.0](ROADMAP.md).
+Start with [native installation](#quick-start) or [Docker Compose](#docker-compose).
+Already installed? See [updates](#updates-and-diagnostics).
 
 ## Quick start
 
 Use a Git checkout or extract one of these archives:
 
-- `nosia-nano-8.0.0-linux-aarch64.tar.gz` — prebuilt 270K engine for GB10.
-- `nosia-nano-8.0.0-source.tar.gz` — all three build profiles and Docker Compose.
+- `nosia-nano-9.0.0-linux-aarch64.tar.gz` — prebuilt 270K engine for GB10.
+- `nosia-nano-9.0.0-source.tar.gz` — all three build profiles and Docker Compose.
 
-From the project directory, install and start the standard native build:
+From the project directory on an idle Spark, install and start:
 
 ```bash
-./install.sh
+./install.sh --profile auto
 ~/.local/bin/nosia-nano serve
 ```
+
+For the original 270K default, run `./install.sh`. Choose `--profile 512k`
+for four long sessions from source. Automatic selection never enables 1M.
+To check an existing local checkpoint and host first, run `./install.sh --check`.
 
 The installer checks the GPU and libraries, verifies the executable or
 compiles it, then checks the model files against [model.sha256](model.sha256).
@@ -53,6 +55,45 @@ curl -fsS http://127.0.0.1:18765/v1/chat/completions \
     "chat_template_kwargs": {"enable_thinking": false}
   }'
 ```
+
+## Updates and diagnostics
+
+```bash
+./install.sh --check --profile auto   # preflight, no downloads or installation
+~/.local/bin/nosia-nano doctor        # check an installed engine without loading the GPU
+~/.local/bin/nosia-nano doctor --verify  # also read and hash all seven model files
+~/.local/bin/nosia-nano budget        # full-occupancy estimate in bytes, as JSON
+./install.sh --update                 # from the new trusted source or binary release
+```
+
+`--update` validates the replacement before switching the installed files.
+It keeps the model directory, CUDA location, resolved profile and session count.
+Use the original `--prefix` for a custom installation. For a legacy installation
+without a recorded profile, specify `--update --profile 270k` or `--update
+--profile 512k`. An explicit `--model-dir` or `MODEL_DIR` changes the model
+location. A prebuilt 270K archive cannot update a 512K installation in place
+unless you explicitly choose the smaller profile. Running processes keep their
+current executable until you restart them.
+
+Automatic selection reads `MemAvailable` from Linux, allowing 72 GiB for
+engine, model and headroom plus 7 GiB per 512K session or 4 GiB per 270K
+session. From source, 100 GiB available selects 512K × 4. Otherwise, or with
+the binary archive, it tries 270K × 8 down to × 2 (80 GiB minimum).
+`NANO_SESSIONS=8 ./install.sh --profile auto` requires eight sessions.
+Set `NANO_SESSIONS` at launch to override the stored count for that run.
+This conservative full-occupancy estimate includes lazy allocations. The
+engine checks available memory again on load. After installation, `doctor`
+uses the native memory calculation from `budget --gib`. It includes fixed
+allocations, per-session state, full K/V and DSA storage, and a 4 GiB
+margin. The budget is an estimate based on checkpoint headers and compiled
+buffer sizes. It requires no GPU allocation and depends on `NANO_SESSIONS`
+and `NANO_PREFIX_POLICY`. The raw binary in a container accepts `/model budget`.
+
+Diagnostics return nonzero for missing prerequisites, model files or headroom.
+On an occupied Spark, a memory warning describes the capacity for **another**
+server. Check `nvidia-smi` and the existing server's `/ready` endpoint before
+starting anything. Explicit installation and ordinary updates work while a
+server is running. Neither diagnostic sends network requests or reads API keys.
 
 ## Native requirements
 
@@ -150,6 +191,26 @@ no systemd relay is needed. HTTP exposes the Bearer key and conversations
 in cleartext. Prefer loopback plus `ssh -N -L 18888:127.0.0.1:8888 user@spark`
 and `http://127.0.0.1:18888/v1` on untrusted networks, or terminate TLS
 before the API. Do not expose this service directly to the Internet.
+
+### Revision-tagged Docker images
+
+From a clean Git checkout on ARM64, build both stable profiles with
+`bash scripts/docker-images.sh`, or append `270k` or `512k` for just one.
+The script uses committed sources, adds the Git revision as an OCI label
+and loads the images locally. It leaves running services alone. To start
+one of these images with your existing model and key:
+
+```bash
+export NANO_IMAGE_PREFIX="$(bash scripts/docker-images.sh --print)"
+export NANO_PROFILE=512k
+docker compose config --images
+docker compose up -d --no-build --pull never --wait --wait-timeout 240
+```
+
+Local tags follow `ghcr.io/dilolabs/nosia-nano:<version>-<12-character-revision>-<profile>`.
+Keep the same prefix for subsequent starts. The manual **ARM64 image checks**
+workflow only tests and builds images on the runner. No registry access is
+required to start a locally built image. Supply the checkpoint and key separately.
 
 `docker compose logs -f nano` shows load time and session count. The public
 `GET /health` checks HTTP liveness after model load; it does not generate
@@ -271,6 +332,53 @@ subset of the OpenAI API, with [up to four choices](#multiple-choices).
 Pass `stream: true` for SSE. Use distinct `cache_salt` values to isolate
 prefix reuse. Send the headers and body within 30 seconds; long generations
 can continue beyond this deadline.
+
+### Image attachments
+
+Attach still PNG, JPEG or WebP images to user messages. Send the bytes inline;
+the server never fetches a URL or reads a client path. This example uses the
+same local key as the Compose service:
+
+```python
+import base64, json, urllib.request
+from pathlib import Path
+
+url = "data:image/png;base64," + base64.b64encode(Path("screen.png").read_bytes()).decode()
+parts = [{"type": "image_url", "image_url": {"url": url}},
+         {"type": "text", "text": "Which error is visible in this screenshot?"}]
+body = {"messages": [{"role": "user", "content": parts}], "reasoning_effort": "low"}
+key = Path("~/.config/nosia-nano/api-key").expanduser().read_text().strip()
+req = urllib.request.Request("http://127.0.0.1:8888/v1/chat/completions",
+    json.dumps(body).encode(), {"Content-Type": "application/json", "Authorization": "Bearer " + key})
+with urllib.request.urlopen(req) as response:
+    print(json.load(response)["choices"][0]["message"]["content"])
+```
+
+For `/v1/responses`, use `{"input":[{"role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,…"},{"type":"input_text","text":"Describe the image."}]}]}`.
+Omit `detail` or set it to `auto`. Both APIs support streaming, tools and
+structured text output. The OpenCode example enables attaching images to `nosia/nano`.
+
+The 16 MiB request limit includes base64 and message history. Up to four
+attachments are accepted per request, each at most 16 million pixels and
+16,384 pixels per side, with 32 million pixels in total. The encoder scales
+the longest side to at most 1,540 pixels and rounds each side up to a multiple
+of 28. Each image consumes at most 3,080 prompt tokens including separators.
+`/tokenize` returns positional markers. They carry no pixels: send the original
+attachments on subsequent turns. Image prompts always report zero cached
+tokens. Text-only prompts continue to use the prefix cache.
+
+The first image loads the checkpoint's 3.11 GiB BF16 vision encoder on the GPU
+thread. Its weights stay resident until shutdown. In addition to the text
+budget, allow 3.49 GiB for these weights, cuBLAS workspace and encoder scratch,
+plus memory for decoded images, projected rows and CUDA runtime overhead. Image
+decoding is serialized and normalized inputs are capped at 512 MiB in total.
+Low memory can cause an image request to fail. The first load and image
+processing can delay other sessions on the same GPU.
+
+For the numeric test with a local checkpoint, follow the commands in
+`tests/vision_reference.py` (NumPy, CUDA 13). For the end-to-end checks, set
+`NANO_BASE_URL` (including `/v1`) and `NANO_API_KEY_FILE` for a private server
+and run `python3 -B tests/vision.py --live` with Pillow 13 installed.
 
 ### Structured output
 
@@ -449,6 +557,7 @@ change at a time on the same machine before using it for inference.
 |---|---|---|
 | `NANO_GRAMMAR_CACHE_MIB` | `0` | Set a budget from 1 to 256 MiB for up to 32 compiled schemas per tokenizer. Zero disables reuse. |
 | `NANO_CONSTRAINED_MTP` | `0` | Set `1` for two-row verification of constrained requests in the server. |
+| `NANO_SPLIT_MTP` | `0` | Experimental: verify up to eight eligible sessions in two groups. Separate one-token tails and other ineligible rows. |
 | `NANO_SPARSE_DRAFT` | `0` | Experimental: score up to 256 permitted IDs for the draft, including rare tokens. Requires `NANO_CONSTRAINED_MTP=1`. |
 | `NANO_PARTIAL_TOP_K` | `0` | Set `1` for exact hierarchical selection in advanced sampling with `top_k` from 1 to 64. Draws without logprobs visit only the ranked prefix after validating all scores. |
 | `NANO_FAST_TOP_K` | `0` | Set `1` for hierarchical selection on ordinary filtered sampling, including MTP. If any filtered row has `top_k` outside 1–64, the entire batch uses the full sort. |
@@ -462,7 +571,7 @@ change at a time on the same machine before using it for inference.
 | `NANO_GB10_FIRST_PAIR` | `0` | Join the first two full prefill windows on eligible cold server requests. Exported as `nosia_gb10_first_pair_enabled`. |
 | `NANO_GB10_DECODE_ATTENTION` | `0` | Limit the query grid and tune value loads for target and draft decode attention. Exported as `nosia_gb10_decode_attention_enabled`. |
 | `NANO_PARALLEL_MASKS` | `0` | Set `1` to prepare masks concurrently for two or more decoding grammars. Thread overhead can outweigh the saving. |
-| `NANO_PREFIX_POLICY` | `adaptive` | Use `last` to retain only the last aligned and exact checkpoints. This reduces the allocation from six banks to two per session. |
+| `NANO_PREFIX_POLICY` | `adaptive` | `last` retains only the aligned and exact endpoints (two banks). Experimental `tail` uses six banks and favors late edits. |
 | `NANO_KV_CACHE` | `e4m3` | Use `nvfp4` for packed 36-byte NVFP4 blocks in K/V and DSA storage instead of E4M3 rounded values stored as BF16. Exported as `nosia_nvfp4_kv_enabled`. |
 
 The grammar cache uses the complete serialized schema as its key, including
@@ -473,13 +582,22 @@ regex limits and lexer tables. Live parser copies, concurrent compilations,
 allocator overhead and shared tokenizer state also contribute to RSS.
 Each request owns its lexer, generated bytes, counts and random cursor.
 
-Constrained MTP requires one to four sessions, at least one grammar and
+Constrained MTP requires one to four sessions per verification group, at least one grammar and
 at least two tokens remaining for every row. Each advanced row must have a
 grammar without active history penalties or generated logprobs. Other
 combinations use the reference path. The second row is sampled only after
 the first masked target matches the proposal and is not EOS. The server
 commits the chosen prefix before publishing either token. Ordinary tools
 in automatic mode continue to use normal MTP unless strict mode is requested.
+
+With `NANO_SPLIT_MTP=1`, eligible groups of 5–8 are split into 3+2, 3+3,
+4+3 or 4+4. The scheduler completes selection and commit for each group
+before reusing the eight target rows. Ineligible requests advance together
+first. Constrained requests still require `NANO_CONSTRAINED_MTP=1` to pair.
+Check `nosia_split_mtp_enabled` and the draft and acceptance counters in
+authenticated metrics. An extra model pass can cost more than the accepted
+tokens save. Compare throughput, first-token latency and visible text on
+the same prompts before enabling this in a deployment.
 
 The sparse draft scores just the current grammar's candidates with the Q8
 draft classifier, using the target's position, seed and vocabulary IDs for
@@ -670,8 +788,8 @@ For the standard native server, merge the following into `opencode.json`:
       "models": {
         "nano": {
           "modelID": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
-          "name": "Nosia Nano 8.0.0",
-          "capabilities": { "tools": true, "input": ["text"], "output": ["text"] },
+          "name": "Nosia Nano 9.0.0",
+          "capabilities": { "tools": true, "input": ["text", "image"], "output": ["text"] },
           "compatibility": { "reasoningField": "reasoning_content" },
           "limit": { "context": 270336, "output": 8192 }
         }
@@ -916,8 +1034,14 @@ latency takes priority.
 corresponding joined configurations. The [attention graph trials](tests/decode_heads.md)
 measure the scorer and mixer together. The new path uses the original
 FP32 accumulation order, 256-thread softmax reduction and BF16 rounding.
-It reuses the same dense and mixed graph sets, with live positions read
-on the GPU. Prompt attention and DSA selection are unchanged.
+Both decode paths read live positions on the GPU. The server chooses a
+graph using the longest active prefix including provisional MTP rows.
+Through 2048 tokens it uses dense attention. From 2049 through 16384 it
+scores a bounded key grid and uses eight histogram partitions for DSA.
+Longer batches use the full context grid and 32 partitions. Each graph
+still selects the same 2048 keys per sparse row with the same tie order.
+The extra graph set is captured on demand and shares the existing DSA
+scratch space. `target/test_select --bench` times both sparse grids.
 The [GB10 results](BENCHMARK.md#74-gb10-results) use the 512K test server.
 For the paged build, [the boundary check](BENCHMARK.md#80-experimental-context)
 compares both attention paths after remapping the last cache pages. It
@@ -945,6 +1069,17 @@ For the 500K test, run `python3 tests/prefix_bench.py --policy last-only
 `python3 tests/prefix_bench.py --compare last.json adaptive.json`. This
 test performs several long cold prefills. Use `--gpu-pid` to select the
 host inference PID if other processes also have GPU allocations.
+
+For code editing near the end of long prompts, test `NANO_PREFIX_POLICY=tail`
+with `--policy tail --output tail.json`, then `--compare adaptive.json tail.json`.
+On a cold prompt with at least ten complete windows, the intermediate
+snapshots are placed at 1/2, 3/4, 7/8 and 15/16 of the aligned prefix,
+rounded down to 2,048 tokens. Earlier edits can lose reuse. Check
+`nosia_prefix_tail_enabled` to distinguish the two six-bank policies.
+For independent performance trials, `tests/performance.py` and `tests/agents.py`
+recognize `tail`, `split-mtp` and `throughput-split-sparse` (the measured V8
+switches plus split verification).
+
 Maintainers can run `./scripts/package.sh` from a clean Git checkout with
 Rust documentation, GNU tar, gzip and binutils installed. It creates both
 archives and a checksum list in `dist/`.
@@ -960,6 +1095,13 @@ python3 tests/agent_tasks.py --live --repeats 5 --output agent-tasks.json
 python3 tests/agent_tasks.py --validate agent-tasks.json --verify-payloads
 ```
 
+For two additional tasks per API, add `--extended` to both commands and
+choose a new report path. `redact` checks exact preservation of spaces,
+tabs and mixed line endings around two replacements. `settlement` requires
+a status lookup after an ambiguous timeout and the confirmed amount as
+integer cents. Both use randomized local fixtures. These are independent
+regressions; they have no effect on SparkModelBench Quality scores.
+
 Each repeat runs lookup, invoice and truncation recovery in sequence on
 both Chat and Responses, with greedy decoding and fresh synthetic data.
 Tools return local fixture data only after a complete call matches the
@@ -971,7 +1113,8 @@ Reports include synthetic challenges, expected answers, local tool results,
 response hashes, usage, accuracy, p50/p95/p99 latency and time to the first
 nonempty argument or answer delta. Missing usage suppresses throughput.
 The client exits 1 if any task fails. Keep failed runs for analysis.
-`--validate` accepts only successful reports. It checks all six groups,
+`--validate` accepts only successful reports. It checks all six groups
+(ten with `--extended`),
 reconstructs the expected answers from the synthetic tool results and
 recalculates token counts and timing summaries offline. The client discards
 raw model payloads. The reader reports how many lengths and SHA-256 digests
@@ -1004,10 +1147,16 @@ output directory for every run. Only `--duration` starts traffic.
 
 ```sh
 python3 tests/endurance.py --self-test
+python3 tests/endurance.py --check --gpu-pid "$GPU_PID"
 python3 tests/endurance.py --duration 120 --smoke --gpu-pid "$GPU_PID" --output short-run
 python3 tests/endurance.py --duration 86400 --gpu-pid "$GPU_PID" --output full-run
 python3 tests/endurance.py --validate full-run
 ```
+
+`--check` reads GPU process, power and memory readings and checks authenticated
+metrics for an idle four-session or larger server with adaptive checkpoints.
+It sends no inference requests. A full run checks the initial sample again
+before starting any workers. A successful preflight never qualifies a run.
 
 Four clients generate code, prose, tool calls and strict JSON. The prose
 client also submits cold, repeated and edited long prompts. The full run
@@ -1031,6 +1180,7 @@ the energy estimate is omitted.
 
 The [SparkModelBench instructions](tests/sparkmodelbench.md) cover the
 seven benchmark lanes, the pinned runner and offline receipt validation.
+For raw NLL comparisons see the [offline fidelity check](tests/fidelity_compare.md).
 Use a new directory per run. Only `--live` contacts a server and runs the
 upstream benchmark, which executes model-generated programs in containers.
 The offline self-test uses synthetic data.
