@@ -22,9 +22,10 @@
   separately; the max-prefill suggestion on NVFP4 leaves sparse W2 off.
 - Add `tools/plot_decode.py` and the
   `tools/benchmarks/gb10-decode-2026-12-19/` record with all five GB10
-  decode experiments, raw CSV, graphs, settings, budgets, correctness and
-  profiler evidence. `tools/README.md` documents every benchmark tool and
-  how to reproduce each measurement.
+  decode experiments, raw CSV, settings, budgets, correctness and profiler
+  evidence. `tools/plot_decode.py` renders bar graphs from a decode CSV.
+  `tools/README.md` documents every benchmark tool and how to reproduce
+  each measurement.
 
 - Add `NANO_KV_CACHE=nvfp4` alongside the default `e4m3` cache. Pack 16-value
   sub-blocks with UE4M3 scales and E2M1 nibbles in 36 bytes, following the
@@ -44,15 +45,15 @@
   dequantize-to-BF16 reads instead of Q8 dot-product and FP4 paths.
 - Add `scripts/start-engine.sh` to start, stop, restart, check or show logs
   for the native paged engine with port, bind, session and cache options.
-- Add `tools/bench_sweep.py` and `tools/plot_bench.py` for context sweeps
-  and throughput graphs. Three fresh-process 2K-64K sweeps per cache
-  mode measured E4M3 at 4,760.4 prefill and 52.02 decode tok/s against NVFP4
-  at 3,538.0 and 34.03, while the 1M cache is 3.478x smaller. The documented
-  `throughput-attention` fast switches measured 4,956.1 and 55.68 for E4M3
-  and 3,618.3 and 35.26 for NVFP4 in one fresh process per mode, with the
-  same 0.481 MTP acceptance. The mode stays opt-in with E4M3 default because
-  NVFP4 is slower in this engine. The raw data, metadata and graphs are kept
-  under `tools/benchmarks/nvfp4-gb10-2026-12-19/`.
+- Add `tools/bench_sweep.py` and `tools/plot_bench.py` for live HTTP
+  context sweeps and throughput graphs. The current 9.0.0 service benchmark
+  at 1,048,576 paged context, two sessions and `NANO_KV_CACHE=nvfp4` covers
+  32 frontiers from 2K to 64K: best decode (`NANO_GB10_SPARSE_W2=1`)
+  measured 4,850.5 prefill and 103.61 decode tok/s; the max-prefill profile
+  (sparse W2 off) measured 4,949.6 and 96.48. The mode stays opt-in with
+  E4M3 default because the cache layout is selected explicitly. Raw CSV,
+  metadata, summary, tables and the throughput graph are kept under
+  `tools/benchmarks/nvfp4-gb10-2026-12-19/`.
 - Keep `scripts/check-cpu.sh` clean under shellcheck 0.9.0 by rewriting two
   misleading conditionals in `install.sh` and `scripts/start-engine.sh`, and
   skip the single-position ragged combination in the NVFP4 decode-head test

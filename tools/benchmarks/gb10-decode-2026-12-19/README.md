@@ -2,13 +2,17 @@
 
 Measured on one NVIDIA DGX Spark GB10 (`sm_121a`, compute capability 12.1, driver 580.196.07, CUDA 13.0, nvcc 13.0.88, Rust 1.98.1) with the NemoChonk Nano 95B-A7B checkpoint revision `9cd610c3f4de49ebdaed5ca745acee74757713d6`. All results below are single-client CLI measurements over synthetic prompts. The fifth run used `NANO_KV_CACHE=nvfp4` for every profile, fixed MTP draft depth 3, 128 greedy tokens, one warmup and three measured repetitions per workload in two reversed-order passes.
 
-## Graphs
+## Fixed MTP 3 best-settings graphs
 
-![GB10 decode throughput with fast, prior-sparse and sparse-w2 profiles on NVFP4](decode.png)
+![GB10 fixed MTP 3 decode throughput on NVFP4](decode.png)
 
-![GB10 first-token latency on NVFP4, lower is better](prefill.png)
+![GB10 fixed MTP 3 first-token latency on NVFP4](prefill.png)
 
-Both graphs are drawn from `decode.csv`: `tools/plot_decode.py --csv tools/benchmarks/gb10-decode-2026-12-19/decode.csv --png`. The script writes SVG with the standard library and optionally writes PNG when Pillow is installed; `--self-test` runs offline.
+Both graphs are generated from `decode.csv` for the fixed MTP 3 comparison
+where `sparse-w2` is the best measured decode setting. SVG files are
+[decode.svg](decode.svg) and [prefill.svg](prefill.svg). Regenerate them with
+`python3 tools/plot_decode.py --csv tools/benchmarks/gb10-decode-2026-12-19/decode.csv --png`;
+the script writes SVG with the standard library and optional PNG with Pillow.
 
 ## Best measured configuration: NVFP4 with sparse W2
 
@@ -37,7 +41,7 @@ source tools/benchmarks/gb10-decode-2026-12-19/best-settings.sh
 unset NANO_GB10_SPARSE_W2   # max-prefill suggestion on NVFP4
 ```
 
-For unconstrained maximum prefill throughput with memory budget available, the cache comparison in `../nvfp4-gb10-2026-12-19/README.md` also measured an E4M3 fast profile at 4,956.1 prefill tok/s versus 3,618.3 for NVFP4 on the 2K-64K sweep, with lower decode (55.68 versus 35.26 tok/s). That is a different build and workload from the fifth run; it is a cache-layout recommendation, not part of the NVFP4 decode benchmark above.
+The current live HTTP service benchmark in `../nvfp4-gb10-2026-12-19/README.md` measures the same two NVFP4 choices on the paged 1,048,576-position build across 2K-64K frontiers: best decode (sparse W2 on) reached 4,850.5 prefill and 103.61 decode tok/s, while the max-prefill suggestion (sparse W2 off) reached 4,949.6 prefill and 96.48 decode tok/s. That service record supersedes the old cache-mode graph and is the end-to-end reference for this branch.
 
 ## Benchmark history on GB10
 
@@ -178,5 +182,6 @@ python3 tools/spark_pdl.py --self-test
 python3 tools/bench_sweep.py --self-test
 python3 tools/plot_bench.py --self-test
 python3 tools/plot_decode.py --self-test
+# Optional bar-chart rendering from the fixed-MTP-3 CSV:
 python3 tools/plot_decode.py --csv tools/benchmarks/gb10-decode-2026-12-19/decode.csv --png
 ```

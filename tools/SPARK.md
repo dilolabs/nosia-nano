@@ -516,11 +516,11 @@ test registered a consumer. The engine's registry stayed empty.
   Resource contention or the wait itself may erase the benefit. Unset
   `NANO_PDL` or set it to `0` and restart to return to ordinary graph edges.
 
-The [earlier GB10 measurements](../BENCHMARK.md#90-nvfp4-kv-cache) on the
-same driver reported 52.02 decode tokens/s for E4M3 and 34.03 for NVFP4 KV
-on the experimental paged build. Those numbers informed the choice to keep
-E4M3 fixed. They are historical HTTP results from a different build and
-workload. Use the paired baseline below to judge this change.
+The [live GB10 service benchmark](../BENCHMARK.md#90-nvfp4-live-service-benchmark)
+replaced the earlier cache-mode comparison and measures the current 9.0.0
+paged-context 1,048,576-position build on NVFP4. `NANO_KV_CACHE` remains
+opt-in with E4M3 as the source default. Use the paired baseline below to
+judge this change.
 
 ## How to read the results
 

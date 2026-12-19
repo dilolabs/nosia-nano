@@ -21,27 +21,26 @@ server (`NANO_BASE_URL`, `NANO_API_KEY_FILE`, or `--base-url` and
 
 ## Measured records
 
-- `benchmarks/nvfp4-gb10-2026-12-19/` compares `NANO_KV_CACHE=e4m3` and
-  `nvfp4` over 2K-64K full-prefill sweeps with 128 greedy tokens per request
-  and the automatic MTP policy: three fresh processes per mode in the default
-  profile and one process per mode in the fast `throughput-attention`
-  profile. Summary medians: default E4M3 4,760.4 prefill / 52.02 decode
-  tok/s, NVFP4 3,538.0 / 34.03; fast E4M3 4,956.1 / 55.68, NVFP4 3,618.3 /
-  35.26. NVFP4 reduces the 1M cache from 12,079,595,520 to 3,472,883,712
-  bytes per session (3.478x). Raw CSV, metadata, summaries, tables and
-  graphs are retained in that directory, including `fast/`.
-- `benchmarks/gb10-decode-2026-12-19/` records all five GB10 decode
+- `benchmarks/nvfp4-gb10-2026-12-19/` is the live HTTP service benchmark
+  on one DGX Spark GB10 at the 9.0.0 paged-context 1,048,576-position,
+  two-session profile with NVFP4 cache. One fresh process per profile covered
+  32 frontiers from 2K to 64K with 128 greedy tokens, zero cached tokens and
+  the automatic MTP policy. Summary cells are the median of run means:
+  best decode (sparse W2) 4,850.5 prefill / 103.61 decode tok/s; max prefill
+  (sparse W2 off) 4,949.6 / 96.48. The only switch difference is
+  `NANO_GB10_SPARSE_W2`; the 1M NVFP4 cache is 3,472,883,712 bytes per
+  session (3.478x smaller than E4M3). Raw CSV, metadata, summary, tables and
+  the SVG/PNG graph are retained at the directory root.
+- `benchmarks/gb10-decode-2026-12-19/` records all five GB10 CLI decode
   experiments on fixed prompts and workloads. The fifth run establishes the
   supported NVFP4 settings: `NANO_KV_CACHE=nvfp4` with the fast switches plus
   `NANO_GB10_SPARSE_W2=1`, fixed MTP depth 3. Against `fast` on NVFP4 it
   gained +6.64% tide, +6.95% code and +8.14% prose, with a repeatability
   floor of +6.52% and full-request savings of 97.7, 113.5 and 147.7 ms.
-  First-token time rose by 22.2, 0.4 and 1.0 ms; the max-prefill suggestion
-  on NVFP4 is the same profile with `NANO_GB10_SPARSE_W2` unset, which
-  measured 831.2 / 117.5 / 117.4 ms first-token time and 65.80 / 72.44 /
-  64.27 tok/s decode. Each run's report, host record, correctness lines,
-  budgets, kernel table and counter summary are in `evidence/`; graphs and
-  `decode.csv` are at the directory root.
+  First-token time rose by 22.2, 0.4 and 1.0 ms. Each run's report, host
+  record, correctness lines, budgets, kernel table and counter summary are
+  in `evidence/`; the combined `decode.csv` is at the directory root and can
+  be plotted with `tools/plot_decode.py`.
 
 Recommended Spark decode settings are exported by
 `benchmarks/gb10-decode-2026-12-19/best-settings.sh`:
@@ -54,10 +53,11 @@ unset NANO_GB10_SPARSE_W2
 
 The script clears inherited unmeasured switches, exports NVFP4, native
 experts, GB10 projections, kernels, shared INT4, pipeline, fusion, decode
-attention, fused prefill and sparse W2, and sets `NANO_PDL=0`. Keep MTP at
-its default depth 3 (`Mode::Mtp` and `Mode::Mtp3` both map to depth 3).
-`NANO_GB10_EXPERT_REUSE` and `NANO_GB10_EXPERT_ROWS` stay unset: neither
-cleared the screen.
+attention, fused prefill and sparse W2, and sets `NANO_PDL=0`. Keep the
+server MTP policy at its default (`Mode::Mtp` and `Mode::Mtp3` both report
+depth 3). `NANO_GB10_EXPERT_REUSE` and `NANO_GB10_EXPERT_ROWS` stay unset:
+neither cleared the screen. The live service benchmark uses the same block
+with `NANO_GB10_SPARSE_W2=1` for best decode and without it for max prefill.
 
 ## HTTP context sweep and plot
 
@@ -67,27 +67,31 @@ Run `bench_sweep.py` against an idle authenticated server:
 export NANO_BASE_URL=http://127.0.0.1:8024/v1
 export NANO_API_KEY_FILE="$HOME/.config/nosia-nano/api-key"
 
-python3 tools/bench_sweep.py --expect-cache nvfp4 --label nvfp4 \
-  --commit "$(git rev-parse HEAD)" --flags "release, FP4, MTP, paged-context" \
-  --corpus corpus.txt --output run/nvfp4-1.csv
+python3 tools/bench_sweep.py --expect-cache nvfp4 --label best-nvfp4 \
+  --commit "$(git rev-parse HEAD)" \
+  --flags "release, FP4, MTP, paged-context, sessions=2, NVFP4, sparse-W2, fast" \
+  --output run/best-1.csv --meta run/best-1.meta.json
 ```
 
 Use a corpus large enough for the largest frontier. Without `--corpus` the
 tool generates a deterministic tide-log corpus large enough for the requested
 frontiers. The script rejects a busy server, an unexpected cache mode, a
-cache hit, a token-count mismatch or a non-greedy finish. Its sidecar
-`<csv>.meta.json` records server version, commit, settings, cache mode and
-corpus SHA-256 without credentials or local paths.
+cache hit, a token-count mismatch or a non-greedy finish. Its sidecar records
+server version, commit, settings, cache mode and corpus SHA-256 without
+credentials or local paths. For the live service record, the second profile
+restarts `serve` with `NANO_GB10_SPARSE_W2` unset and writes
+`prefill-1.csv`.
 
-To render a campaign, collect at least one CSV per cache mode in one
-directory (`run/e4m3-1.csv`, `run/nvfp4-1.csv`) and run:
+To render a two-profile campaign, collect at least one CSV per prefix in one
+directory (`run/best-1.csv`, `run/prefill-1.csv`) and run:
 
 ```sh
 python3 tools/plot_bench.py --data run \
-  --left-prefix e4m3 --right-prefix nvfp4 \
-  --left-label "E4M3 cache" --right-label "NVFP4 cache" \
-  --title "Nosia Nano NVFP4 KV cache on one DGX Spark / GB10" \
-  --heading "Nosia Nano KV cache throughput"
+  --left-prefix best --right-prefix prefill \
+  --left-label "Best decode: NVFP4 + sparse W2" \
+  --right-label "Max prefill: NVFP4 fast (sparse W2 off)" \
+  --title "Nosia Nano GB10 service throughput on NVFP4" \
+  --heading "Nosia Nano GB10 NVFP4 service throughput"
 ```
 
 The tool validates equal frontiers and prompt counts, rejects cached
@@ -97,7 +101,7 @@ file can override titles, labels, prefixes, colors and footer lines. For one
 sweep:
 
 ```sh
-python3 tools/plot_bench.py --single run/e4m3-1.csv -o run/e4m3-1.svg
+python3 tools/plot_bench.py --single run/best-1.csv -o run/best-1.svg
 ```
 
 ## Offline Spark decode comparison
@@ -182,10 +186,12 @@ python3 tools/plot_decode.py \
 - Compare equal launch counts in kernel traces and keep trace overhead out of
   the timing table. Nsight Compute L1TEX sectors count global load traffic
   including cache hits; DRAM traffic is not reported on this GB10 query.
-- All decode results in `benchmarks/gb10-decode-2026-12-19/` run on NVFP4
-  cache. The E4M3 cache comparison is retained in
-  `benchmarks/nvfp4-gb10-2026-12-19/` for the cache-layout tradeoff; do not
-  mix its decode rates with the NVFP4-only decode settings.
+- The live service record benchmarks only NVFP4 profiles on the current
+  paged 1,048,576-position build; the source default remains E4M3. Decode
+  rates in `benchmarks/gb10-decode-2026-12-19/` are fixed-MTP-3 CLI medians
+  from the 270,336-position build, while the live service record uses HTTP
+  serve with the automatic MTP policy; report them separately and do not
+  mix their values.
 
 Run the offline checks in `scripts/check-cpu.sh` with:
 
