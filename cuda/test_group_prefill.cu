@@ -21,6 +21,48 @@ template <class T> void compare(const T *a, const T *b, size_t count) {
     assert(!std::memcmp(a, b, count * sizeof(T)));
 }
 
+// Exercise different E4M3 exponents. Uniform scales can hide a change
+// in the cuBLASLt reduction order when a second prompt changes N.
+__global__ void varied(BF *p, int seed, float scale) {
+    int i = blockIdx.x * 256 + threadIdx.x;
+    unsigned x = (i + seed) * 2654435761u;
+    x ^= x >> 15;
+    x *= 2246822519u;
+    x ^= x >> 13;
+    int power = ((i / 16) * 317u + (x >> 27)) % 16;
+    p[i] = BF((int(x & 8191) - 4096) * scale * (1 << power));
+}
+
+void check_down(cublasLtHandle_t lt, Prompt *p, int k, const std::vector<int> &lengths) {
+    ShortBatch group{};
+    int rows = 0;
+    for (int n : lengths) {
+        group.push({}, n);
+        rows += n;
+    }
+    assert(rows <= WINDOW);
+    auto *data = alloc<uint8_t>(fp4_bytes(D, k));
+    varied<<<D * k / 256, 256>>>(p->result, 1907, 0x1p-28f);
+    auto matrix = pack_fp4<64>(p->result, data, D, k);
+    varied<<<rows * k / 256, 256>>>(p->input, 7081, 0x1p-21f);
+    Gemm g{nullptr, p, rows};
+    g.lt = lt;
+    g.group = &group;
+    g.quantize(k);
+    g.low_project(matrix, nullptr, D, k, p->update);
+    assert(g.status == CUBLAS_STATUS_SUCCESS);
+    group.each([&](Lane, int base, int n) {
+        Gemm part{nullptr, p, n};
+        part.lt = lt;
+        part.low_input = pack_fp4<4>(p->input + base * k, p->low, n, k);
+        part.low_project(matrix, nullptr, D, k, p->result + base * D);
+        assert(part.status == CUBLAS_STATUS_SUCCESS);
+    });
+    compare(p->update, p->result, rows * D);
+    assert(!cudaFree(data));
+    printf("%d rows: identical NVFP4 down projection with K=%d\n", rows, k);
+}
+
 void check(cublasHandle_t handle, cublasLtHandle_t lt, Prompt *p, const std::vector<int> &lengths) {
     ShortBatch group{};
     constexpr int layer = 1;
@@ -102,7 +144,6 @@ void check(cublasHandle_t handle, cublasLtHandle_t lt, Prompt *p, const std::vec
     }
     compare(actual, ref, rows * Q);
     compare(mix, p->input, rows * 4096);
-    // The FP4 projection uses the combined shape, unlike the BF16 router.
     // Repack each segment independently for the reference, including its
     // padded E4M3 scale tiles and its own cuBLASLt algorithm selection.
     auto *data = alloc<uint8_t>(fp4_bytes(Q, D));
@@ -176,6 +217,9 @@ int main() {
     assert(cublasCreate(&handle) == CUBLAS_STATUS_SUCCESS);
     assert(cublasLtCreate(&lt) == CUBLAS_STATUS_SUCCESS);
     assert(cublasSetStream(handle, cudaStreamPerThread) == CUBLAS_STATUS_SUCCESS);
+    check_down(lt, p, 12288, {52, 56, 54, 52, 56, 54, 52, 56});
+    check_down(lt, p, 4096, {127, 128, 129, 130, 131, 132, 133, 134});
+    check_down(lt, p, 12288, {1, 2047});
     check(handle, lt, p, {1, 2, 3, 5, 65, 127, 132, 135});
     check(handle, lt, p, {52, 52, 52, 54, 54, 56, 56, 56});
     check(handle, lt, p, {256, 256, 256, 256, 256, 256, 256, 256});

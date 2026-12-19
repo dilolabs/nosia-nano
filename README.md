@@ -563,9 +563,11 @@ the same prompts before enabling this in a deployment.
 
 `NANO_GROUP_PREFILL=1` accepts only ordinary greedy requests, in scheduler
 order, with no delay to fill the batch. Images, scoring, constraints,
-sampling and cache hits use individual prefill. The group shares FP4 and
-expert projections. Each prompt has separate recurrent state, attention,
-draft history, prefix checkpoints and output selection.
+sampling and cache hits use individual prefill. The group shares FP4 packing
+and routed expert projections. Dense FP4 and BF16 projections keep each
+prompt's matrix dimensions to preserve reduction order. Each prompt has
+separate recurrent state, attention, draft history, prefix checkpoints and
+output selection.
 
 `NANO_WIDE_MTP=1` requires eight ordinary greedy text sessions with two
 target positions left inside each dense window and at least two tokens

@@ -15,6 +15,11 @@ inline Nvfp4 fp4_layout(uint8_t *dest, int rows, int k) {
 }
 
 // cuBLASLt groups four adjacent E4M3 scales for each row in a 128 x 4 tile.
+__device__ inline int fp4_scale_index(int row, int col, int k) {
+    int tile = (row / 128) * (k / 64) + col / 4;
+    return tile * 512 + (row % 32) * 16 + (row % 128) / 32 * 4 + col % 4;
+}
+
 // Multipliers put small weights and activations in the normal scale range.
 template <int Factor, bool MX, bool Activate>
 __device__ inline void pack_fp4_block(const BF *src, Nvfp4 out, int k, int block) {
@@ -42,8 +47,7 @@ __device__ inline void pack_fp4_block(const BF *src, Nvfp4 out, int k, int block
         }
     }
     __nv_fp8_e4m3 scale(peak * (Factor / 6.f));
-    int tile = (row / 128) * (k / 64) + col / 4;
-    out.scales[tile * 512 + (row % 32) * 16 + (row % 128) / 32 * 4 + col % 4] = scale.__x;
+    out.scales[fp4_scale_index(row, col, k)] = scale.__x;
     float inv = scale.__x ? Factor / float(scale) : 0.f;
     alignas(8) uint8_t bytes[8];
 #pragma unroll

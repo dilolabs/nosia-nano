@@ -658,8 +658,17 @@ __global__ void causal_softmax(const float *scores, BF *p, int first, int width)
             p[i] = BF(v[i / 256] * sum);
 }
 
-// Cold prompts share token-wise projections. Every operation with a causal
-// dependency starts again at row zero in its own session.
+// FP4 values are row-major but the scales must start at a tile boundary
+// for each independent cuBLASLt call. Copy four scales without requantizing.
+__global__ void segment_scales(const uint8_t *src, uint8_t *dst, int start, int n, int k) {
+    int row = blockIdx.y * 128 + threadIdx.x;
+    int col = blockIdx.x * 4;
+    if (row < n)
+        memcpy(dst + fp4_scale_index(row, col, k), src + fp4_scale_index(start + row, col, k), 4);
+}
+
+// Cold prompts share packing and expert projections. Every operation with
+// a causal dependency starts again at row zero in its own session.
 struct Gemm;
 struct ShortBatch {
     int count = 0;
@@ -730,7 +739,24 @@ struct Gemm {
     const ShortBatch *group = nullptr;
     void quantize(int k) { low_input = pack_fp4<4>(p->input, p->low, n, k); }
     void low_project(Nvfp4 w, float *out, int rows, int k, BF *dst) {
-        if (status == CUBLAS_STATUS_SUCCESS)
+        if (group) {
+            // Changing N can change the split-K reduction even for the same
+            // packed input. Preserve the individual prompt shapes. Reuse the
+            // unused tail of low on the same stream for unaligned scale tiles.
+            constexpr size_t offset = fp4_bytes(WINDOW, 12288);
+            static_assert(offset + WINDOW * 12288 / 16 <= sizeof(Prompt::low));
+            group->each([&](Lane, int start, int count) {
+                if (status != CUBLAS_STATUS_SUCCESS)
+                    return;
+                Nvfp4 x{low_input.values + start * (k / 2), low_input.scales + start * (k / 16)};
+                if (start % 128) {
+                    x.scales = p->low + offset;
+                    segment_scales<<<dim3(k / 64, (count + 127) / 128), 128>>>(
+                        low_input.scales, x.scales, start, count, k);
+                }
+                status = fp4_gemm(lt, p->workspace, w, x, dst + start * rows, rows, count, k);
+            });
+        } else if (status == CUBLAS_STATUS_SUCCESS)
             status = fp4_gemm(lt, p->workspace, w, low_input, dst, rows, n, k);
         if (out && status == CUBLAS_STATUS_SUCCESS)
             cast_rows<<<rows * n / 256, 256>>>(p->result, out, rows * n);
@@ -767,8 +793,8 @@ struct Gemm {
         // Keep the original cuBLAS reductions for DSA weights, GDP decay
         // and the 128-column index keys (which change at 8192 rows).
         int step = rows <= 24 ? WINDOW : rows == 128 ? PAIR_ROWS : n;
-        // Group the NVFP4 projections, but keep the serial cuBLAS shape for
-        // BF16: even one changed router score can change the next layer.
+        // Keep the serial cuBLAS shape for BF16 as well: even one changed
+        // router score can change the next layer.
         for (int i = 0, part = 0; i < n && status == CUBLAS_STATUS_SUCCESS; i += step) {
             if (group)
                 step = group->lengths[part++];
