@@ -1,0 +1,1648 @@
+{
+  "e4m3": {
+    "repeats": 3,
+    "frontiers": [
+      {
+        "frontier_tokens": 2048,
+        "actual_prompt_tokens": 2048,
+        "generated_tokens": 128,
+        "prefill_tps": {
+          "runs": [
+            5241.7569,
+            5279.3397,
+            5217.2463
+          ],
+          "median": 5241.7569,
+          "min": 5217.2463,
+          "max": 5279.3397
+        },
+        "gen_tps": {
+          "runs": [
+            51.7593,
+            51.929,
+            51.4564
+          ],
+          "median": 51.7593,
+          "min": 51.4564,
+          "max": 51.929
+        }
+      },
+      {
+        "frontier_tokens": 4096,
+        "actual_prompt_tokens": 4096,
+        "generated_tokens": 128,
+        "prefill_tps": {
+          "runs": [
+            4960.3619,
+            4954.6619,
+            4907.555
+          ],
+          "median": 4954.6619,
+          "min": 4907.555,
+          "max": 4960.3619
+        },
+        "gen_tps": {
+          "runs": [
+            52.9835,
+            52.814,
+            52.6725
+          ],
+          "median": 52.814,
+          "min": 52.6725,
+          "max": 52.9835
+        }
+      },
+      {
+        "frontier_tokens": 6144,
+        "actual_prompt_tokens": 6144,
+        "generated_tokens": 128,
+        "prefill_tps": {
+          "runs": [
+            5132.0563,
+            5118.1334,
+            5113.9997
+          ],
+          "median": 5118.1334,
+          "min": 5113.9997,
+          "max": 5132.0563
+        },
+        "gen_tps": {
+          "runs": [
+            51.5689,
+            51.4771,
+            51.1316
+          ],
+          "median": 51.4771,
+          "min": 51.1316,
+          "max": 51.5689
+        }
+      },
+      {
+        "frontier_tokens": 8192,
+        "actual_prompt_tokens": 8192,
+        "generated_tokens": 128,
+        "prefill_tps": {
+          "runs": [
+            5005.1381,
+            4983.5463,
+            4949.4519
+          ],
+          "median": 4983.5463,
+          "min": 4949.4519,
+          "max": 5005.1381
+        },
+        "gen_tps": {
+          "runs": [
+            52.6275,
+            52.6486,
+            52.3583
+          ],
+          "median": 52.6275,
+          "min": 52.3583,
+          "max": 52.6486
+        }
+      },
+      {
+        "frontier_tokens": 10240,
+        "actual_prompt_tokens": 10240,
+        "generated_tokens": 128,
+        "prefill_tps": {
+          "runs": [
+            5079.2332,
+            5072.4121,
+            5043.2567
+          ],
+          "median": 5072.4121,
+          "min": 5043.2567,
+          "max": 5079.2332
+        },
+        "gen_tps": {
+          "runs": [
+            49.5864,
+            49.5308,
+            49.1458
+          ],
+          "median": 49.5308,
+          "min": 49.1458,
+          "max": 49.5864
+        }
+      },
+      {
+        "frontier_tokens": 12288,
+        "actual_prompt_tokens": 12288,
+        "generated_tokens": 128,
+        "prefill_tps": {
+          "runs": [
+            4987.1739,
+            5008.0207,
+            4956.7368
+          ],
+          "median": 4987.1739,
+          "min": 4956.7368,
+          "max": 5008.0207
+        },
+        "gen_tps": {
+          "runs": [
+            51.753,
+            51.6183,
+            51.251
+          ],
+          "median": 51.6183,
+          "min": 51.251,
+          "max": 51.753
+        }
+      },
+      {
+        "frontier_tokens": 14336,
+        "actual_prompt_tokens": 14336,
+        "generated_tokens": 128,
+        "prefill_tps": {
+          "runs": [
+            5061.8409,
+            5040.3753,
+            5010.2767
+          ],
+          "median": 5040.3753,
+          "min": 5010.2767,
+          "max": 5061.8409
+        },
+        "gen_tps": {
+          "runs": [
+            75.0476,
+            75.4863,
+            74.7325
+          ],
+          "median": 75.0476,
+          "min": 74.7325,
+          "max": 75.4863
+        }
+      },
+      {
+        "frontier_tokens": 16384,
+        "actual_prompt_tokens": 16384,
+        "generated_tokens": 128,
+        "prefill_tps": {
+          "runs": [
+            4971.5541,
+            4968.1169,
+            4946.1608
+          ],
+          "median": 4968.1169,
+          "min": 4946.1608,
+          "max": 4971.5541
+        },
+        "gen_tps": {
+          "runs": [
+            52.0248,
+            51.7837,
+            51.5389
+          ],
+          "median": 51.7837,
+          "min": 51.5389,
+          "max": 52.0248
+        }
+      },
+      {
+        "frontier_tokens": 18432,
+        "actual_prompt_tokens": 18432,
+        "generated_tokens": 128,
+        "prefill_tps": {
+          "runs": [
+            4988.7904,
+            4989.0813,
+            4943.2183
+          ],
+          "median": 4988.7904,
+          "min": 4943.2183,
+          "max": 4989.0813
+        },
+        "gen_tps": {
+          "runs": [
+            52.6652,
+            52.662,
+            52.2962
+          ],
+          "median": 52.662,
+          "min": 52.2962,
+          "max": 52.6652
+        }
+      },
+      {
+        "frontier_tokens": 20480,
+        "actual_prompt_tokens": 20480,
+        "generated_tokens": 128,
+        "prefill_tps": {
+          "runs": [
+            4925.1969,
+            4909.3114,
+            4876.912
+          ],
+          "median": 4909.3114,
+          "min": 4876.912,
+          "max": 4925.1969
+        },
+        "gen_tps": {
+          "runs": [
+            49.9468,
+            49.9057,
+            49.4613
+          ],
+          "median": 49.9057,
+          "min": 49.4613,
+          "max": 49.9468
+        }
+      },
+      {
+        "frontier_tokens": 22528,
+        "actual_prompt_tokens": 22528,
+        "generated_tokens": 128,
+        "prefill_tps": {
+          "runs": [
+            4932.1658,
+            4916.2718,
+            4896.3157
+          ],
+          "median": 4916.2718,
+          "min": 4896.3157,
+          "max": 4932.1658
+        },
+        "gen_tps": {
+          "runs": [
+            51.541,
+            51.5634,
+            51.1616
+          ],
+          "median": 51.541,
+          "min": 51.1616,
+          "max": 51.5634
+        }
+      },
+      {
+        "frontier_tokens": 24576,
+        "actual_prompt_tokens": 24576,
+        "generated_tokens": 128,
+        "prefill_tps": {
+          "runs": [
+            4871.6954,
+            4856.1176,
+            4826.2299
+          ],
+          "median": 4856.1176,
+          "min": 4826.2299,
+          "max": 4871.6954
+        },
+        "gen_tps": {
+          "runs": [
+            48.6419,
+            48.9233,
+            48.3275
+          ],
+          "median": 48.6419,
+          "min": 48.3275,
+          "max": 48.9233
+        }
+      },
+      {
+        "frontier_tokens": 26624,
+        "actual_prompt_tokens": 26624,
+        "generated_tokens": 128,
+        "prefill_tps": {
+          "runs": [
+            4868.6553,
+            4864.7865,
+            4841.9551
+          ],
+          "median": 4864.7865,
+          "min": 4841.9551,
+          "max": 4868.6553
+        },
+        "gen_tps": {
+          "runs": [
+            53.3377,
+            53.1053,
+            52.8206
+          ],
+          "median": 53.1053,
+          "min": 52.8206,
+          "max": 53.3377
+        }
+      },
+      {
+        "frontier_tokens": 28672,
+        "actual_prompt_tokens": 28672,
+        "generated_tokens": 128,
+        "prefill_tps": {
+          "runs": [
+            4817.566,
+            4793.7679,
+            4782.9362
+          ],
+          "median": 4793.7679,
+          "min": 4782.9362,
+          "max": 4817.566
+        },
+        "gen_tps": {
+          "runs": [
+            51.2198,
+            51.1034,
+            50.7671
+          ],
+          "median": 51.1034,
+          "min": 50.7671,
+          "max": 51.2198
+        }
+      },
+      {
+        "frontier_tokens": 30720,
+        "actual_prompt_tokens": 30720,
+        "generated_tokens": 128,
+        "prefill_tps": {
+          "runs": [
+            4821.6888,
+            4792.6683,
+            4783.5178
+          ],
+          "median": 4792.6683,
+          "min": 4783.5178,
+          "max": 4821.6888
+        },
+        "gen_tps": {
+          "runs": [
+            54.0032,
+            53.9954,
+            53.4249
+          ],
+          "median": 53.9954,
+          "min": 53.4249,
+          "max": 54.0032
+        }
+      },
+      {
+        "frontier_tokens": 32768,
+        "actual_prompt_tokens": 32768,
+        "generated_tokens": 128,
+        "prefill_tps": {
+          "runs": [
+            4763.6816,
+            4740.3074,
+            4725.835
+          ],
+          "median": 4740.3074,
+          "min": 4725.835,
+          "max": 4763.6816
+        },
+        "gen_tps": {
+          "runs": [
+            50.9755,
+            50.7374,
+            50.4468
+          ],
+          "median": 50.7374,
+          "min": 50.4468,
+          "max": 50.9755
+        }
+      },
+      {
+        "frontier_tokens": 34816,
+        "actual_prompt_tokens": 34816,
+        "generated_tokens": 128,
+        "prefill_tps": {
+          "runs": [
+            4749.6267,
+            4732.5364,
+            4729.0184
+          ],
+          "median": 4732.5364,
+          "min": 4729.0184,
+          "max": 4749.6267
+        },
+        "gen_tps": {
+          "runs": [
+            52.5734,
+            52.6514,
+            52.2055
+          ],
+          "median": 52.5734,
+          "min": 52.2055,
+          "max": 52.6514
+        }
+      },
+      {
+        "frontier_tokens": 36864,
+        "actual_prompt_tokens": 36864,
+        "generated_tokens": 128,
+        "prefill_tps": {
+          "runs": [
+            4617.3189,
+            4699.1633,
+            4678.6714
+          ],
+          "median": 4678.6714,
+          "min": 4617.3189,
+          "max": 4699.1633
+        },
+        "gen_tps": {
+          "runs": [
+            46.947,
+            46.7493,
+            46.6305
+          ],
+          "median": 46.7493,
+          "min": 46.6305,
+          "max": 46.947
+        }
+      },
+      {
+        "frontier_tokens": 38912,
+        "actual_prompt_tokens": 38912,
+        "generated_tokens": 128,
+        "prefill_tps": {
+          "runs": [
+            4708.9017,
+            4676.1058,
+            4678.2607
+          ],
+          "median": 4678.2607,
+          "min": 4676.1058,
+          "max": 4708.9017
+        },
+        "gen_tps": {
+          "runs": [
+            48.1731,
+            48.0361,
+            47.7264
+          ],
+          "median": 48.0361,
+          "min": 47.7264,
+          "max": 48.1731
+        }
+      },
+      {
+        "frontier_tokens": 40960,
+        "actual_prompt_tokens": 40960,
+        "generated_tokens": 128,
+        "prefill_tps": {
+          "runs": [
+            4658.322,
+            4645.0917,
+            4636.3122
+          ],
+          "median": 4645.0917,
+          "min": 4636.3122,
+          "max": 4658.322
+        },
+        "gen_tps": {
+          "runs": [
+            56.1747,
+            56.1128,
+            55.8075
+          ],
+          "median": 56.1128,
+          "min": 55.8075,
+          "max": 56.1747
+        }
+      },
+      {
+        "frontier_tokens": 43008,
+        "actual_prompt_tokens": 43008,
+        "generated_tokens": 128,
+        "prefill_tps": {
+          "runs": [
+            4658.4924,
+            4636.73,
+            4640.16
+          ],
+          "median": 4640.16,
+          "min": 4636.73,
+          "max": 4658.4924
+        },
+        "gen_tps": {
+          "runs": [
+            52.9221,
+            53.1557,
+            52.5636
+          ],
+          "median": 52.9221,
+          "min": 52.5636,
+          "max": 53.1557
+        }
+      },
+      {
+        "frontier_tokens": 45056,
+        "actual_prompt_tokens": 45056,
+        "generated_tokens": 128,
+        "prefill_tps": {
+          "runs": [
+            4617.1095,
+            4596.6671,
+            4587.892
+          ],
+          "median": 4596.6671,
+          "min": 4587.892,
+          "max": 4617.1095
+        },
+        "gen_tps": {
+          "runs": [
+            52.1529,
+            51.8246,
+            51.6435
+          ],
+          "median": 51.8246,
+          "min": 51.6435,
+          "max": 52.1529
+        }
+      },
+      {
+        "frontier_tokens": 47104,
+        "actual_prompt_tokens": 47104,
+        "generated_tokens": 128,
+        "prefill_tps": {
+          "runs": [
+            4612.4996,
+            4598.8957,
+            4589.8244
+          ],
+          "median": 4598.8957,
+          "min": 4589.8244,
+          "max": 4612.4996
+        },
+        "gen_tps": {
+          "runs": [
+            52.9937,
+            53.1724,
+            52.6839
+          ],
+          "median": 52.9937,
+          "min": 52.6839,
+          "max": 53.1724
+        }
+      },
+      {
+        "frontier_tokens": 49152,
+        "actual_prompt_tokens": 49152,
+        "generated_tokens": 128,
+        "prefill_tps": {
+          "runs": [
+            4584.8117,
+            4565.2375,
+            4555.4592
+          ],
+          "median": 4565.2375,
+          "min": 4555.4592,
+          "max": 4584.8117
+        },
+        "gen_tps": {
+          "runs": [
+            50.7072,
+            50.3259,
+            50.64
+          ],
+          "median": 50.64,
+          "min": 50.3259,
+          "max": 50.7072
+        }
+      },
+      {
+        "frontier_tokens": 51200,
+        "actual_prompt_tokens": 51200,
+        "generated_tokens": 128,
+        "prefill_tps": {
+          "runs": [
+            4580.2459,
+            4559.4492,
+            4548.5648
+          ],
+          "median": 4559.4492,
+          "min": 4548.5648,
+          "max": 4580.2459
+        },
+        "gen_tps": {
+          "runs": [
+            52.295,
+            52.4091,
+            52.2296
+          ],
+          "median": 52.295,
+          "min": 52.2296,
+          "max": 52.4091
+        }
+      },
+      {
+        "frontier_tokens": 53248,
+        "actual_prompt_tokens": 53248,
+        "generated_tokens": 128,
+        "prefill_tps": {
+          "runs": [
+            4533.9853,
+            4521.9039,
+            4523.4633
+          ],
+          "median": 4523.4633,
+          "min": 4521.9039,
+          "max": 4533.9853
+        },
+        "gen_tps": {
+          "runs": [
+            50.6314,
+            50.617,
+            50.379
+          ],
+          "median": 50.617,
+          "min": 50.379,
+          "max": 50.6314
+        }
+      },
+      {
+        "frontier_tokens": 55296,
+        "actual_prompt_tokens": 55296,
+        "generated_tokens": 128,
+        "prefill_tps": {
+          "runs": [
+            4528.7916,
+            4518.4513,
+            4515.5566
+          ],
+          "median": 4518.4513,
+          "min": 4515.5566,
+          "max": 4528.7916
+        },
+        "gen_tps": {
+          "runs": [
+            49.1482,
+            49.3814,
+            48.9464
+          ],
+          "median": 49.1482,
+          "min": 48.9464,
+          "max": 49.3814
+        }
+      },
+      {
+        "frontier_tokens": 57344,
+        "actual_prompt_tokens": 57344,
+        "generated_tokens": 128,
+        "prefill_tps": {
+          "runs": [
+            4496.5908,
+            4488.1775,
+            4483.5262
+          ],
+          "median": 4488.1775,
+          "min": 4483.5262,
+          "max": 4496.5908
+        },
+        "gen_tps": {
+          "runs": [
+            48.1186,
+            47.9905,
+            48.1036
+          ],
+          "median": 48.1036,
+          "min": 47.9905,
+          "max": 48.1186
+        }
+      },
+      {
+        "frontier_tokens": 59392,
+        "actual_prompt_tokens": 59392,
+        "generated_tokens": 128,
+        "prefill_tps": {
+          "runs": [
+            4496.17,
+            4485.5992,
+            4479.5723
+          ],
+          "median": 4485.5992,
+          "min": 4479.5723,
+          "max": 4496.17
+        },
+        "gen_tps": {
+          "runs": [
+            50.2478,
+            50.2502,
+            50.1118
+          ],
+          "median": 50.2478,
+          "min": 50.1118,
+          "max": 50.2502
+        }
+      },
+      {
+        "frontier_tokens": 61440,
+        "actual_prompt_tokens": 61440,
+        "generated_tokens": 128,
+        "prefill_tps": {
+          "runs": [
+            4458.4541,
+            4457.316,
+            4442.3244
+          ],
+          "median": 4457.316,
+          "min": 4442.3244,
+          "max": 4458.4541
+        },
+        "gen_tps": {
+          "runs": [
+            48.195,
+            47.938,
+            47.7795
+          ],
+          "median": 47.938,
+          "min": 47.7795,
+          "max": 48.195
+        }
+      },
+      {
+        "frontier_tokens": 63488,
+        "actual_prompt_tokens": 63488,
+        "generated_tokens": 128,
+        "prefill_tps": {
+          "runs": [
+            4455.7401,
+            4447.992,
+            4442.8267
+          ],
+          "median": 4447.992,
+          "min": 4442.8267,
+          "max": 4455.7401
+        },
+        "gen_tps": {
+          "runs": [
+            48.7445,
+            49.0254,
+            48.5627
+          ],
+          "median": 48.7445,
+          "min": 48.5627,
+          "max": 49.0254
+        }
+      },
+      {
+        "frontier_tokens": 65536,
+        "actual_prompt_tokens": 65536,
+        "generated_tokens": 128,
+        "prefill_tps": {
+          "runs": [
+            4424.7742,
+            4417.6471,
+            4412.9959
+          ],
+          "median": 4417.6471,
+          "min": 4412.9959,
+          "max": 4424.7742
+        },
+        "gen_tps": {
+          "runs": [
+            55.8915,
+            55.6828,
+            55.2561
+          ],
+          "median": 55.6828,
+          "min": 55.2561,
+          "max": 55.8915
+        }
+      }
+    ],
+    "metrics": {
+      "prefill_tps": {
+        "run_means": [
+          4769.0746875,
+          4760.43381875,
+          4742.6885125
+        ],
+        "median_run_mean": 4760.43381875
+      },
+      "gen_tps": {
+        "run_means": [
+          52.04994375,
+          52.018946875,
+          51.69570625
+        ],
+        "median_run_mean": 52.018946875
+      }
+    }
+  },
+  "nvfp4": {
+    "repeats": 3,
+    "frontiers": [
+      {
+        "frontier_tokens": 2048,
+        "actual_prompt_tokens": 2048,
+        "generated_tokens": 128,
+        "prefill_tps": {
+          "runs": [
+            5068.9658,
+            5090.8274,
+            5044.2116
+          ],
+          "median": 5068.9658,
+          "min": 5044.2116,
+          "max": 5090.8274
+        },
+        "gen_tps": {
+          "runs": [
+            33.6677,
+            33.635,
+            33.5832
+          ],
+          "median": 33.635,
+          "min": 33.5832,
+          "max": 33.6677
+        }
+      },
+      {
+        "frontier_tokens": 4096,
+        "actual_prompt_tokens": 4096,
+        "generated_tokens": 128,
+        "prefill_tps": {
+          "runs": [
+            4206.2736,
+            4189.7049,
+            4185.2651
+          ],
+          "median": 4189.7049,
+          "min": 4185.2651,
+          "max": 4206.2736
+        },
+        "gen_tps": {
+          "runs": [
+            32.9502,
+            32.9845,
+            32.9983
+          ],
+          "median": 32.9845,
+          "min": 32.9502,
+          "max": 32.9983
+        }
+      },
+      {
+        "frontier_tokens": 6144,
+        "actual_prompt_tokens": 6144,
+        "generated_tokens": 128,
+        "prefill_tps": {
+          "runs": [
+            4112.1157,
+            4092.0651,
+            4087.6368
+          ],
+          "median": 4092.0651,
+          "min": 4087.6368,
+          "max": 4112.1157
+        },
+        "gen_tps": {
+          "runs": [
+            32.4191,
+            32.482,
+            32.4185
+          ],
+          "median": 32.4191,
+          "min": 32.4185,
+          "max": 32.482
+        }
+      },
+      {
+        "frontier_tokens": 8192,
+        "actual_prompt_tokens": 8192,
+        "generated_tokens": 128,
+        "prefill_tps": {
+          "runs": [
+            3917.2376,
+            3893.3504,
+            3886.4461
+          ],
+          "median": 3893.3504,
+          "min": 3886.4461,
+          "max": 3917.2376
+        },
+        "gen_tps": {
+          "runs": [
+            32.3104,
+            32.3505,
+            32.2983
+          ],
+          "median": 32.3104,
+          "min": 32.2983,
+          "max": 32.3505
+        }
+      },
+      {
+        "frontier_tokens": 10240,
+        "actual_prompt_tokens": 10240,
+        "generated_tokens": 128,
+        "prefill_tps": {
+          "runs": [
+            3881.4897,
+            3889.0183,
+            3867.1782
+          ],
+          "median": 3881.4897,
+          "min": 3867.1782,
+          "max": 3889.0183
+        },
+        "gen_tps": {
+          "runs": [
+            33.681,
+            33.8002,
+            33.7559
+          ],
+          "median": 33.7559,
+          "min": 33.681,
+          "max": 33.8002
+        }
+      },
+      {
+        "frontier_tokens": 12288,
+        "actual_prompt_tokens": 12288,
+        "generated_tokens": 128,
+        "prefill_tps": {
+          "runs": [
+            3796.4535,
+            3803.8387,
+            3781.0741
+          ],
+          "median": 3796.4535,
+          "min": 3781.0741,
+          "max": 3803.8387
+        },
+        "gen_tps": {
+          "runs": [
+            40.717,
+            40.5846,
+            40.6285
+          ],
+          "median": 40.6285,
+          "min": 40.5846,
+          "max": 40.717
+        }
+      },
+      {
+        "frontier_tokens": 14336,
+        "actual_prompt_tokens": 14336,
+        "generated_tokens": 128,
+        "prefill_tps": {
+          "runs": [
+            3783.1247,
+            3779.1486,
+            3763.3404
+          ],
+          "median": 3779.1486,
+          "min": 3763.3404,
+          "max": 3783.1247
+        },
+        "gen_tps": {
+          "runs": [
+            37.8468,
+            37.8748,
+            37.8817
+          ],
+          "median": 37.8748,
+          "min": 37.8468,
+          "max": 37.8817
+        }
+      },
+      {
+        "frontier_tokens": 16384,
+        "actual_prompt_tokens": 16384,
+        "generated_tokens": 128,
+        "prefill_tps": {
+          "runs": [
+            3716.4905,
+            3717.1137,
+            3690.0952
+          ],
+          "median": 3716.4905,
+          "min": 3690.0952,
+          "max": 3717.1137
+        },
+        "gen_tps": {
+          "runs": [
+            38.7287,
+            38.7964,
+            38.7646
+          ],
+          "median": 38.7646,
+          "min": 38.7287,
+          "max": 38.7964
+        }
+      },
+      {
+        "frontier_tokens": 18432,
+        "actual_prompt_tokens": 18432,
+        "generated_tokens": 128,
+        "prefill_tps": {
+          "runs": [
+            3695.5507,
+            3693.7704,
+            3683.195
+          ],
+          "median": 3693.7704,
+          "min": 3683.195,
+          "max": 3695.5507
+        },
+        "gen_tps": {
+          "runs": [
+            37.1785,
+            37.2181,
+            37.2412
+          ],
+          "median": 37.2181,
+          "min": 37.1785,
+          "max": 37.2412
+        }
+      },
+      {
+        "frontier_tokens": 20480,
+        "actual_prompt_tokens": 20480,
+        "generated_tokens": 128,
+        "prefill_tps": {
+          "runs": [
+            3638.4189,
+            3630.5447,
+            3617.9312
+          ],
+          "median": 3630.5447,
+          "min": 3617.9312,
+          "max": 3638.4189
+        },
+        "gen_tps": {
+          "runs": [
+            33.0003,
+            33.0669,
+            32.9458
+          ],
+          "median": 33.0003,
+          "min": 32.9458,
+          "max": 33.0669
+        }
+      },
+      {
+        "frontier_tokens": 22528,
+        "actual_prompt_tokens": 22528,
+        "generated_tokens": 128,
+        "prefill_tps": {
+          "runs": [
+            3629.6745,
+            3626.8283,
+            3601.057
+          ],
+          "median": 3626.8283,
+          "min": 3601.057,
+          "max": 3629.6745
+        },
+        "gen_tps": {
+          "runs": [
+            34.6846,
+            34.5918,
+            34.6457
+          ],
+          "median": 34.6457,
+          "min": 34.5918,
+          "max": 34.6846
+        }
+      },
+      {
+        "frontier_tokens": 24576,
+        "actual_prompt_tokens": 24576,
+        "generated_tokens": 128,
+        "prefill_tps": {
+          "runs": [
+            3571.8905,
+            3560.8433,
+            3560.5655
+          ],
+          "median": 3560.8433,
+          "min": 3560.5655,
+          "max": 3571.8905
+        },
+        "gen_tps": {
+          "runs": [
+            38.4982,
+            38.5815,
+            38.4047
+          ],
+          "median": 38.4982,
+          "min": 38.4047,
+          "max": 38.5815
+        }
+      },
+      {
+        "frontier_tokens": 26624,
+        "actual_prompt_tokens": 26624,
+        "generated_tokens": 128,
+        "prefill_tps": {
+          "runs": [
+            3568.7446,
+            3557.0644,
+            3539.3289
+          ],
+          "median": 3557.0644,
+          "min": 3539.3289,
+          "max": 3568.7446
+        },
+        "gen_tps": {
+          "runs": [
+            32.6422,
+            32.6923,
+            32.6619
+          ],
+          "median": 32.6619,
+          "min": 32.6422,
+          "max": 32.6923
+        }
+      },
+      {
+        "frontier_tokens": 28672,
+        "actual_prompt_tokens": 28672,
+        "generated_tokens": 128,
+        "prefill_tps": {
+          "runs": [
+            3515.287,
+            3513.0525,
+            3494.9136
+          ],
+          "median": 3513.0525,
+          "min": 3494.9136,
+          "max": 3515.287
+        },
+        "gen_tps": {
+          "runs": [
+            31.072,
+            31.1258,
+            31.1202
+          ],
+          "median": 31.1202,
+          "min": 31.072,
+          "max": 31.1258
+        }
+      },
+      {
+        "frontier_tokens": 30720,
+        "actual_prompt_tokens": 30720,
+        "generated_tokens": 128,
+        "prefill_tps": {
+          "runs": [
+            3500.9191,
+            3496.658,
+            3485.603
+          ],
+          "median": 3496.658,
+          "min": 3485.603,
+          "max": 3500.9191
+        },
+        "gen_tps": {
+          "runs": [
+            31.6261,
+            31.6602,
+            31.5474
+          ],
+          "median": 31.6261,
+          "min": 31.5474,
+          "max": 31.6602
+        }
+      },
+      {
+        "frontier_tokens": 32768,
+        "actual_prompt_tokens": 32768,
+        "generated_tokens": 128,
+        "prefill_tps": {
+          "runs": [
+            3451.6201,
+            3449.4827,
+            3437.21
+          ],
+          "median": 3449.4827,
+          "min": 3437.21,
+          "max": 3451.6201
+        },
+        "gen_tps": {
+          "runs": [
+            31.8664,
+            31.8395,
+            31.8245
+          ],
+          "median": 31.8395,
+          "min": 31.8245,
+          "max": 31.8664
+        }
+      },
+      {
+        "frontier_tokens": 34816,
+        "actual_prompt_tokens": 34816,
+        "generated_tokens": 128,
+        "prefill_tps": {
+          "runs": [
+            3441.3647,
+            3436.7038,
+            3426.7617
+          ],
+          "median": 3436.7038,
+          "min": 3426.7617,
+          "max": 3441.3647
+        },
+        "gen_tps": {
+          "runs": [
+            33.6839,
+            33.6873,
+            33.7306
+          ],
+          "median": 33.6873,
+          "min": 33.6839,
+          "max": 33.7306
+        }
+      },
+      {
+        "frontier_tokens": 36864,
+        "actual_prompt_tokens": 36864,
+        "generated_tokens": 128,
+        "prefill_tps": {
+          "runs": [
+            3403.3872,
+            3396.6328,
+            3390.8414
+          ],
+          "median": 3396.6328,
+          "min": 3390.8414,
+          "max": 3403.3872
+        },
+        "gen_tps": {
+          "runs": [
+            32.7792,
+            32.9157,
+            32.8491
+          ],
+          "median": 32.8491,
+          "min": 32.7792,
+          "max": 32.9157
+        }
+      },
+      {
+        "frontier_tokens": 38912,
+        "actual_prompt_tokens": 38912,
+        "generated_tokens": 128,
+        "prefill_tps": {
+          "runs": [
+            3391.081,
+            3385.9397,
+            3383.2708
+          ],
+          "median": 3385.9397,
+          "min": 3383.2708,
+          "max": 3391.081
+        },
+        "gen_tps": {
+          "runs": [
+            32.8264,
+            32.6941,
+            32.7396
+          ],
+          "median": 32.7396,
+          "min": 32.6941,
+          "max": 32.8264
+        }
+      },
+      {
+        "frontier_tokens": 40960,
+        "actual_prompt_tokens": 40960,
+        "generated_tokens": 128,
+        "prefill_tps": {
+          "runs": [
+            3357.355,
+            3348.5012,
+            3344.4152
+          ],
+          "median": 3348.5012,
+          "min": 3344.4152,
+          "max": 3357.355
+        },
+        "gen_tps": {
+          "runs": [
+            33.7285,
+            33.7959,
+            33.7245
+          ],
+          "median": 33.7285,
+          "min": 33.7245,
+          "max": 33.7959
+        }
+      },
+      {
+        "frontier_tokens": 43008,
+        "actual_prompt_tokens": 43008,
+        "generated_tokens": 128,
+        "prefill_tps": {
+          "runs": [
+            3345.0467,
+            3342.8953,
+            3332.9614
+          ],
+          "median": 3342.8953,
+          "min": 3332.9614,
+          "max": 3345.0467
+        },
+        "gen_tps": {
+          "runs": [
+            31.7097,
+            31.7228,
+            31.6916
+          ],
+          "median": 31.7097,
+          "min": 31.6916,
+          "max": 31.7228
+        }
+      },
+      {
+        "frontier_tokens": 45056,
+        "actual_prompt_tokens": 45056,
+        "generated_tokens": 128,
+        "prefill_tps": {
+          "runs": [
+            3309.3217,
+            3309.2985,
+            3296.369
+          ],
+          "median": 3309.2985,
+          "min": 3296.369,
+          "max": 3309.3217
+        },
+        "gen_tps": {
+          "runs": [
+            32.339,
+            32.3671,
+            32.274
+          ],
+          "median": 32.339,
+          "min": 32.274,
+          "max": 32.3671
+        }
+      },
+      {
+        "frontier_tokens": 47104,
+        "actual_prompt_tokens": 47104,
+        "generated_tokens": 128,
+        "prefill_tps": {
+          "runs": [
+            3298.5751,
+            3293.7258,
+            3289.0212
+          ],
+          "median": 3293.7258,
+          "min": 3289.0212,
+          "max": 3298.5751
+        },
+        "gen_tps": {
+          "runs": [
+            33.5701,
+            33.5857,
+            33.5521
+          ],
+          "median": 33.5701,
+          "min": 33.5521,
+          "max": 33.5857
+        }
+      },
+      {
+        "frontier_tokens": 49152,
+        "actual_prompt_tokens": 49152,
+        "generated_tokens": 128,
+        "prefill_tps": {
+          "runs": [
+            3269.7767,
+            3267.7178,
+            3259.231
+          ],
+          "median": 3267.7178,
+          "min": 3259.231,
+          "max": 3269.7767
+        },
+        "gen_tps": {
+          "runs": [
+            32.8489,
+            32.8173,
+            32.8185
+          ],
+          "median": 32.8185,
+          "min": 32.8173,
+          "max": 32.8489
+        }
+      },
+      {
+        "frontier_tokens": 51200,
+        "actual_prompt_tokens": 51200,
+        "generated_tokens": 128,
+        "prefill_tps": {
+          "runs": [
+            3254.329,
+            3253.416,
+            3244.8385
+          ],
+          "median": 3253.416,
+          "min": 3244.8385,
+          "max": 3254.329
+        },
+        "gen_tps": {
+          "runs": [
+            31.6842,
+            31.6617,
+            31.652
+          ],
+          "median": 31.6617,
+          "min": 31.652,
+          "max": 31.6842
+        }
+      },
+      {
+        "frontier_tokens": 53248,
+        "actual_prompt_tokens": 53248,
+        "generated_tokens": 128,
+        "prefill_tps": {
+          "runs": [
+            3227.4455,
+            3223.9344,
+            3218.5598
+          ],
+          "median": 3223.9344,
+          "min": 3218.5598,
+          "max": 3227.4455
+        },
+        "gen_tps": {
+          "runs": [
+            42.9012,
+            42.8374,
+            42.8184
+          ],
+          "median": 42.8374,
+          "min": 42.8184,
+          "max": 42.9012
+        }
+      },
+      {
+        "frontier_tokens": 55296,
+        "actual_prompt_tokens": 55296,
+        "generated_tokens": 128,
+        "prefill_tps": {
+          "runs": [
+            3215.4335,
+            3212.547,
+            3204.2933
+          ],
+          "median": 3212.547,
+          "min": 3204.2933,
+          "max": 3215.4335
+        },
+        "gen_tps": {
+          "runs": [
+            32.4135,
+            32.5335,
+            32.4708
+          ],
+          "median": 32.4708,
+          "min": 32.4135,
+          "max": 32.5335
+        }
+      },
+      {
+        "frontier_tokens": 57344,
+        "actual_prompt_tokens": 57344,
+        "generated_tokens": 128,
+        "prefill_tps": {
+          "runs": [
+            3187.7839,
+            3188.5958,
+            3179.578
+          ],
+          "median": 3187.7839,
+          "min": 3179.578,
+          "max": 3188.5958
+        },
+        "gen_tps": {
+          "runs": [
+            33.3396,
+            33.4514,
+            33.4267
+          ],
+          "median": 33.4267,
+          "min": 33.3396,
+          "max": 33.4514
+        }
+      },
+      {
+        "frontier_tokens": 59392,
+        "actual_prompt_tokens": 59392,
+        "generated_tokens": 128,
+        "prefill_tps": {
+          "runs": [
+            3175.5576,
+            3173.8328,
+            3166.7715
+          ],
+          "median": 3173.8328,
+          "min": 3166.7715,
+          "max": 3175.5576
+        },
+        "gen_tps": {
+          "runs": [
+            33.0496,
+            33.0705,
+            33.0758
+          ],
+          "median": 33.0705,
+          "min": 33.0496,
+          "max": 33.0758
+        }
+      },
+      {
+        "frontier_tokens": 61440,
+        "actual_prompt_tokens": 61440,
+        "generated_tokens": 128,
+        "prefill_tps": {
+          "runs": [
+            3151.9396,
+            3150.3812,
+            3139.6029
+          ],
+          "median": 3150.3812,
+          "min": 3139.6029,
+          "max": 3151.9396
+        },
+        "gen_tps": {
+          "runs": [
+            32.2108,
+            32.2555,
+            32.2352
+          ],
+          "median": 32.2352,
+          "min": 32.2108,
+          "max": 32.2555
+        }
+      },
+      {
+        "frontier_tokens": 63488,
+        "actual_prompt_tokens": 63488,
+        "generated_tokens": 128,
+        "prefill_tps": {
+          "runs": [
+            3140.6054,
+            3135.9393,
+            3128.5669
+          ],
+          "median": 3135.9393,
+          "min": 3128.5669,
+          "max": 3140.6054
+        },
+        "gen_tps": {
+          "runs": [
+            32.3046,
+            32.3078,
+            32.2744
+          ],
+          "median": 32.3046,
+          "min": 32.2744,
+          "max": 32.3078
+        }
+      },
+      {
+        "frontier_tokens": 65536,
+        "actual_prompt_tokens": 65536,
+        "generated_tokens": 128,
+        "prefill_tps": {
+          "runs": [
+            3114.2106,
+            3111.4956,
+            3102.9991
+          ],
+          "median": 3111.4956,
+          "min": 3102.9991,
+          "max": 3114.2106
+        },
+        "gen_tps": {
+          "runs": [
+            34.7628,
+            34.7798,
+            34.6894
+          ],
+          "median": 34.7628,
+          "min": 34.6894,
+          "max": 34.7798
+        }
+      }
+    ],
+    "metrics": {
+      "prefill_tps": {
+        "run_means": [
+          3541.795928125,
+          3537.9646375,
+          3526.0354187499997
+        ],
+        "median_run_mean": 3537.9646375
+      },
+      "gen_tps": {
+        "run_means": [
+          34.032537500000004,
+          34.0552375,
+          34.023221875
+        ],
+        "median_run_mean": 34.032537500000004
+      }
+    }
+  }
+}

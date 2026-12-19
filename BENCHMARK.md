@@ -1,5 +1,51 @@
 # Nosia Nano — DGX Spark measurements
 
+## 8.1 NVFP4 KV cache
+
+Three fresh `nosia-nano` processes per cache mode on one DGX Spark GB10 compared
+`NANO_KV_CACHE=e4m3` and `NANO_KV_CACHE=nvfp4` with the same binary, checkpoint,
+two sessions and release FP4/MTP defaults. Each request prefilled the whole
+prompt and generated 128 greedy tokens with the automatic MTP policy. The
+sweep covered 32 frontiers from 2,048 to 65,536 tokens in 2,048-token steps.
+
+![Nosia Nano E4M3 and NVFP4 cache prefill and decode on one DGX Spark](tools/benchmarks/nvfp4-gb10-2026-12-19/throughput.png)
+
+| Variant | Runs | Prefill tok/s | Decode tok/s |
+|---|---:|---:|---:|
+| E4M3 cache | 3 | 4,760.4 | 52.02 |
+| NVFP4 cache | 3 | 3,538.0 | 34.03 |
+
+Summary cells are the median of run means over the 32 frontiers. The three run
+means span 26.4 tok/s prefill and 0.35 tok/s decode for E4M3, and 15.8 tok/s
+prefill and 0.03 tok/s decode for NVFP4. The measured conditions, per-frontier
+tables, raw CSVs, metadata, summary and SVG are in
+[the benchmark record](tools/benchmarks/nvfp4-gb10-2026-12-19/README.md). The graph
+was drawn with `tools/plot_bench.py` from the `tools/bench_sweep.py` CSV files.
+The binary was `target/release/nosia-nano` built with `--features paged-context`
+from `cd2e399f3b4f009c885b6109355caf23a52b0c0f` (SHA-256
+`9adf9c58ccda105babff304756f54f0583ad80f7f7e1ac40b2152ace5c98162c`), checkpoint
+`9cd610c3f4de49ebdaed5ca745acee74757713d6`, driver 580.196.07, CUDA 13.0, Rust
+1.98.1, request clocks 2,171-2,190 MHz. Every request reported zero cached
+prompt tokens and all 192 rows passed token, usage and timing checks. MTP totals
+were 5,178 proposed and 2,493 accepted for E4M3, and 5,103 proposed and 2,457
+accepted for NVFP4 (both 0.481).
+
+NVFP4 is 25.7% slower in prefill and 34.6% slower in decode than E4M3, outside
+the repeat spread at every aggregate. The gain is memory: the 1M cache
+reservation falls from 12,079,595,520 to 3,472,883,712 bytes per session
+(3.478x), and the calculated two-session startup budget falls from
+100,348,915,328 to 83,135,491,712 bytes. The speed cost comes from the
+intentional BF16 dequantize-on-load reads and per-element NVFP4 unpack described
+below; `NANO_KV_CACHE` remains opt-in with E4M3 as the default.
+
+The documented `throughput-attention` fast switches were also measured in one
+fresh process per cache mode, keeping the engine automatic adaptive MTP policy
+and the same binary, corpus and frontiers ([fast record](tools/benchmarks/nvfp4-gb10-2026-12-19/fast/README.md)).
+E4M3 measured 4,956.1 prefill and 55.68 decode tokens/s (+3.9% and +7.0% over
+the default profile); NVFP4 measured 3,618.3 and 35.26 (+2.2% and +3.6%). Both
+modes retained 0.481 MTP acceptance, and NVFP4 remained 27.0% slower in prefill
+and 36.7% slower in decode than E4M3 with the same 3.478x memory reduction.
+
 ## 8.0 experimental context
 
 The `1m-experimental` image reads the checkpoint metadata without uploading
@@ -33,8 +79,8 @@ checkpoint, the full-model `gpu_precision` run reports variant 0 NLL 1.227059
 with `NANO_KV_CACHE=nvfp4` against 1.220643 with the default E4M3 cache, and
 36.71 target tokens/s against 36.99; the production variant reports 51.97
 against 53.30. The synthetic paged checks passed at the 1M boundary; the
-full-model NVFP4 boundary prompt run was not completed in this pass, so it
-remains open. The intentional deviations from llama.cpp are the single
+full-model NVFP4 boundary prompt run was deferred by the operator and remains
+unverified. The intentional deviations from llama.cpp are the single
 K/V/DSA switch and BF16 dequantize-on-load reads instead of Q8 dot-product
 and FP4 paths. `NANO_TRUSTED_GB10=1 bash
 scripts/check-paged.sh` tests the virtual mappings and CUDA kernels with

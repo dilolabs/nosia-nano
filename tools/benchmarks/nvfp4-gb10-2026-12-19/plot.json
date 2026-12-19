@@ -1,0 +1,23 @@
+{
+  "title": "Nosia Nano NVFP4 KV cache on one DGX Spark / GB10",
+  "subtitle": "Mistral NemoChonk Nano 95B-A7B - 2K-64K full-prefill sweep - 2026-12-19",
+  "heading": "Nosia Nano NVFP4 KV cache throughput",
+  "left_prefix": "e4m3",
+  "right_prefix": "nvfp4",
+  "labels": {
+    "e4m3": "E4M3 cache",
+    "nvfp4": "NVFP4 cache"
+  },
+  "left_color": "#687789",
+  "right_color": "#087f8c",
+  "metric_headings": {
+    "prefill_tps": "Full prompt prefill",
+    "gen_tps": "Decode (automatic MTP policy)"
+  },
+  "footer": [
+    "Curves: per-frontier medians; bands: min-max of 3 fresh processes; legend: median of run means.",
+    "Full prompt prefill and 128 greedy tokens per frontier; fresh cache salt; zero cached prompt tokens.",
+    "One DGX Spark GB10, driver 580.196.07, CUDA 13.0, release paged-context build, two sessions.",
+    "Corpus promessi_sposi.txt SHA-256 f53e0d80cb2d4492d24ebd63c7000c397b16ae70f9bf09b3763e5d8323ec209f; tools/bench_sweep.py and tools/plot_bench.py."
+  ]
+}

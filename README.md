@@ -728,7 +728,10 @@ against a fresh eight-session server. `python3 tests/serve_bench.py` checks
 authentication when configured, warms up the engine, then measures five
 uncached requests and their cached replays. Compare the output hash and
 median timings with identical model, profile and libraries. This small
-HTTP comparison is independent of SparkIndex.
+HTTP comparison is independent of SparkIndex. For the NVFP4 cache sweep and
+HVQ-style graphs, use `tools/bench_sweep.py` and `tools/plot_bench.py` as
+described in [tools/README.md](tools/README.md); the measured GB10 record is
+in [the NVFP4 benchmark](tools/benchmarks/nvfp4-gb10-2026-12-19/README.md).
 
 For the optional 512K profile:
 

@@ -133,7 +133,9 @@ complete() {
 }
 fetch_model() {
     local hash name part
-    (( !offline )) && [[ ${HF_HUB_OFFLINE:-0} != 1 ]] || die 'No cached model. Supply --model-dir DIR or allow downloads.'
+    if (( offline )) || [[ ${HF_HUB_OFFLINE:-0} == 1 ]]; then
+        die 'No cached model. Supply --model-dir DIR or allow downloads.'
+    fi
     need curl
     echo "$repo (~63.3 GB for a fresh download)"
     echo "Mistral 5 Ecosystem Open-Weight License: $root/MODEL-LICENSE.md"
