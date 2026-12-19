@@ -1,5 +1,6 @@
 #include "sparse.cuh"
 #include "prefill_pv.cuh"
+#include "test_kv_nvfp4.cuh"
 #include <cassert>
 #include <cmath>
 #include <cstdio>
@@ -138,6 +139,72 @@ struct Test {
         assert(!cudaFree(out));
     }
 };
+void equal_device(const float *a, const float *b, size_t count) {
+    std::vector<float> left(count), right(count);
+    assert(!cudaMemcpy(left.data(), a, count * sizeof(float), cudaMemcpyDeviceToHost));
+    assert(!cudaMemcpy(right.data(), b, count * sizeof(float), cudaMemcpyDeviceToHost));
+    assert(!memcmp(left.data(), right.data(), count * sizeof(float)));
+}
+
+void test_nvfp4(Test &t) {
+    constexpr int n = 4096;
+    auto *nv = allocate<uint8_t>(size_t(n) * ::nvfp4::KV_ROW_BYTES);
+    auto *oracle = allocate<BF>(size_t(n) * 512);
+    auto *out_nv = allocate<float>(max_rows * 4096);
+    auto *out_ref = allocate<float>(max_rows * 4096);
+    for (int phase = 0; phase < 3; ++phase) {
+        values<<<4096, 256>>>(t.kv, n, phase);
+        assert(!cudaGetLastError());
+        quantize_contiguous_rows(t.kv, nv, n);
+        int total = n * 512;
+        dequantize_kv_nvfp4<<<(total + 255) / 256, 256>>>(nv, oracle, total);
+        assert(!cudaDeviceSynchronize());
+        for (int rows : {1, 7, 64}) {
+            scores<<<rows * 16 * WINDOW / 256, 256>>>(t.s, t.ids, n, rows, phase);
+            assert(!cudaGetLastError());
+            causal_softmax<<<rows * 16, 256>>>(t.s, t.p, WINDOW, WINDOW);
+            assert(!cudaGetLastError());
+            for (int i = 0; i < 5; ++i) {
+                assert(!cudaMemset(out_ref, 0, max_rows * 4096 * sizeof(float)));
+                assert(!cudaMemset(out_nv, 0, max_rows * 4096 * sizeof(float)));
+                if (!i) {
+                    sparse_pv<<<dim3(4, rows), 128>>>(t.p, oracle, t.ids, out_ref);
+                    sparse_pv_nvfp4<<<dim3(4, rows), 128>>>(t.p, nv, t.ids, out_nv);
+                } else {
+                    prefill_pv::launch(warps[i], rows, t.p, oracle, t.ids, out_ref);
+                    prefill_pv::launch_nvfp4(warps[i], rows, t.p, nv, t.ids, out_nv);
+                }
+                assert(!cudaDeviceSynchronize());
+                equal_device(out_ref, out_nv, rows * 4096);
+            }
+        }
+    }
+    cudaGraphExec_t graphs[5]{};
+    for (int i = 0; i < 5; ++i) {
+        cudaGraph_t graph;
+        assert(!cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeThreadLocal));
+        if (!i)
+            sparse_pv_nvfp4<<<dim3(4, 16), 128>>>(t.p, nv, t.ids, out_nv);
+        else
+            prefill_pv::launch_nvfp4(warps[i], 16, t.p, nv, t.ids, out_nv);
+        assert(!cudaStreamEndCapture(cudaStreamPerThread, &graph));
+        assert(!cudaGraphInstantiate(&graphs[i], graph, 0));
+        assert(!cudaGraphDestroy(graph));
+        if (!i)
+            sparse_pv<<<dim3(4, 16), 128>>>(t.p, oracle, t.ids, out_ref);
+        else
+            prefill_pv::launch(warps[i], 16, t.p, oracle, t.ids, out_ref);
+        assert(!cudaMemset(out_nv, 0, 16 * 4096 * sizeof(float)));
+        assert(!cudaGraphLaunch(graphs[i], cudaStreamPerThread));
+        assert(!cudaDeviceSynchronize());
+        equal_device(out_ref, out_nv, 16 * 4096);
+        assert(!cudaGraphExecDestroy(graphs[i]));
+    }
+    assert(!cudaFree(out_ref));
+    assert(!cudaFree(out_nv));
+    assert(!cudaFree(oracle));
+    assert(!cudaFree(nv));
+}
 } // namespace
 
 int main(int argc, char **argv) {
@@ -158,6 +225,8 @@ int main(int argc, char **argv) {
                 t.time(n);
         }
     }
+    test_nvfp4(t);
     printf("Sparse PV: %d FP32 values exact; uniform and varied inputs, graph replay OK\n",
            t.checked);
+    printf("Sparse PV NVFP4: dequantized oracle, all PV geometries and graphs exact\n");
 }

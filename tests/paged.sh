@@ -34,8 +34,24 @@ for i,row in enumerate((one,two),1):
     assert budget["required_bytes"]==sum(budget[k] for k in ("fixed_bytes","session_bytes","cache_bytes","margin_bytes"))
     print(row)
 '
+"${run[@]}" -e NANO_KV_CACHE=nvfp4 "$image" /model inspect | python3 -c '
+import json,sys
+assert "1048576 positions" in next(sys.stdin)
+one,two=map(json.loads,sys.stdin)
+for i,row in enumerate((one,two),1):
+    assert row["experimental"] is True and row["sessions"]==i and row["context"]==1048576
+    budget=row["budget"]
+    assert budget["cache_bytes"]==3472883712*i and budget["margin_bytes"]==4<<30
+    assert budget["required_bytes"]==sum(budget[k] for k in ("fixed_bytes","session_bytes","cache_bytes","margin_bytes"))
+    print(row)
+'
 if output=$("${run[@]}" -e NANO_SESSIONS=3 "$image" /model serve 18765 2>&1); then
     echo "Unexpected startup with three sessions" >&2
     exit 1
 fi
 grep -F 'expected NANO_SESSIONS in 1..=2' <<<"$output"
+if output=$("${run[@]}" -e NANO_KV_CACHE=invalid "$image" /model serve 18765 2>&1); then
+    echo "Unexpected startup with an invalid cache mode" >&2
+    exit 1
+fi
+grep -F 'expected e4m3 or nvfp4 for NANO_KV_CACHE' <<<"$output"

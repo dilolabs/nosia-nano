@@ -1,4 +1,5 @@
 #include "sparse.cuh"
+#include "test_kv_nvfp4.cuh"
 #include <cassert>
 #include <cstdio>
 
@@ -12,6 +13,8 @@ template <typename T> T *allocate(size_t count) {
     assert(!cudaMallocManaged(&addr, count * sizeof(T)));
     return addr;
 }
+
+void check_nvfp4_attention(Prompt *p, cublasHandle_t handle);
 
 void check_recurrence(Prompt *p) {
     auto *state = allocate<float>(GDP_SIZE), *mid = allocate<float>(GDP_SIZE);
@@ -100,10 +103,47 @@ void check_attention(Prompt *p) {
         assert(!cudaDeviceSynchronize());
         assert(!memcmp(p->input, expected, 2 * half));
     }
+    check_nvfp4_attention(p, handle);
     assert(!cublasDestroy(handle));
     assert(!cudaFree(kv));
     assert(!cudaFree(ids));
     assert(!cudaFree(expected));
+}
+void check_nvfp4_attention(Prompt *p, cublasHandle_t handle) {
+    auto *kv = allocate<BF>(CHUNK * 512);
+    auto *oracle = allocate<BF>(CHUNK * 512);
+    auto *nv = allocate<uint8_t>(CHUNK * ::nvfp4::KV_ROW_BYTES);
+    auto *ids = allocate<int>(WINDOW * WINDOW);
+    auto *ref = allocate<BF>(2 * WINDOW * 4096);
+    auto *actual = allocate<BF>(2 * WINDOW * 4096);
+    for (int i = 0; i < CHUNK * 4096; ++i)
+        p->result[i] = BF(((i * 11 + i / 29) % 317 - 158) / 128.f);
+    for (int i = 0; i < CHUNK * 512; ++i)
+        kv[i] = BF(((i * 17 + i / 41) % 289 - 144) / 96.f);
+    for (int i = 0; i < WINDOW; ++i)
+        for (int j = 0; j < WINDOW; ++j)
+            ids[i * WINDOW + j] = (j * 37 + i * 59 + j / 7) % CHUNK;
+    quantize_contiguous_rows(kv, nv, CHUNK);
+    int count = CHUNK * 512;
+    dequantize_kv_nvfp4<<<(count + 255) / 256, 256>>>(nv, oracle, count);
+    assert(cudaDeviceSynchronize() == cudaSuccess);
+    Gemm legacy{handle, p, CHUNK};
+    first_pair_attention(legacy, oracle, ids, true, true);
+    assert(legacy.status == CUBLAS_STATUS_SUCCESS);
+    assert(cudaMemcpy(ref, p->input, 2 * WINDOW * 4096 * sizeof(BF),
+                      cudaMemcpyDeviceToDevice) == cudaSuccess);
+    Gemm packed{handle, p, CHUNK};
+    first_pair_attention<true>(packed, nv, ids, true, true);
+    assert(packed.status == CUBLAS_STATUS_SUCCESS);
+    assert(cudaMemcpy(actual, p->input, 2 * WINDOW * 4096 * sizeof(BF),
+                      cudaMemcpyDeviceToDevice) == cudaSuccess);
+    assert(!memcmp(ref, actual, 2 * WINDOW * 4096 * sizeof(BF)));
+    assert(cudaFree(actual) == cudaSuccess);
+    assert(cudaFree(ref) == cudaSuccess);
+    assert(cudaFree(ids) == cudaSuccess);
+    assert(cudaFree(nv) == cudaSuccess);
+    assert(cudaFree(oracle) == cudaSuccess);
+    assert(cudaFree(kv) == cudaSuccess);
 }
 } // namespace
 

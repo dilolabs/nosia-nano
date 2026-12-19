@@ -1,4 +1,5 @@
 #include "ops.cuh"
+#include "test_kv_nvfp4.cuh"
 #include <cassert>
 #include <cstdio>
 
@@ -26,6 +27,84 @@ template <class Fn> double time_us(Fn launch) {
     assert(!cudaEventDestroy(a));
     assert(!cudaEventDestroy(b));
     return ms * 10;
+}
+
+void test_nvfp4_attention(const float *q, const int *idx, float *scores, float *ref, float *got) {
+    constexpr int n = SLOTS, length = 16384;
+    auto *ksrc = alloc<float>(size_t(length) * 256);
+    auto *vsrc = alloc<float>(size_t(length) * 256);
+    auto *nv = alloc<uint8_t>(size_t(n) * length * ::nvfp4::KV_ROW_BYTES);
+    auto *oracle = alloc<BF>(size_t(n) * length * 512);
+    auto *lanes_nv = alloc<Lane>(n);
+    auto *lanes_bf = alloc<Lane>(n);
+    for (int i = 0; i < n; i++) {
+        for (int j = 0; j < length * 256; j++) {
+            ksrc[j] = float(BF(((j * 19 + i * 131 + j / 31) % 239 - 119) * 0.0071f));
+            vsrc[j] = float(BF(((j * 23 + i * 257 + j / 37) % 311 - 155) * 0.0053f));
+        }
+        assert(!cudaDeviceSynchronize());
+        write_cache_rows_nvfp4(ksrc, vsrc, nv + size_t(i) * length * ::nvfp4::KV_ROW_BYTES,
+                               length, 0, nullptr, nullptr, 0);
+        int count = length * 512;
+        dequantize_kv_nvfp4<<<(count + 255) / 256, 256>>>(
+            nv + size_t(i) * length * ::nvfp4::KV_ROW_BYTES, oracle + size_t(i) * length * 512,
+            count);
+        assert(!cudaStreamSynchronize(cudaStreamPerThread));
+        lanes_nv[i] = {nullptr,
+                       nullptr,
+                       reinterpret_cast<BF *>(nv + size_t(i) * length * ::nvfp4::KV_ROW_BYTES),
+                       nullptr,
+                       nullptr,
+                       length,
+                       length - 1,
+                       0,
+                       1};
+        lanes_bf[i] = {nullptr, nullptr, oracle + size_t(i) * length * 512, nullptr, nullptr,
+                       length, length - 1, 0, 0};
+    }
+    for (int width : {1, 2, 4, 8}) {
+        attention_nvfp4<<<dim3(16, width), 256>>>(q, nv, got, 1, nullptr, idx, lanes_nv);
+        attention<<<dim3(16, width), 256>>>(q, oracle, ref, 1, nullptr, idx, lanes_bf);
+        assert(!cudaDeviceSynchronize());
+        assert(!memcmp(ref, got, width * 4096 * sizeof(float)));
+        decode_attention_nvfp4(q, nv, got, scores, width, 1, nullptr, idx, lanes_nv);
+        decode_attention(q, oracle, ref, scores, width, 1, nullptr, idx, lanes_bf);
+        assert(!cudaDeviceSynchronize());
+        assert(!memcmp(ref, got, width * 4096 * sizeof(float)));
+    }
+    auto *position = alloc<int>(1);
+    for (int pos : {0, 29, 249, WINDOW - 3, length - n}) {
+        *position = pos;
+        assert(!cudaDeviceSynchronize());
+        attention_nvfp4<<<dim3(16, n), 256>>>(q, nv, got, 1, position, idx);
+        attention<<<dim3(16, n), 256>>>(q, oracle, ref, 1, position, idx);
+        assert(!cudaDeviceSynchronize());
+        assert(!memcmp(ref, got, n * 4096 * sizeof(float)));
+        decode_attention_nvfp4(q, nv, got, scores, n, 1, position, idx);
+        decode_attention(q, oracle, ref, scores, n, 1, position, idx);
+        assert(!cudaDeviceSynchronize());
+        assert(!memcmp(ref, got, n * 4096 * sizeof(float)));
+    }
+    int positions[n] = {0, 255, 256, WINDOW - 2, WINDOW - 1, WINDOW, length - 1, 31};
+    for (int i = 0; i < n; i++) {
+        lanes_nv[i].position = positions[i];
+        lanes_bf[i].position = positions[i];
+    }
+    attention_nvfp4<<<dim3(16, n), 256>>>(q, nv, got, 1, nullptr, idx, lanes_nv);
+    attention<<<dim3(16, n), 256>>>(q, oracle, ref, 1, nullptr, idx, lanes_bf);
+    assert(!cudaDeviceSynchronize());
+    assert(!memcmp(ref, got, n * 4096 * sizeof(float)));
+    decode_attention_nvfp4(q, nv, got, scores, n, 1, nullptr, idx, lanes_nv);
+    decode_attention(q, oracle, ref, scores, n, 1, nullptr, idx, lanes_bf);
+    assert(!cudaDeviceSynchronize());
+    assert(!memcmp(ref, got, n * 4096 * sizeof(float)));
+    assert(!cudaFree(position));
+    assert(!cudaFree(lanes_nv));
+    assert(!cudaFree(lanes_bf));
+    assert(!cudaFree(oracle));
+    assert(!cudaFree(nv));
+    assert(!cudaFree(vsrc));
+    assert(!cudaFree(ksrc));
 }
 
 int main() {
@@ -73,6 +152,7 @@ int main() {
     decode_attention(q, kv, got, scores, n, 1, nullptr, idx, lanes);
     assert(!cudaDeviceSynchronize());
     assert(!memcmp(ref, got, n * 4096 * sizeof(float)));
+    test_nvfp4_attention(q, idx, scores, ref, got);
     assert(!cudaFree(scores));
     assert(!cudaFree(q));
     assert(!cudaFree(kv));

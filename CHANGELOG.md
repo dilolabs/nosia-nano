@@ -1,5 +1,26 @@
 # Nosia Nano releases
 
+## 8.1.0 — NVFP4 KV cache candidate
+
+- Add `NANO_KV_CACHE=nvfp4` alongside the default `e4m3` cache. Pack 16-value
+  sub-blocks with UE4M3 scales and E2M1 nibbles in 36 bytes, following the
+  llama.cpp `block_nvfp4` reference. Store K/V rows in 288 bytes and DSA keys
+  in 80-byte strides, reducing the 1M session cache from 11.25 GiB to
+  3.234375 GiB.
+- Quantize cache writes, prefix copies, reserve growth and paged mappings in
+  both layouts. Read paths dequantize NVFP4 values to BF16 before the existing
+  MMA, WMMA and cuBLAS kernels, verified bitwise against a dequantized oracle
+  for decode, prefill, sparse attention, first-pair and DSA selection.
+- Derive paged VMM tile rows from the runtime row size: 131,072 rows and
+  414 MiB per NVFP4 mapping instead of 8,192 rows. Export
+  `nosia_nvfp4_kv_enabled` and report the selected layout in
+  `vllm:cache_config_info`.
+- Document the two intentional deviations from llama.cpp: one switch for
+  K/V and DSA instead of separate `-ctk`/`-ctv` arguments, and
+  dequantize-to-BF16 reads instead of Q8 dot-product and FP4 paths.
+- Add `scripts/start-engine.sh` to start, stop, restart, check or show logs
+  for the native paged engine with port, bind, session and cache options.
+
 ## 8.0.0 — Experimental context candidate
 
 - Add an opt-in `1m-experimental` Docker build and `paged-context` Cargo

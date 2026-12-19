@@ -56,13 +56,17 @@ struct Tuning {
     gb10_decode_attention: bool,
     parallel: bool,
     last_only: bool,
+    kv_nvfp4: bool,
     grammar_cache_mib: usize,
 }
 
 static TUNING: std::sync::OnceLock<Tuning> = std::sync::OnceLock::new();
 
 fn tuning() -> Tuning {
-    TUNING.get().copied().unwrap_or_default()
+    *TUNING.get_or_init(|| {
+        Tuning::parse(|name| env::var_os(name).map(|s| s.to_string_lossy().into_owned()))
+            .unwrap_or_default()
+    })
 }
 
 impl Tuning {
@@ -78,7 +82,13 @@ impl Tuning {
             !sparse_draft || pairs,
             "NANO_SPARSE_DRAFT requires NANO_CONSTRAINED_MTP=1"
         );
+        let kv_nvfp4 = match read("NANO_KV_CACHE").as_deref() {
+            None | Some("e4m3") => false,
+            Some("nvfp4") => true,
+            _ => bail!("expected e4m3 or nvfp4 for NANO_KV_CACHE"),
+        };
         Ok(Self {
+            kv_nvfp4,
             grammar_cache_mib: tokenizer::grammar_cache_bytes(
                 read("NANO_GRAMMAR_CACHE_MIB")
                     .as_deref()
@@ -560,7 +570,8 @@ mod tests {
         assert!(budget(0).is_err() && budget(3).is_err());
         let one = budget(1)?;
         let two = budget(2)?;
-        assert_eq!(one.cache_bytes, 12079595520);
+        let expected = engine::kv_cache_bytes(1 << 20, tuning().kv_nvfp4) as u64;
+        assert_eq!(one.cache_bytes, expected);
         assert_eq!(two.cache_bytes, 2 * one.cache_bytes);
         assert_eq!(
             two.required_bytes - one.required_bytes,
@@ -742,15 +753,39 @@ mod tests {
     }
 
     #[test]
+    fn kv_cache_mode_is_validated_and_sizes_match() -> Result<()> {
+        let parse = |v: Option<&str>| {
+            Tuning::parse(|k| {
+                (k == "NANO_KV_CACHE")
+                    .then(|| v.map(str::to_owned))
+                    .flatten()
+            })
+        };
+        assert!(!parse(None)?.kv_nvfp4);
+        assert!(!parse(Some("e4m3"))?.kv_nvfp4);
+        assert!(parse(Some("nvfp4"))?.kv_nvfp4);
+        for bad in ["", "E4M3", "fp4", "1", "nvfp4 "] {
+            assert!(parse(Some(bad)).is_err(), "accepted {bad:?}");
+        }
+        assert_eq!(engine::kv_cache_bytes(1 << 20, false), 12_079_595_520);
+        assert_eq!(engine::kv_cache_bytes(1 << 19, false), 6_039_797_760);
+        assert_eq!(engine::kv_cache_bytes(270_336, false), 3_114_270_720);
+        assert_eq!(engine::kv_cache_bytes(1 << 20, true), 3_472_883_712);
+        assert_eq!(engine::kv_cache_bytes(1 << 19, true), 1_736_441_856);
+        assert_eq!(engine::kv_cache_bytes(270_336, true), 895_352_832);
+        Ok(())
+    }
+
+    #[test]
     fn tuning_defaults_to_reference_and_rejects_unknown_switches() -> Result<()> {
         assert_eq!(Tuning::parse(|_| None)?, Tuning::default());
         assert!(Tuning::parse(|_| Some("maybe".to_owned())).is_err());
         let all = Tuning::parse(|k| {
             Some(
-                if k == "NANO_PREFIX_POLICY" {
-                    "last"
-                } else {
-                    "1"
+                match k {
+                    "NANO_PREFIX_POLICY" => "last",
+                    "NANO_KV_CACHE" => "nvfp4",
+                    _ => "1",
                 }
                 .to_owned(),
             )
@@ -758,6 +793,7 @@ mod tests {
         assert!(all.partial && all.parallel && all.pairs && all.last_only && all.fast_top_k);
         assert!(all.fused_prefill);
         assert!(all.native_expert);
+        assert!(all.kv_nvfp4);
         assert!(all.sparse_draft && !tuning().sparse_draft);
         assert!(Tuning::parse(|k| (k == "NANO_SPARSE_DRAFT").then(|| "1".into())).is_err());
         assert!(Tuning::parse(|k| (k == "NANO_SPARSE_DRAFT").then(|| "2".into())).is_err());

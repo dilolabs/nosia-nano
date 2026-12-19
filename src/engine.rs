@@ -106,6 +106,7 @@ unsafe extern "C" {
         gb10_fusion: bool,
         gb10_projections: bool,
         gb10_decode_attention: bool,
+        nvfp4_cache: bool,
     ) -> *const c_char;
     #[cfg(test)]
     fn nc_trials(
@@ -135,6 +136,7 @@ unsafe extern "C" {
         layers: *const Layer,
         sessions: usize,
         banks: i32,
+        nvfp4_cache: bool,
         out: *mut MemoryBudget,
     ) -> *const c_char;
     #[cfg(feature = "paged-context")]
@@ -298,6 +300,18 @@ pub fn snapshot_bytes() -> usize {
     unsafe { nc_snapshot_bytes() }
 }
 
+pub(crate) const fn kv_cache_bytes_per_token(kv_nvfp4: bool) -> usize {
+    if kv_nvfp4 {
+        9 * (288 + 80)
+    } else {
+        9 * 640 * 2
+    }
+}
+
+pub(crate) const fn kv_cache_bytes(tokens: usize, kv_nvfp4: bool) -> usize {
+    tokens * kv_cache_bytes_per_token(kv_nvfp4)
+}
+
 #[cfg(feature = "paged-context")]
 #[repr(C)]
 #[derive(Default, Serialize)]
@@ -322,6 +336,7 @@ pub fn memory_budget(plan: &Plan, sessions: usize) -> Result<MemoryBudget> {
             plan.layers.as_ptr(),
             sessions,
             crate::tuning().banks() as i32,
+            crate::tuning().kv_nvfp4,
             &mut budget,
         ))?;
     }
@@ -474,6 +489,10 @@ impl Engine {
     }
 
     pub fn load_reserved(plan: &Plan, reserved: usize) -> Result<Self> {
+        Self::load_reserved_with_mode(plan, reserved, crate::tuning().kv_nvfp4)
+    }
+
+    pub fn load_reserved_with_mode(plan: &Plan, reserved: usize, kv_nvfp4: bool) -> Result<Self> {
         ensure!(
             plan.layers.len() == 74 && size_of::<Layer>() == 168,
             "invalid GPU descriptors"
@@ -499,6 +518,7 @@ impl Engine {
                 crate::tuning().gb10_fusion,
                 crate::tuning().gb10_projections,
                 crate::tuning().gb10_decode_attention,
+                kv_nvfp4,
             ))?;
             plan.upload(|offset, bytes| {
                 check(nc_copy(engine.0, offset, bytes.as_ptr(), bytes.len()))

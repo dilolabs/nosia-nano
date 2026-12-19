@@ -625,7 +625,12 @@ struct Gemm {
     // round probabilities to BF16 only after the stable FP32 softmax.
     template <class T> void attend(const BF *q, const T *kv, BF *mixed) {
         auto *cache = p->result + CHUNK * 4096;
-        cast_rows<<<n * 2, 256>>>(kv, cache, n * 512);
+        if constexpr (std::is_same_v<T, uint8_t>) {
+            int count = n * 512;
+            dequantize_kv_nvfp4<<<(count + 255) / 256, 256>>>(kv, cache, count);
+        } else {
+            cast_rows<<<n * 2, 256>>>(kv, cache, n * 512);
+        }
         float scale = 0.0625f, one = 1, zero = 0;
         for (int t = 0; t < n && status == CUBLAS_STATUS_SUCCESS; t += ATTN_TILE) {
             int width = std::min(n, t + ATTN_TILE), count = (width - t) * 16;

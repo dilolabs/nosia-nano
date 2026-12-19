@@ -1,4 +1,5 @@
 #include "decode_heads.cuh"
+#include "test_kv_nvfp4.cuh"
 #include <cassert>
 #include <cmath>
 #include <cstdio>
@@ -152,6 +153,108 @@ struct Test {
             assert(!cudaFree(p));
     }
 };
+
+void equal_device(const float *a, const float *b, size_t count) {
+    std::vector<float> left(count), right(count);
+    assert(!cudaMemcpy(left.data(), a, count * sizeof(float), cudaMemcpyDeviceToHost));
+    assert(!cudaMemcpy(right.data(), b, count * sizeof(float), cudaMemcpyDeviceToHost));
+    assert(!memcmp(left.data(), right.data(), count * sizeof(float)));
+}
+
+void test_nvfp4(Test &t) {
+    auto *nv = allocate<uint8_t>(size_t(t.capacity) * ::nvfp4::KV_ROW_BYTES);
+    auto *oracle = allocate<BF>(size_t(t.capacity) * 512);
+    auto *lanes_nv = allocate<Lane>(SLOTS);
+    auto *y_nv = allocate<float>(SLOTS * 4096);
+    auto *scores_nv = allocate<float>(SLOTS * 16 * WINDOW);
+    quantize_contiguous_rows(t.kv, nv, t.capacity);
+    int total = t.capacity * 512;
+    dequantize_kv_nvfp4<<<(total + 255) / 256, 256>>>(nv, oracle, total);
+    assert(!cudaDeviceSynchronize());
+    for (int width : {1, 8}) {
+        for (bool dense : {true, false}) {
+            for (bool ragged : {false, true}) {
+                int lens[2] = {dense ? width : WINDOW + 1, dense ? WINDOW : t.capacity};
+                for (int length : lens) {
+                    for (bool multi : {false, true}) {
+                        positions<<<width, 128>>>(oracle, t.ids, t.position, t.lanes, length,
+                                                 width, t.capacity, ragged);
+                        positions<<<width, 128>>>(reinterpret_cast<BF *>(nv), t.ids, t.position,
+                                                 lanes_nv, length, width, t.capacity, ragged);
+                        assert(!cudaDeviceSynchronize());
+                        for (int mode = 0; mode < modes; ++mode) {
+                            const int *pos = multi ? nullptr : t.position;
+                            const Lane *batch = multi ? t.lanes : nullptr;
+                            const Lane *batch_nv = multi ? lanes_nv : nullptr;
+                            assert(!cudaMemset(t.y, 0, width * 4096 * sizeof(float)));
+                            assert(!cudaMemset(y_nv, 0, width * 4096 * sizeof(float)));
+                            assert(!cudaMemset(t.scores, 0, width * 16 * WINDOW * sizeof(float)));
+                            assert(!cudaMemset(scores_nv, 0, width * 16 * WINDOW * sizeof(float)));
+                            if (!mode)
+                                decode_attention(t.q, oracle, t.y, t.scores, width, 1, pos, t.ids,
+                                                 batch);
+                            else
+                                decode_heads::launch(mode, dense, t.q, oracle, t.y, t.scores, width,
+                                                     pos, t.ids, batch, 0);
+                            if (!mode)
+                                decode_attention_nvfp4(t.q, nv, y_nv, scores_nv, width, 1, pos,
+                                                       t.ids, batch_nv);
+                            else
+                                decode_heads::launch_nvfp4(mode, dense, t.q, nv, y_nv, scores_nv,
+                                                           width, pos, t.ids, batch_nv, 0);
+                            assert(!cudaDeviceSynchronize());
+                            if (cudaGetLastError() != cudaSuccess)
+                                std::abort();
+                            equal_device(t.y, y_nv, width * 4096);
+                            equal_device(t.scores, scores_nv, width * 16 * WINDOW);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // CUDA graph replay for the NVFP4 kernels, including device positions.
+    positions<<<8, 128>>>(oracle, t.ids, t.position, t.lanes, t.capacity, 8, t.capacity,
+                          false);
+    positions<<<8, 128>>>(reinterpret_cast<BF *>(nv), t.ids, t.position, lanes_nv, t.capacity,
+                          8, t.capacity, false);
+    assert(!cudaDeviceSynchronize());
+    cudaGraphExec_t graphs[modes]{};
+    for (int mode = 0; mode < modes; ++mode) {
+        cudaGraph_t graph;
+        assert(!cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeThreadLocal));
+        if (!mode)
+            decode_attention_nvfp4(t.q, nv, y_nv, scores_nv, 8, 1, nullptr, t.ids, lanes_nv);
+        else
+            decode_heads::launch_nvfp4(mode, false, t.q, nv, y_nv, scores_nv, 8, nullptr, t.ids,
+                                       lanes_nv, 0);
+        assert(!cudaStreamEndCapture(cudaStreamPerThread, &graph));
+        assert(!cudaGraphInstantiate(&graphs[mode], graph, 0));
+        assert(!cudaGraphDestroy(graph));
+    }
+    for (int mode = 0; mode < modes; ++mode) {
+        assert(!cudaMemset(t.y, 0, 8 * 4096 * sizeof(float)));
+        assert(!cudaMemset(y_nv, 0, 8 * 4096 * sizeof(float)));
+        assert(!cudaMemset(t.scores, 0, 8 * 16 * WINDOW * sizeof(float)));
+        assert(!cudaMemset(scores_nv, 0, 8 * 16 * WINDOW * sizeof(float)));
+        if (!mode)
+            decode_attention(t.q, oracle, t.y, t.scores, 8, 1, nullptr, t.ids, t.lanes);
+        else
+            decode_heads::launch(mode, false, t.q, oracle, t.y, t.scores, 8, nullptr, t.ids,
+                                 t.lanes, 0);
+        assert(!cudaGraphLaunch(graphs[mode], cudaStreamPerThread));
+        assert(!cudaDeviceSynchronize());
+        equal_device(t.y, y_nv, 8 * 4096);
+        equal_device(t.scores, scores_nv, 8 * 16 * WINDOW);
+    }
+    for (auto graph : graphs)
+        assert(!cudaGraphExecDestroy(graph));
+    assert(!cudaFree(scores_nv));
+    assert(!cudaFree(y_nv));
+    assert(!cudaFree(lanes_nv));
+    assert(!cudaFree(oracle));
+    assert(!cudaFree(nv));
+}
 } // namespace
 
 int main() {
@@ -180,4 +283,6 @@ int main() {
     }
     printf("Decode heads: %d widths, %d lengths, 10 modes; scores and outputs exact\n",
            timed ? 8 : 2, timed ? 8 : 3);
+    test_nvfp4(t);
+    printf("Decode heads NVFP4: device positions, lanes, ragged batches and graphs exact\n");
 }

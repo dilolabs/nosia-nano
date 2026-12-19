@@ -55,6 +55,49 @@ __global__ void index_fp8(const T *src, BF *out, int start, const int *position,
     }
 }
 
+// DSA index key writer for NVFP4: two 64-element blocks in 72 bytes, with
+// an 80-byte row stride whose eight trailing padding bytes are cleared.
+template <class T>
+__global__ void index_nvfp4(const T *src, uint8_t *out, int rows_n, int start,
+                            const int *position, const Lane *lanes, int layer) {
+    int t = blockIdx.x * blockDim.x + threadIdx.x;
+    int row = t / ::nvfp4::KEY_BLOCKS, part = t % ::nvfp4::KEY_BLOCKS;
+    if (row >= rows_n)
+        return;
+    const T *values = src + size_t(row) * 128 + part * ::nvfp4::QK;
+    uint8_t *dst;
+    if (lanes) {
+        const auto &l = lanes[row];
+        int lrow = l.position - (layer == 8);
+        dst = reinterpret_cast<uint8_t *>(l.keys) +
+              (size_t(layer) * l.capacity + lrow) * ::nvfp4::KEY_STRIDE;
+    } else {
+        int lrow = (position ? *position : start) + row;
+        dst = out + size_t(lrow) * ::nvfp4::KEY_STRIDE;
+    }
+    auto *block = reinterpret_cast<::nvfp4::Block *>(dst + part * ::nvfp4::BLOCK_BYTES);
+    if constexpr (std::is_same_v<T, float>) {
+        ::nvfp4::quantize_block(values, block);
+    } else {
+        float x[::nvfp4::QK];
+#pragma unroll
+        for (int j = 0; j < ::nvfp4::QK; ++j)
+            x[j] = float(values[j]);
+        ::nvfp4::quantize_block(x, block);
+    }
+    if (!part) {
+        for (int j = ::nvfp4::KEY_ROW_BYTES; j < ::nvfp4::KEY_STRIDE; ++j)
+            dst[j] = 0;
+    }
+}
+
+template <class T>
+inline void write_index_nvfp4(const T *src, uint8_t *out, int n, int start,
+                              const int *position, const Lane *lanes = nullptr, int layer = 0) {
+    int total = n * ::nvfp4::KEY_BLOCKS;
+    index_nvfp4<T><<<(total + 127) / 128, 128>>>(src, out, n, start, position, lanes, layer);
+}
+
 #ifdef CHECK_SPARSE_REFERENCE
 // The same selected rows feed all sixteen heads of one query. Gather only
 // the current tile, so temporary storage does not grow with prefix length.

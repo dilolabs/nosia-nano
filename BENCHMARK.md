@@ -13,7 +13,30 @@ these startup estimates, in bytes:
 | 2 | 71,080,113,792 | 814,643,200 | 24,159,191,040 | 4,294,967,296 | 100,348,915,328 |
 
 These are calculated budgets. Physical cache mappings grow by 90 MiB per
-8,192 rows per session on the tested GB10. `NANO_TRUSTED_GB10=1 bash
+8,192 rows per session on the tested GB10. With `NANO_KV_CACHE=nvfp4`, the
+per-session full cache falls from 12,079,595,520 to 3,472,883,712 bytes and
+the calculated budgets become:
+
+| Sessions | Fixed | Session state | Full K/V + DSA | Margin | Required |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 71,080,113,792 | 407,321,600 | 3,472,883,712 | 4,294,967,296 | 79,255,286,400 |
+| 2 | 71,080,113,792 | 814,643,200 | 6,945,767,424 | 4,294,967,296 | 83,135,491,712 |
+
+The NVFP4 paged layout uses 288-byte K/V rows and 80-byte DSA key strides,
+368 bytes per layer and token. The GB10 allocation granularity gives it
+131,072-row tiles of 434,110,464 bytes (414 MiB) per session rather than
+8,192-row tiles. `cuda/test_nvfp4.cu` checks the 36-byte block and quantizer
+against the llama.cpp scalar reference; the decode, prefill, sparse,
+first-pair, DSA selection, cache and paged tests compare every NVFP4 read
+and write path against a dequantized-BF16 oracle. On the GB10 with the
+checkpoint, the full-model `gpu_precision` run reports variant 0 NLL 1.227059
+with `NANO_KV_CACHE=nvfp4` against 1.220643 with the default E4M3 cache, and
+36.71 target tokens/s against 36.99; the production variant reports 51.97
+against 53.30. The synthetic paged checks passed at the 1M boundary; the
+full-model NVFP4 boundary prompt run was not completed in this pass, so it
+remains open. The intentional deviations from llama.cpp are the single
+K/V/DSA switch and BF16 dequantize-on-load reads instead of Q8 dot-product
+and FP4 paths. `NANO_TRUSTED_GB10=1 bash
 scripts/check-paged.sh` tests the virtual mappings and CUDA kernels with
 synthetic data under Compute Sanitizer. `test_paged_selection` checks 416 rows
 against an independent tie-breaking and attention oracle. It replays graphs

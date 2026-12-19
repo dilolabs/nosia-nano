@@ -6,6 +6,7 @@
 #include "sparse.cuh"
 #include "decode_heads.cuh"
 #include <cassert>
+#include <cmath>
 #include <cstdio>
 
 #ifdef NDEBUG
@@ -27,9 +28,9 @@ template <typename T> T *alloc(size_t count) {
 struct Extra {
     CUdeviceptr location;
     size_t bytes;
-    void map(BF *p, size_t count) {
+    void map_raw(void *p, size_t count_bytes) {
         location = reinterpret_cast<CUdeviceptr>(p);
-        bytes = count * sizeof(BF);
+        bytes = count_bytes;
         CUmemAllocationProp prop{};
         prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
         prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
@@ -44,6 +45,7 @@ struct Extra {
         assert(!cuMemSetAccess(location, bytes, &access, 1));
         assert(!cudaMemset(p, 0, bytes));
     }
+    void map(BF *p, size_t count) { map_raw(p, count * sizeof(BF)); }
     void release() { assert(!cuMemUnmap(location, bytes)); }
 };
 
@@ -107,6 +109,104 @@ void verify(const int *ids, const float *out, int last, int recent, int client, 
     for (int j = 0; j < 4096; ++j) {
         if (out[j] != expected) {
             fprintf(stderr, "client=%d last=%d j=%d expected=%g got=%g\n", client, last, j,
+                    expected, out[j]);
+            std::abort();
+        }
+    }
+}
+// NVFP4 rows with values chosen inside the exact E2M1 lattice.
+__device__ inline void nv_kv_row(uint8_t *row, float kval, float vval) {
+    memset(row, 0, ::nvfp4::KV_ROW_BYTES);
+    if (kval > 0) {
+        auto *b = reinterpret_cast<::nvfp4::Block *>(row);
+        b->d[0] = ::nvfp4::fp32_to_ue4m3(kval / 6.f);
+        b->qs[0] = 0x07; // element 0 is the maximum E2M1 code
+    }
+    if (vval > 0) {
+        uint8_t s = ::nvfp4::fp32_to_ue4m3(vval / 6.f);
+        for (int blk = 0; blk < ::nvfp4::KV_BLOCKS; ++blk) {
+            auto *b = reinterpret_cast<::nvfp4::Block *>(
+                row + (::nvfp4::KV_BLOCKS + blk) * ::nvfp4::BLOCK_BYTES);
+            for (int j = 0; j < ::nvfp4::SUB_BLOCKS; ++j)
+                b->d[j] = s;
+            for (int j = 0; j < ::nvfp4::QK / 2; ++j)
+                b->qs[j] = 0x77;
+        }
+    }
+}
+
+__device__ inline void nv_key_row(uint8_t *row, float score) {
+    memset(row, 0, ::nvfp4::KEY_STRIDE);
+    if (!(score > 0))
+        return;
+    auto *b = reinterpret_cast<::nvfp4::Block *>(row);
+    b->d[0] = ::nvfp4::fp32_to_ue4m3(1.f); // sub-block max is the filler 6.0
+    uint8_t code = score == 1.f ? 2 : score == 2.f ? 4 : score == 4.f ? 6 : 7;
+    b->qs[0] = code;  // element 0, low nibble
+    b->qs[7] = 0x70;  // element 15 filler = 6.0, high nibble
+}
+
+__global__ void prepare_nvfp4(uint8_t *kv_layer, uint8_t *key_layer, int tile, int last,
+                              int recent, int client) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= tile)
+        return;
+    int row = idx, late = CONTEXT - tile + idx;
+    float kval = 6.f * (client + 1), vearly = 1.5f * (client + 1),
+          vrecent = 3.f * (client + 1);
+    nv_kv_row(kv_layer + size_t(row) * ::nvfp4::KV_ROW_BYTES, kval, vearly);
+    nv_key_row(key_layer + size_t(row) * ::nvfp4::KEY_STRIDE, row < WINDOW ? 1.f : 0.f);
+    float score = late > last ? 4.f : late >= recent ? 2.f : 0.f;
+    nv_kv_row(kv_layer + size_t(late) * ::nvfp4::KV_ROW_BYTES, kval, vrecent);
+    nv_key_row(key_layer + size_t(late) * ::nvfp4::KEY_STRIDE, score);
+}
+
+__global__ void prefix_rows_nvfp4(uint8_t *kv_layer, uint8_t *key_layer, int rows, int last,
+                                  int recent, int client) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= rows)
+        return;
+    float v = (idx >= recent ? 3.f : 1.5f) * (client + 1);
+    nv_kv_row(kv_layer + size_t(idx) * ::nvfp4::KV_ROW_BYTES, 0.f, v);
+    float score = idx > last ? 4.f : idx >= recent ? 2.f : 1.f;
+    nv_key_row(key_layer + size_t(idx) * ::nvfp4::KEY_STRIDE, score);
+}
+
+void prefill_nvfp4(const BF *query, const BF *weights, const BF *qb, uint8_t *keys,
+                   uint8_t *kv, int *ids, void *scratch, float *scores, BF *probs, float *out,
+                   int start) {
+    select_dsa(query, keys, weights, ids, scratch, queries, start, nullptr, nullptr, 0, true,
+               true);
+    assert(!cudaGetLastError());
+    if (stage_queries(true, start + queries))
+        prefill_qk::score_nvfp4<<<dim3(WINDOW / 32, queries), 128>>>(qb, kv, ids, scores);
+    else
+        sparse_qk_nvfp4<<<dim3(WINDOW / 32, queries), 128>>>(qb, kv, ids, scores);
+    assert(!cudaGetLastError());
+    causal_softmax<<<queries * 16, 256>>>(scores, probs, WINDOW, WINDOW);
+    assert(!cudaGetLastError());
+    prefill_pv::launch_nvfp4(4, queries, probs, kv, ids, out);
+    assert(!cudaGetLastError());
+}
+
+void verify_nv(const int *ids, const float *out, int last, int recent, int client, bool decode) {
+    int tail = last + 1 - recent;
+    int early = WINDOW - tail;
+    assert(early > 0 && early < WINDOW);
+    for (int j = 0; j < WINDOW; ++j) {
+        int expected = j < early ? j : recent + j - early;
+        if (ids[j] != expected) {
+            fprintf(stderr, "nv client=%d last=%d j=%d expected=%d got=%d\n", client, last, j,
+                    expected, ids[j]);
+            std::abort();
+        }
+    }
+    float early_v = 1.5f * (client + 1), late_v = 3.f * (client + 1);
+    float mean = early_v + (late_v - early_v) * tail / WINDOW;
+    float expected = decode ? float(BF(mean)) : mean;
+    for (int j = 0; j < 4096; ++j) {
+        if (fabsf(out[j] - expected) > 1e-5f) {
+            fprintf(stderr, "nv client=%d last=%d j=%d expected=%g got=%g\n", client, last, j,
                     expected, out[j]);
             std::abort();
         }
@@ -274,6 +374,163 @@ int main() {
         }
         assert(!cudaGraphExecDestroy(exec));
     }
+    {
+        PagedCache nv_cache[clients];
+        Extra nv_prefix[clients], nv_history[clients];
+        for (auto &session : nv_cache)
+            assert(!session.open(true));
+        const int nv_tile = nv_cache[0].tile();
+        assert(nv_cache[1].tile() == nv_tile && nv_tile == 131072);
+        constexpr int nv_ends[] = {WINDOW + queries, 4096, 8192, 32768, 32768 + queries};
+        for (int end : nv_ends) {
+            int start = end - queries;
+            uint8_t *base = nv_cache[0].raw();
+            uint8_t *kv = base + size_t(7) * ::nvfp4::KV_ROW_BYTES * CONTEXT;
+            uint8_t *keys = base + (size_t(9) * ::nvfp4::KV_ROW_BYTES +
+                                    size_t(7) * ::nvfp4::KEY_STRIDE) *
+                                       CONTEXT;
+            cudaGraphExec_t replay{};
+            for (int pass = 0; pass < 2; ++pass) {
+                assert(!nv_cache[0].grow(end + 1));
+                int recent = start - 15 - pass;
+                prefix_rows_nvfp4<<<(end + 1 + 255) / 256, 256>>>(kv, keys, end + 1, end - 1,
+                                                                  recent, pass);
+                assert(!cudaGetLastError());
+                if (!pass) {
+                    cudaGraph_t graph;
+                    assert(!cudaStreamBeginCapture(cudaStreamPerThread,
+                                                   cudaStreamCaptureModeThreadLocal));
+                    prefill_nvfp4(query, weights, qb, keys, kv, ids, scratch, scores, probs, out,
+                                  start);
+                    assert(!cudaStreamEndCapture(cudaStreamPerThread, &graph));
+                    assert(!cudaGraphInstantiate(&replay, graph, 0));
+                    assert(!cudaGraphDestroy(graph));
+                }
+                assert(!cudaMemset(ids, 255, queries * WINDOW * sizeof(int)));
+                assert(!cudaMemset(out, 255, queries * 4096 * sizeof(float)));
+                assert(!cudaGraphLaunch(replay, cudaStreamPerThread));
+                assert(!cudaDeviceSynchronize());
+                for (int r = 0; r < queries; ++r)
+                    verify_nv(ids + r * WINDOW, out + r * 4096, start + r, recent, pass, false);
+                assert(!nv_cache[0].trim(0));
+                assert(!PagedCache::total_bytes());
+            }
+            assert(!cudaGraphExecDestroy(replay));
+        }
+        for (int layer : {7, 8}) {
+            cudaGraphExec_t exec{};
+            uint8_t *kv_layer[clients], *key_layer[clients];
+            int recent[clients], last[clients];
+            for (int pass = 0; pass < 2; ++pass) {
+                for (int i = 0; i < clients; ++i) {
+                    assert(!nv_cache[i].test_tail(true));
+                    uint8_t *base = nv_cache[i].raw();
+                    int pos = CONTEXT - 1 - 107 * i - 33 * pass;
+                    lanes[i] = {nullptr,
+                                nullptr,
+                                reinterpret_cast<BF *>(base),
+                                reinterpret_cast<BF *>(base + 9ULL * CONTEXT *
+                                                                  ::nvfp4::KV_ROW_BYTES),
+                                nullptr,
+                                CONTEXT,
+                                pos,
+                                0,
+                                1};
+                    last[i] = position[i] = pos - (layer == 8);
+                    recent[i] = last[i] - WINDOW + 1 + 127 + 353 * i + 257 * pass;
+                    kv_layer[i] =
+                        base + size_t(layer) * ::nvfp4::KV_ROW_BYTES * CONTEXT;
+                    key_layer[i] = base + (size_t(9) * ::nvfp4::KV_ROW_BYTES +
+                                           size_t(layer) * ::nvfp4::KEY_STRIDE) *
+                                              CONTEXT;
+                    nv_prefix[i].map_raw(kv_layer[i], size_t(nv_tile) * ::nvfp4::KV_ROW_BYTES);
+                    nv_history[i].map_raw(key_layer[i],
+                                          size_t(CONTEXT - nv_tile) * ::nvfp4::KEY_STRIDE);
+                    assert(!cudaMemset(key_layer[i] +
+                                           size_t(CONTEXT - nv_tile) * ::nvfp4::KEY_STRIDE,
+                                       0, size_t(nv_tile) * ::nvfp4::KEY_STRIDE));
+                    prepare_nvfp4<<<(nv_tile + 255) / 256, 256>>>(
+                        kv_layer[i], key_layer[i], nv_tile, last[i], recent[i], i);
+                    assert(!cudaGetLastError());
+                }
+                assert(!cudaDeviceSynchronize());
+                if (!pass) {
+                    cudaGraph_t graph;
+                    assert(!cudaStreamBeginCapture(cudaStreamPerThread,
+                                                   cudaStreamCaptureModeThreadLocal));
+                    if (layer == 7) {
+                        select_dsa(query, nullptr, weights, ids, scratch, clients, 0, nullptr,
+                                   lanes, layer, true, true);
+                        assert(!cudaGetLastError());
+                        decode_attention_nvfp4(q, nullptr, out, scores, clients, 0, nullptr, ids,
+                                               lanes, layer);
+                        assert(!cudaGetLastError());
+                        decode_heads::launch_nvfp4(decode_heads::mode(false, clients), false, q,
+                                                   nullptr, tuned, tuned_scores, clients, nullptr,
+                                                   ids, lanes, layer);
+                        assert(!cudaGetLastError());
+                    } else {
+                        for (int i = 0; i < clients; ++i) {
+                            select_dsa(query, key_layer[i], weights, ids + i * WINDOW, scratch, 1,
+                                       0, position + i, nullptr, 0, true, true);
+                            assert(!cudaGetLastError());
+                            decode_attention_nvfp4(q, kv_layer[i], out + i * 4096,
+                                                   scores + i * 16 * WINDOW, 1, 0, position + i,
+                                                   ids + i * WINDOW);
+                            assert(!cudaGetLastError());
+                            decode_heads::launch_nvfp4(
+                                decode_heads::mode(false, 1), false, q, kv_layer[i],
+                                tuned + i * 4096, tuned_scores + i * 16 * WINDOW, 1, position + i,
+                                ids + i * WINDOW, nullptr, 0);
+                            assert(!cudaGetLastError());
+                        }
+                    }
+                    assert(!cudaStreamEndCapture(cudaStreamPerThread, &graph));
+                    assert(!cudaGraphInstantiate(&exec, graph, 0));
+                    assert(!cudaGraphDestroy(graph));
+                }
+                auto reset = [&]() {
+                    assert(!cudaMemset(ids, 255, queries * WINDOW * sizeof(int)));
+                    assert(!cudaMemset(out, 255, queries * 4096 * sizeof(float)));
+                    assert(!cudaMemset(scores, 255, queries * WINDOW * 16 * sizeof(float)));
+                    assert(!cudaMemset(probs, 255, queries * WINDOW * 16 * sizeof(BF)));
+                };
+                reset();
+                assert(!cudaMemset(tuned, 255, clients * 4096 * sizeof(float)));
+                assert(!cudaMemset(tuned_scores, 255, clients * 16 * WINDOW * sizeof(float)));
+                assert(!cudaGraphLaunch(exec, cudaStreamPerThread));
+                assert(!cudaDeviceSynchronize());
+                for (int i = 0; i < clients; ++i) {
+                    verify_nv(ids + i * WINDOW, out + i * 4096, last[i], recent[i], i, true);
+                    verify_nv(ids + i * WINDOW, tuned + i * 4096, last[i], recent[i], i, true);
+                    float score = 0.375f * (i + 1);
+                    for (int j = i * 16 * WINDOW; j < (i + 1) * 16 * WINDOW; ++j) {
+                        assert(scores[j] == score);
+                        assert(tuned_scores[j] == score);
+                    }
+                }
+                if (layer == 7) {
+                    for (int i = 0; i < clients; ++i) {
+                        reset();
+                        int start = last[i] - queries + 1;
+                        prefill_nvfp4(query, weights, qb, key_layer[i], kv_layer[i], ids, scratch,
+                                      scores, probs, out, start);
+                        assert(!cudaDeviceSynchronize());
+                        for (int r = 0; r < queries; ++r)
+                            verify_nv(ids + r * WINDOW, out + r * 4096, start + r, recent[i], i,
+                                      false);
+                    }
+                }
+                for (int i = 0; i < clients; ++i) {
+                    nv_history[i].release();
+                    nv_prefix[i].release();
+                    assert(!nv_cache[i].test_tail(false));
+                }
+                assert(!PagedCache::total_bytes());
+            }
+            assert(!cudaGraphExecDestroy(exec));
+        }
+    }
     void *buffers[] = {lanes,  position, query, weights, q,     qb,          ids,
                        scores, probs,    out,   scratch, tuned, tuned_scores};
     for (void *buf : buffers)
@@ -284,4 +541,5 @@ int main() {
     printf("Paged DSA: %d rows, %d IDs and %d attention values exact; ties, causal bounds, "
            "remapping and graph replay through 1M OK\n",
            rows, rows * WINDOW, rows * 4096);
+    printf("Paged DSA NVFP4: 1M boundary, sparse mappings, layer 7/8 and graph replay exact\n");
 }
