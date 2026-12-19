@@ -217,6 +217,7 @@ int main() {
     assert(cublasCreate(&handle) == CUBLAS_STATUS_SUCCESS);
     assert(cublasLtCreate(&lt) == CUBLAS_STATUS_SUCCESS);
     assert(cublasSetStream(handle, cudaStreamPerThread) == CUBLAS_STATUS_SUCCESS);
+    check_down(lt, p, 1536, {1, 2, 3, 5, 65, 127, 132, 135});
     check_down(lt, p, 12288, {52, 56, 54, 52, 56, 54, 52, 56});
     check_down(lt, p, 4096, {127, 128, 129, 130, 131, 132, 133, 134});
     check_down(lt, p, 12288, {1, 2047});
