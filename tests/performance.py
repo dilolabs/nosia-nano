@@ -183,6 +183,10 @@ VARIANTS["expert-reuse"] = {
     **VARIANTS["native-expert"],
     "nosia_gb10_expert_reuse_enabled": 1,
 }
+VARIANTS["expert-rows"] = {
+    **VARIANTS["native-expert"],
+    "nosia_gb10_expert_rows_enabled": 1,
+}
 VARIANTS["gb10"] = {**VARIANTS["combined"], **VARIANTS["kernels"]}
 VARIANTS["shared-int4"] = {"nosia_shared_int4_enabled": 1}
 VARIANTS["gb10-int4"] = {**VARIANTS["gb10"], **VARIANTS["shared-int4"]}
@@ -939,13 +943,14 @@ def self_test():
     for batch in [declared["warmup"], *declared["series"][0], *declared["series"][1]]:
         batch["schema"]["metrics"].update(proposed=25, accepted=23)
     test.assertEqual(compare(ref, declared, variant="pairs")["verdict"], "pass")
-    reuse = deepcopy(new)
-    reuse["variant"] = "expert-reuse"
-    reuse["switches"].update(VARIANTS["expert-reuse"])
-    test.assertEqual(compare(ref, reuse, variant="expert-reuse")["verdict"], "pass")
-    reuse["switches"]["nosia_native_expert_enabled"] = 0
-    with test.assertRaises(ValueError):
-        compare(ref, reuse, variant="expert-reuse")
+    for mode in ("expert-reuse", "expert-rows"):
+        candidate = deepcopy(new)
+        candidate["variant"] = mode
+        candidate["switches"].update(VARIANTS[mode])
+        test.assertEqual(compare(ref, candidate, variant=mode)["verdict"], "pass")
+        candidate["switches"]["nosia_native_expert_enabled"] = 0
+        with test.assertRaises(ValueError):
+            compare(ref, candidate, variant=mode)
     for mode, control, flag in (
         ("kernels", new, "nosia_gb10_kernels_enabled"),
         ("gb10", declared, "nosia_gb10_kernels_enabled"),

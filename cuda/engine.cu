@@ -336,6 +336,7 @@ struct Engine {
     bool dense_only = false, fast_top_k = false, fused_prefill = false;
     bool native_expert = false;
     bool expert_reuse = false;
+    bool expert_rows = false;
     bool gb10_kernels = false;
     bool shared_int4 = false;
     bool pipeline = false;
@@ -649,6 +650,11 @@ struct Engine {
                                                       intermediate, 4096, 768);
             expert_mv<true, true, true><<<down, 256>>>(base + w[17], base + w[18], intermediate,
                                                        routes, bank, 768, 4096);
+        } else if (expert_rows) {
+            expert_two_rows<false><<<up, 128>>>(base + w[15], base + w[16], latent, routes,
+                                                intermediate);
+            expert_two_rows<true><<<down, 128>>>(base + w[17], base + w[18], intermediate, routes,
+                                                 bank);
         } else if (native_expert) {
             expert_mv<false, true><<<up, 256>>>(base + w[15], base + w[16], latent, routes,
                                                 intermediate, 4096, 768);
@@ -1227,7 +1233,7 @@ extern "C" const char *nc_open(Engine **handle, size_t bytes, const Layer *layer
                                bool tail_checkpoints, bool fast_top_k, bool fused_prefill, bool native_expert,
                                bool gb10_kernels, bool shared_int4, bool pipeline, bool gb10_fusion,
                                bool gb10_projections, bool gb10_decode_attention, bool use_nvfp4,
-                               bool pdl, bool expert_reuse) {
+                               bool pdl, bool expert_reuse, bool expert_rows) {
     if (context != CONTEXT || !reserved || reserved > MAX_SESSIONS ||
         (banks != 2 && banks != SNAPSHOTS) || (tail_checkpoints && banks != SNAPSHOTS))
         return "invalid cache configuration";
@@ -1257,6 +1263,9 @@ extern "C" const char *nc_open(Engine **handle, size_t bytes, const Layer *layer
     e->nvfp4 = use_nvfp4;
     e->pdl = pdl;
     e->expert_reuse = expert_reuse;
+    e->expert_rows = expert_rows;
+    if (expert_rows)
+        fprintf(stderr, "nosia: two output rows per expert warp enabled\n");
     if (expert_reuse)
         fprintf(stderr, "nosia: shared expert weights enabled for solo verification\n");
     std::memcpy(e->layer, layers, sizeof(e->layer));
@@ -1438,7 +1447,7 @@ extern "C" const char *nc_configure(Engine *e, int variant);
 extern "C" const char *nc_trials(Engine *e, bool fast_top_k, bool fused_prefill, bool native_expert,
                                  bool gb10_kernels, bool shared_int4, bool pipeline,
                                  bool gb10_fusion, bool gb10_projections,
-                                 bool gb10_decode_attention, bool expert_reuse) {
+                                 bool gb10_decode_attention, bool expert_reuse, bool expert_rows) {
     if (e->pending)
         return "pending speculative commit";
     TRY(cudaStreamSynchronize(cudaStreamPerThread));
@@ -1448,7 +1457,8 @@ extern "C" const char *nc_trials(Engine *e, bool fast_top_k, bool fused_prefill,
         e->shared_int4 != shared_int4 || e->pipeline != pipeline ||
         e->parallel_suffix != pipeline || e->gb10_fusion != gb10_fusion ||
         e->gb10_projections != gb10_projections ||
-        e->gb10_decode_attention != gb10_decode_attention || e->expert_reuse != expert_reuse) {
+        e->gb10_decode_attention != gb10_decode_attention || e->expert_reuse != expert_reuse ||
+        e->expert_rows != expert_rows) {
         // The graph set includes verifier and draft kernels.
         e->native_expert = native_expert;
         e->gb10_kernels = gb10_kernels;
@@ -1458,6 +1468,7 @@ extern "C" const char *nc_trials(Engine *e, bool fast_top_k, bool fused_prefill,
         e->gb10_projections = gb10_projections;
         e->gb10_decode_attention = gb10_decode_attention;
         e->expert_reuse = expert_reuse;
+        e->expert_rows = expert_rows;
         return nc_configure(e, e->variant);
     }
     return nullptr;

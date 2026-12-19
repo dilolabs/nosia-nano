@@ -955,14 +955,15 @@ template <bool Routed> __device__ inline float activation(float x);
 
 // The expert id selects a matrix on device. No expansion of the 512 banks
 // to BF16 and no host/device round trip for routing.
-template <bool Second, bool Native, bool Pair>
+template <bool Second, bool Native, bool Pair, bool Dual = false>
 __device__ __forceinline__ void expert_rows(const uint8_t *w, const uint8_t *scales, const float *x,
                                             int expert, float *y, int rows, int cols, int peer) {
+    static_assert(!Dual || (Native && !Pair));
     if constexpr (Native) {
         rows = Second ? 768 : 4096;
         cols = Second ? 4096 : 768;
     }
-    int slot = blockIdx.y, r = (blockIdx.z * gridDim.x + blockIdx.x) * 8 + threadIdx.x / 32,
+    int slot = blockIdx.y, r = (blockIdx.z * gridDim.x + blockIdx.x) * 8 + threadIdx.x / 32 * (Dual ? 2 : 1),
         lane = threadIdx.x & 31;
     int row = expert * rows + r;
     const uint32_t *p =
@@ -970,11 +971,16 @@ __device__ __forceinline__ void expert_rows(const uint8_t *w, const uint8_t *sca
     scales += (row & ~7) * (cols / 32) + (row & 7) * 4;
     const float *in = x + (Second ? slot : slot / 10) * cols;
     float acc = 0, peer_acc = 0;
-#pragma unroll 3
+#pragma unroll (Dual && Second ? 2 : 3)
     for (int i = lane; i < cols / 8; i += 32) {
         int stripe = (i / 16) * 128;
-        uint32_t bits = p[stripe + (lane % 4) * 4 + (lane / 4 % 4)];
-        float coeff = ue8m0(scales[stripe / 4 + lane / 4 % 4]);
+        int word = stripe + (lane % 4) * 4 + (lane / 4 % 4);
+        int scale = stripe / 4 + lane / 4 % 4;
+        uint32_t bits = p[word];
+        float coeff = ue8m0(scales[scale]);
+        // Four warps cover one eight-row panel, so the adjacent row stays in this stripe.
+        uint32_t bits2 = Dual ? p[word + 16] : 0;
+        float coeff2 = Dual ? ue8m0(scales[scale + 4]) : coeff;
         // Two vector loads per lane rather than eight strided scalar loads.
         // Both the 768 and 4096 element activation rows are 16-byte aligned.
         alignas(16) float act[8], other[8];
@@ -993,21 +999,33 @@ __device__ __forceinline__ void expert_rows(const uint8_t *w, const uint8_t *sca
             if constexpr (Pair) {
                 peer_dot = fmaf(f.x, other[2 * j], peer_dot);
                 peer_dot = fmaf(f.y, other[2 * j + 1], peer_dot);
+            } else if constexpr (Dual) {
+                float2 g = native_pair(bits2 >> (8 * j));
+                peer_dot = fmaf(g.x, act[2 * j], peer_dot);
+                peer_dot = fmaf(g.y, act[2 * j + 1], peer_dot);
             }
         }
         acc = fmaf(dot, coeff, acc);
-        if constexpr (Pair)
-            peer_acc = fmaf(peer_dot, coeff, peer_acc);
+        if constexpr (Pair || Dual)
+            peer_acc = fmaf(peer_dot, coeff2, peer_acc);
     }
     acc = warp_sum(acc);
-    if constexpr (Pair)
+    if constexpr (Pair || Dual)
         peer_acc = warp_sum(peer_acc);
     if (!lane) {
         // Preserve the projection's BF16 rounding before the routed activation.
         y[slot * rows + r] = Native && !Second ? activation<true>(bf(acc)) : bf(acc);
-        if constexpr (Pair)
-            y[peer * rows + r] = !Second ? activation<true>(bf(peer_acc)) : bf(peer_acc);
+        if constexpr (Pair || Dual)
+            y[Dual ? slot * rows + r + 1 : peer * rows + r] =
+                !Second ? activation<true>(bf(peer_acc)) : bf(peer_acc);
     }
+}
+
+template <bool Second>
+__global__ void expert_two_rows(const uint8_t *w, const uint8_t *scales, const float *x,
+                                const Route *route, float *y) {
+    int expert = route[blockIdx.y / 10].id[blockIdx.y % 10];
+    expert_rows<Second, true, false, true>(w, scales, x, expert, y, 0, 0, 0);
 }
 
 template <bool Second, bool Native = false, bool Reuse = false>

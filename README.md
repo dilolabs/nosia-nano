@@ -564,6 +564,7 @@ change at a time on the same machine before using it for inference.
 | `NANO_FUSED_PREFILL` | `0` | Set `1` to pack the next FP4 projection in the residual normalization kernel. Retains the rounded BF16 input for the side projections that need it. |
 | `NANO_NATIVE_EXPERT` | `0` | Use native E2M1 pair conversion for the routed decode projections and fuse the first projection with its activation. Applies to target and MTP draft rows. |
 | `NANO_GB10_EXPERT_REUSE` | `0` | Pair adjacent verifier rows in a single session to share loads of matching routed expert weights. Requires `NANO_NATIVE_EXPERT=1`. See the [Spark decode comparison](tools/SPARK.md#second-spark-run). |
+| `NANO_GB10_EXPERT_ROWS` | `0` | Compute two outputs per warp in each routed expert projection during draft and decode. Requires `NANO_NATIVE_EXPERT=1` and `NANO_GB10_EXPERT_REUSE=0`. [Fixed MTP3 test](tools/SPARK.md#third-spark-run). |
 | `NANO_GB10_KERNELS` | `0` | Test alternative expert routing, shared BF16 weight loads, paired MXFP8 conversion and double-buffered sparse attention. Exported as `nosia_gb10_kernels_enabled`. |
 | `NANO_SHARED_INT4` | `0` | Test two output rows per warp for the two INT4 projections of the shared feed-forward network at decode batch sizes 3–8. Exported as `nosia_shared_int4_enabled`. |
 | `NANO_GB10_PIPELINE` | `0` | Test register-cached DSA selection, shared queries in short sparse attention, fused MXFP8/Q8 inputs and parallel suffix search. Exported as `nosia_gb10_pipeline_enabled`. |
@@ -742,7 +743,7 @@ user identifiers, salts, tool arguments or credentials appear in labels.
 | `nosia_prefix_copy_seconds` | CUDA event time for cross-session K/V, index and snapshot copies; excludes allocation and host ID copying. |
 | `nosia_prefix_snapshots_per_session`, `nosia_prefix_snapshot_bytes_per_session` | Configured bank count and combined snapshot bytes per allocated slot. |
 | `nosia_grammar_cache_mib` | Configured grammar cache budget, 0 to 256 MiB. |
-| `nosia_constrained_mtp_enabled`, `nosia_parallel_masks_enabled`, `nosia_partial_top_k_enabled`, `nosia_fast_top_k_enabled`, `nosia_fused_prefill_enabled`, `nosia_native_expert_enabled`, `nosia_gb10_expert_reuse_enabled`, `nosia_nvfp4_kv_enabled` | Process settings, 0 or 1. |
+| `nosia_constrained_mtp_enabled`, `nosia_parallel_masks_enabled`, `nosia_partial_top_k_enabled`, `nosia_fast_top_k_enabled`, `nosia_fused_prefill_enabled`, `nosia_native_expert_enabled`, `nosia_gb10_expert_reuse_enabled`, `nosia_gb10_expert_rows_enabled`, `nosia_nvfp4_kv_enabled` | Process settings, 0 or 1. |
 | `vllm:kv_cache_usage_perc`, `vllm:cache_config_info` | Used fraction (0–1) and aggregate logical capacity across independent slots. Reserved K/V and DSA bytes reflect the selected `NANO_KV_CACHE` layout and are reported only on the fully allocated 512K profile. |
 | `nosia_paged_cache_mapped_bytes`, `nosia_paged_cache_retired_sessions` | Physical cache mappings in bytes and slots withdrawn after cleanup failure. Experimental 1M build only. |
 

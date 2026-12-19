@@ -59,6 +59,7 @@ struct Tuning {
     fused_prefill: bool,
     native_expert: bool,
     expert_reuse: bool,
+    expert_rows: bool,
     gb10_kernels: bool,
     shared_int4: bool,
     gb10_pipeline: bool,
@@ -92,6 +93,11 @@ impl Tuning {
         let pairs = flag("NANO_CONSTRAINED_MTP")?;
         let native_expert = flag("NANO_NATIVE_EXPERT")?;
         let expert_reuse = flag("NANO_GB10_EXPERT_REUSE")?;
+        let expert_rows = flag("NANO_GB10_EXPERT_ROWS")?;
+        ensure!(
+            !expert_rows || (native_expert && !expert_reuse),
+            "NANO_GB10_EXPERT_ROWS requires NANO_NATIVE_EXPERT=1 and NANO_GB10_EXPERT_REUSE=0"
+        );
         ensure!(
             !expert_reuse || native_expert,
             "NANO_GB10_EXPERT_REUSE requires NANO_NATIVE_EXPERT=1"
@@ -121,6 +127,7 @@ impl Tuning {
             fused_prefill: flag("NANO_FUSED_PREFILL")?,
             native_expert,
             expert_reuse,
+            expert_rows,
             gb10_kernels: flag("NANO_GB10_KERNELS")?,
             shared_int4: flag("NANO_SHARED_INT4")?,
             gb10_pipeline: flag("NANO_GB10_PIPELINE")?,
@@ -871,6 +878,7 @@ mod tests {
                 match k {
                     "NANO_PREFIX_POLICY" => "last",
                     "NANO_KV_CACHE" => "nvfp4",
+                    "NANO_GB10_EXPERT_ROWS" => "0",
                     _ => "1",
                 }
                 .to_owned(),
@@ -881,6 +889,13 @@ mod tests {
         assert!(all.fused_prefill);
         assert!(all.native_expert);
         assert!(all.expert_reuse);
+        assert!(Tuning::parse(|k| (k == "NANO_GB10_EXPERT_ROWS").then(|| "1".into())).is_err());
+        let rows = |k: &str| matches!(k, "NANO_GB10_EXPERT_ROWS" | "NANO_NATIVE_EXPERT");
+        assert!(Tuning::parse(|k| rows(k).then(|| "1".into()))?.expert_rows);
+        assert!(
+            Tuning::parse(|k| (rows(k) || k == "NANO_GB10_EXPERT_REUSE").then(|| "1".into()))
+                .is_err()
+        );
         assert!(Tuning::parse(|k| (k == "NANO_GB10_EXPERT_REUSE").then(|| "1".into())).is_err());
         assert!(all.kv_nvfp4);
         assert!(all.pdl);

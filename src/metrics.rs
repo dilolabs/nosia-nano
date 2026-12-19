@@ -228,6 +228,11 @@ impl Metrics {
         );
         metric!(
             gauge,
+            "nosia_gb10_expert_rows_enabled",
+            u8::from(settings.expert_rows)
+        );
+        metric!(
+            gauge,
             "nosia_gb10_kernels_enabled",
             u8::from(settings.gb10_kernels)
         );
@@ -504,6 +509,10 @@ mod tests {
             1
         );
         assert_eq!(text.matches("\nnosia_shared_int4_enabled 0\n").count(), 1);
+        assert_eq!(
+            text.matches("\nnosia_gb10_expert_rows_enabled 0\n").count(),
+            1
+        );
         assert_eq!(text.matches("\nnosia_gb10_pipeline_enabled 0\n").count(), 1);
         assert_eq!(text.matches("\nnosia_gb10_fusion_enabled 0\n").count(), 1);
         assert_eq!(

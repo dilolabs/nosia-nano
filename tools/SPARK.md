@@ -1,8 +1,92 @@
 # DGX Spark GB10 decode experiments
 
+## Third Spark run
+
+Run this on the idle GB10 with the existing checkpoint, Python 3.10+,
+CUDA 13 and cuBLAS 13. Keep the existing installation in place.
+
+```bash
+set -e
+sha256sum -c nosia-nano-spark-rows.tar.gz.sha256
+tar -xzf nosia-nano-spark-rows.tar.gz
+cd nosia-nano-spark-rows
+export MODEL_DIR=/path/to/NemoChonk-Nano
+bash tools/check-spark.sh --expert-rows
+```
+
+Return the new `receipts/spark-*/` directory. Start with `decode/report.md`.
+The runner clears inherited `NANO_*` switches and uses one binary in
+**fast → rows → rows → fast** order. Both profiles use explicit `mtp3`
+on the same tide, code and prose prompts. The only change is
+`NANO_GB10_EXPERT_ROWS=1`. PDL and cross-token expert reuse stay off.
+Each process warms up all three prompts before three timed repetitions.
+The comparison rejects changed greedy IDs, draft counts, mismatched modes,
+invalid timing or drafts over three. The last round can be shorter.
+
+Use the smaller gain across all six workload/pass comparisons as the
+decision point. Keep **fast** if **rows** misses the suggested 5% screen
+or makes complete requests slower. Leave the new switch unset to revert.
+GPU correctness and throughput are pending. To run the baseline manually
+from a clean environment, use
+
+```bash
+NANO_MODE=mtp3 NANO_NATIVE_EXPERT=1 NANO_GB10_PROJECTIONS=1 NANO_GB10_KERNELS=1 \
+NANO_SHARED_INT4=1 NANO_GB10_PIPELINE=1 NANO_GB10_FUSION=1 \
+NANO_GB10_DECODE_ATTENTION=1 NANO_FUSED_PREFILL=1 \
+target/spark/nosia-nano "$MODEL_DIR" generate 'Explain how tides work.' 256
+```
+
+### Evidence from the second run
+
+The local `receipts/spark-20261219T183324Z/` run used GB10 driver
+580.196.07. Replaying all 160 responses reproduced `decode/report.md`
+and the fast kernel table from `trace/fast.sqlite`. All profiles matched
+on greedy token IDs and draft totals within each case.
+
+| Workload | Fast vs stock | Cross-token reuse vs fast |
+|---|---:|---:|
+| Tide, target only | +6.45% | +0.07% |
+| Tide, speculative | +8.77% | −0.85% |
+| Code | +7.89% | −0.57% |
+| Prose | +8.36% | −0.70% |
+
+The prior recommendation mentions depth three. The actual speculative
+requests in `decode/requests.jsonl` used adaptive `fp4`. The fast tide
+response counted one round each at depths four and five. Fixed `mtp3`
+also changes prefill, so compare against the **fast** arm in the new run.
+
+### What changed in CUDA
+
+The fast trace attributed 297.01 ms to W1 and 276.08 ms to W2 across
+1,885 launches each, together 33.7% of summed graph kernel time. Overlap
+means this share cannot directly predict wall-clock gains.
+[`expert_two_rows`](../cuda/ops.cuh) keeps the eight-row packed panel
+and uses four warps per block. Each warp loads an activation vector once
+for two neighboring output rows with independent weights, scales and
+accumulators. Each output keeps the original FMA order, warp reduction,
+BF16 rounding and activation. This works even with disjoint expert IDs.
+The draft, verifier and batched decoder share the dispatch.
+
+In the cross-built `sm_121a` engine, `cuobjdump -sass` shows six
+128-bit activation loads for two W1 outputs per lane versus six for one.
+W2 uses two such loads per pair per inner iteration versus two per
+single output. W1 and W2 use 40 and 39 registers respectively with zero
+stack, local or shared memory reported. Weight bytes are unchanged.
+Less warp parallelism and existing cache hits may reduce the benefit.
+
+- `experts.txt` checks both outputs bitwise for batches 1–8 and the draft
+  grid. Compare median `native_us` and `two_rows_us` at batches one and
+  four. These isolated CUDA graph timings reuse a small set of weights.
+- `trace/kernels.md` compares `expert_mv` and `expert_two_rows` under
+  Nsight Systems if available. Compare W1 and W2 separately on equal
+  launch counts. The profiler runs after timing.
+- `experts.ncu-rep` targets both projections for both paths at batch
+  four if Nsight Compute counters are available. Inspect `ncu.log` and
+  `nsys.log` for collection failures. Use `gpu.csv` to check clocks.
+
 ## Second Spark run
 
-**The new decode build is ready for hardware testing. Its speed is unknown.**
+The results above cover this earlier adaptive experiment.
 Use a fresh directory on the idle Spark with the local NemoChonk Nano
 checkpoint, Python 3.10+, CUDA 13 runtime and cuBLAS 13. No installation
 or server is required. Leave the existing engine in place.

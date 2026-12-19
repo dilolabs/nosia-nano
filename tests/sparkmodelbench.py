@@ -1211,6 +1211,11 @@ def check_observation(snapshot, meta):
         "expert reuse requires native experts",
     )
     require(
+        not stats.get("nosia_gb10_expert_rows_enabled")
+        or (stats["nosia_native_expert_enabled"] and not stats.get("nosia_gb10_expert_reuse_enabled")),
+        "two output rows require native experts without expert reuse",
+    )
+    require(
         not stats.get("nosia_sparse_draft_enabled")
         or stats["nosia_constrained_mtp_enabled"],
         "sparse draft requires constrained MTP",

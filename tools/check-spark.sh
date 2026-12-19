@@ -3,10 +3,22 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source scripts/host.sh
+options=()
+kernel='regex:^_Z9expert_mvILb[01]ELb1ELb1EE'
+skip=2
+count=2
 case ${1:-} in
     "") experiment=pdl ;;
     --decode) experiment=decode ;;
-    *) echo "Usage: bash tools/check-spark.sh [--decode]" >&2; exit 2 ;;
+    --expert-rows)
+        experiment=decode
+        options=(--expert-rows)
+        kernel='regex:^_Z(9expert_mvILb[01]ELb1ELb0EE|15expert_two_rowsILb[01]EE)'
+        # Skip batch one, the draft grid, and batches two and three in Test::compare.
+        skip=16
+        count=4
+        ;;
+    *) echo "Usage: bash tools/check-spark.sh [--decode|--expert-rows]" >&2; exit 2 ;;
 esac
 model=$(realpath -- "${MODEL_DIR:?Set MODEL_DIR to the local NemoChonk Nano checkpoint}")
 out=receipts/spark-$(date -u +%Y%m%dT%H%M%SZ)
@@ -39,18 +51,18 @@ nvidia-smi --query-gpu=timestamp,clocks.sm,temperature.gpu,power.draw,utilizatio
 monitor=$!
 trap 'kill "$monitor" 2>/dev/null || true' EXIT
 if [[ $experiment == decode ]]; then
-    python3 tools/spark_decode.py --model "$model" --output "$out/decode"
+    python3 tools/spark_decode.py "${options[@]}" --model "$model" --output "$out/decode"
     kill "$monitor" 2>/dev/null || true
     trap - EXIT
     if command -v nsys >/dev/null; then
-        echo "Profiling adaptive MTP separately from the clean timing runs."
-        python3 tools/spark_decode.py --trace --model "$model" --output "$out/trace" \
+        echo "Profiling MTP separately from the clean timing runs."
+        python3 tools/spark_decode.py "${options[@]}" --trace --model "$model" --output "$out/trace" \
             > "$out/nsys.log" 2>&1 || echo "Nsight Systems capture failed. See $out/nsys.log." >&2
     fi
     if command -v ncu >/dev/null; then
-        echo "Collecting counters for the two-row expert kernels."
+        echo "Collecting counters for the expert kernels."
         if ! ncu --set basic --clock-control none --kernel-name-base mangled \
-            --kernel-name 'regex:^_Z9expert_mvILb[01]ELb1ELb1EE' --launch-skip 2 --launch-count 2 \
+            --kernel-name "$kernel" --launch-skip "$skip" --launch-count "$count" \
             -o "$out/experts" target/spark/test_expert_decode > "$out/ncu.log" 2>&1 ||
             [[ ! -s $out/experts.ncu-rep ]] || grep -q 'No kernels were profiled' "$out/ncu.log"; then
             echo "Nsight Compute counters unavailable. See $out/ncu.log." >&2
