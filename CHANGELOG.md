@@ -2,6 +2,30 @@
 
 ## 9.0.0 — 270K and 512K candidate
 
+- Add opt-in `NANO_PDL=1` graph edge rewrite with programmatic dependent
+  launch registration for decode kernels; keep PDL off by default. The
+  single-client GB10 comparison measured +0.76% target-only and +0.16%
+  adaptive MTP, below the 3% criterion.
+- Add opt-in GB10 decode switches `NANO_NATIVE_EXPERT=1`,
+  `NANO_GB10_PROJECTIONS=1`, `NANO_GB10_KERNELS=1`, `NANO_SHARED_INT4=1`,
+  `NANO_GB10_PIPELINE=1`, `NANO_GB10_FUSION=1`,
+  `NANO_GB10_DECODE_ATTENTION=1` and `NANO_FUSED_PREFILL=1`; the fast
+  profile gained +6.45% target-only and +8.77%/+7.89%/+8.36% on the tide,
+  code and prose adaptive-MTP cases. Keep paired rows and cross-token reuse
+  off: both were measured and neither cleared the 5% screen.
+- Improve the NVFP4 cache decoder and add opt-in in-place sparse W2
+  (`NANO_GB10_SPARSE_W2=1`) with GB10 expert kernels and a packed four-row
+  verifier. The fifth GB10 run measured +6.64% tide, +6.95% code and +8.14%
+  prose on NVFP4 against the fast profile with a +6.52% repeatability floor,
+  a 97.38% L1TEX global-load-sector reduction, 140.31 us four-row W2 kernel
+  time, and identical memory budgets. First-token latency is reported
+  separately; the max-prefill suggestion on NVFP4 leaves sparse W2 off.
+- Add `tools/plot_decode.py` and the
+  `tools/benchmarks/gb10-decode-2026-12-19/` record with all five GB10
+  decode experiments, raw CSV, graphs, settings, budgets, correctness and
+  profiler evidence. `tools/README.md` documents every benchmark tool and
+  how to reproduce each measurement.
+
 - Add `NANO_KV_CACHE=nvfp4` alongside the default `e4m3` cache. Pack 16-value
   sub-blocks with UE4M3 scales and E2M1 nibbles in 36 bytes, following the
   llama.cpp `block_nvfp4` reference. Store K/V rows in 288 bytes and DSA keys
@@ -20,8 +44,8 @@
   dequantize-to-BF16 reads instead of Q8 dot-product and FP4 paths.
 - Add `scripts/start-engine.sh` to start, stop, restart, check or show logs
   for the native paged engine with port, bind, session and cache options.
-- Add `tools/bench_sweep.py` and `tools/plot_bench.py` for the ds4-dfm-rs HVQ
-  style context sweep and graphs. Three fresh-process 2K-64K sweeps per cache
+- Add `tools/bench_sweep.py` and `tools/plot_bench.py` for context sweeps
+  and throughput graphs. Three fresh-process 2K-64K sweeps per cache
   mode measured E4M3 at 4,760.4 prefill and 52.02 decode tok/s against NVFP4
   at 3,538.0 and 34.03, while the 1M cache is 3.478x smaller. The documented
   `throughput-attention` fast switches measured 4,956.1 and 55.68 for E4M3

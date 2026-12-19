@@ -1,5 +1,5 @@
 // Standalone PDL edge-rewrite check for cuda/graph.cuh. No model or workspace.
-// Mirrors the ds4 reference discipline (ds41_graph.cuh:82-130): empty or
+// Mirrors the production edge-rewrite discipline: empty or
 // non-ready registries leave ordinary edges, a ready downstream kernel whose
 // graph is captured registered becomes a programmatic launch-completion edge,
 // and both paths execute with the expected memory visibility.

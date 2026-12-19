@@ -1,0 +1,3 @@
+prompt_stream OK: exact residuals, normalization, shortcuts, NVFP4 bytes and synthetic IDs
+In-place W2: BF16 and MXFP4 prefill bitwise equal
+Prompt OK: NVFP4 scales and cuBLASLt

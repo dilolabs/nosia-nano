@@ -6,12 +6,10 @@
 
 #include <cuda_runtime.h>
 
-// Programmatic dependent launch primitives, ported from the ds4 reference in
-// its cuda/ds41_primitives.cuh:68-91 (guarded wait helper and 64-function
-// ready registry) and cuda/ds41_graph.cuh:76-130 (fail-closed graph edge
-// rewrite). The reference compiles sm_121 only and writes the bare
-// griddepcontrol instruction; it exists from sm_90, so the wait helper is
-// guarded and compiles to nothing below sm_90, where no PDL graph can exist.
+// Programmatic dependent launch primitives: a guarded wait helper and
+// 64-function ready registry, plus a fail-closed graph edge rewrite. The
+// bare griddepcontrol wait exists from sm_90, so the helper is guarded and
+// compiles to nothing below sm_90, where no PDL graph can exist.
 __device__ __forceinline__ static void nano_pdl_wait(void) {
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
     asm volatile("griddepcontrol.wait;" ::: "memory");
@@ -41,8 +39,7 @@ static int nano_pdl_is_ready(const void *fn) {
 // visibility before touching upstream outputs. When the kernel is not launched
 // through PDL the wait returns immediately, so one kernel serves both paths.
 //
-// Edge rewrite discipline from ds41_graph.cuh:76-130, fail-closed: a library
-// kernel whose params cannot be read keeps its ordinary edge;
+// Edge rewrite discipline, fail-closed: a library kernel whose params cannot be read keeps its ordinary edge;
 // cudaErrorNotSupported removing or adding an edge restores or keeps the
 // ordinary edge; any other failure discards the whole graph because a graph
 // that instantiates without a required dependency is worse than a loud direct

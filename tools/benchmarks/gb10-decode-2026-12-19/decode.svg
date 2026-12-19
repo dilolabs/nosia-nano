@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="760" viewBox="0 0 1120 760" role="img" aria-label="GB10 decode on NVFP4: fast and sparse W2 settings">
+<rect width="1120" height="760" fill="#ffffff"/>
+<text x="96" y="48" font-family="Arial, Helvetica, sans-serif" font-size="25" font-weight="700" fill="#1f2933">GB10 decode on NVFP4: fast and sparse W2 settings</text>
+<text x="96" y="76" font-family="Arial, Helvetica, sans-serif" font-size="15" fill="#64748b">Fixed MTP 3, 128 greedy tokens, two reversed-order passes</text>
+<line x1="96" y1="644.00" x2="1072" y2="644.00" stroke="#e2e8f0" stroke-width="1"/>
+<text x="84" y="649.00" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="13" fill="#64748b">0</text>
+<line x1="96" y1="539.60" x2="1072" y2="539.60" stroke="#e2e8f0" stroke-width="1"/>
+<text x="84" y="544.60" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="13" fill="#64748b">20</text>
+<line x1="96" y1="435.20" x2="1072" y2="435.20" stroke="#e2e8f0" stroke-width="1"/>
+<text x="84" y="440.20" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="13" fill="#64748b">40</text>
+<line x1="96" y1="330.80" x2="1072" y2="330.80" stroke="#e2e8f0" stroke-width="1"/>
+<text x="84" y="335.80" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="13" fill="#64748b">60</text>
+<line x1="96" y1="226.40" x2="1072" y2="226.40" stroke="#e2e8f0" stroke-width="1"/>
+<text x="84" y="231.40" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="13" fill="#64748b">80</text>
+<line x1="96" y1="122.00" x2="1072" y2="122.00" stroke="#e2e8f0" stroke-width="1"/>
+<text x="84" y="127.00" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="13" fill="#64748b">100</text>
+<line x1="96" y1="644" x2="1072" y2="644" stroke="#334155" stroke-width="1.5"/>
+<line x1="96" y1="122" x2="96" y2="644" stroke="#334155" stroke-width="1.5"/>
+<text x="26" y="383.0" transform="rotate(-90 26 383.0)" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="14" fill="#1f2933">Decode tokens/s</text>
+<rect x="138.29" y="300.52" width="74.92" height="343.48" fill="#687789" rx="2"/>
+<text x="175.75" y="293.52" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="12" fill="#1f2933">65.8</text>
+<rect x="221.21" y="284.34" width="74.92" height="359.66" fill="#9aa5b1" rx="2"/>
+<text x="258.67" y="277.34" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="12" fill="#1f2933">68.9</text>
+<rect x="304.12" y="277.66" width="74.92" height="366.34" fill="#087f8c" rx="2"/>
+<text x="341.58" y="270.66" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="12" fill="#1f2933">70.2</text>
+<text x="258.67" y="672" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="15" fill="#1f2933">tide</text>
+<rect x="463.63" y="265.86" width="74.92" height="378.14" fill="#687789" rx="2"/>
+<text x="501.08" y="258.86" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="12" fill="#1f2933">72.4</text>
+<rect x="546.54" y="247.28" width="74.92" height="396.72" fill="#9aa5b1" rx="2"/>
+<text x="584.00" y="240.28" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="12" fill="#1f2933">76.0</text>
+<rect x="629.46" y="239.61" width="74.92" height="404.39" fill="#087f8c" rx="2"/>
+<text x="666.92" y="232.61" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="12" fill="#1f2933">77.5</text>
+<text x="584.00" y="672" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="15" fill="#1f2933">code</text>
+<rect x="788.96" y="308.51" width="74.92" height="335.49" fill="#687789" rx="2"/>
+<text x="826.42" y="301.51" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="12" fill="#1f2933">64.3</text>
+<rect x="871.88" y="290.76" width="74.92" height="353.24" fill="#9aa5b1" rx="2"/>
+<text x="909.33" y="283.76" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="12" fill="#1f2933">67.7</text>
+<rect x="954.79" y="281.21" width="74.92" height="362.79" fill="#087f8c" rx="2"/>
+<text x="992.25" y="274.21" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="12" fill="#1f2933">69.5</text>
+<text x="909.33" y="672" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="15" fill="#1f2933">prose</text>
+<rect x="96" y="684" width="14" height="14" fill="#687789" rx="2"/>
+<text x="116" y="696" font-family="Arial, Helvetica, sans-serif" font-size="13" fill="#1f2933">fast</text>
+<rect x="186" y="684" width="14" height="14" fill="#9aa5b1" rx="2"/>
+<text x="206" y="696" font-family="Arial, Helvetica, sans-serif" font-size="13" fill="#1f2933">prior-sparse</text>
+<rect x="348" y="684" width="14" height="14" fill="#087f8c" rx="2"/>
+<text x="368" y="696" font-family="Arial, Helvetica, sans-serif" font-size="13" fill="#1f2933">sparse-w2</text>
+<text x="96" y="732" font-family="Arial, Helvetica, sans-serif" font-size="12" fill="#64748b">Source: decode.csv. Fixed MTP 3; all profiles use NANO_KV_CACHE=nvfp4; bars are medians of the two reversed-order passes. Repeatability floor +6.52%.</text>
+</svg>

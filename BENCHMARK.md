@@ -46,6 +46,60 @@ the default profile); NVFP4 measured 3,618.3 and 35.26 (+2.2% and +3.6%). Both
 modes retained 0.481 MTP acceptance, and NVFP4 remained 27.0% slower in prefill
 and 36.7% slower in decode than E4M3 with the same 3.478x memory reduction.
 
+## 9.0 GB10 decode optimizations
+
+Five single-client CLI experiments on one DGX Spark GB10 (`sm_121a`, driver
+580.196.07, CUDA 13.0, nvcc 13.0.88, Rust 1.98.1) evaluated the PDL graph
+rewrite, the fast decode profile, paired rows, cross-token reuse, the NVFP4
+cache decoder and sparse W2. The checkpoint is revision
+`9cd610c3f4de49ebdaed5ca745acee74757713d6`.
+
+![GB10 decode throughput on NVFP4](tools/benchmarks/gb10-decode-2026-12-19/decode.png)
+
+![GB10 first-token latency on NVFP4](tools/benchmarks/gb10-decode-2026-12-19/prefill.png)
+
+The fifth run used `NANO_KV_CACHE=nvfp4` for every profile, fixed MTP draft
+depth 3, 128 greedy tokens, one warmup and three measured repetitions per
+workload in two reversed-order passes. Greedy token IDs and draft counts
+matched within each workload. Against the NVFP4 `fast` profile, the
+`sparse-w2` profile gained +6.64% on the tide log, +6.95% on code and +8.14%
+on prose, with a repeatability floor of +6.52% and full-request savings of
+97.7, 113.5 and 147.7 ms. Its first-token time was 853.4, 117.9 and 118.4 ms
+against 831.2, 117.5 and 117.4 ms for `fast`. The three profiles budgeted
+895,352,832 NVFP4 cache bytes per session at 270,336 positions and
+77,459,487,360 bytes total for two sessions.
+
+| Run | Commit | Cache | Comparison | Decode result |
+|---|---|---|---|---|
+| 1 | `78fe815` | e4m3 | PDL off vs on, 2,117-token tide log | target +0.76%, adaptive MTP +0.16%; kept opt-in and off |
+| 2 | `0822d86` | e4m3 | stock, native, projections, fast, reuse (adaptive MTP) | fast +6.45% target, +8.77% tide, +7.89% code, +8.36% prose; reuse slower than fast |
+| 3 | `363d1e1` | e4m3 | fast vs paired rows (fixed MTP 3) | +0.42% tide, +0.24% code, +0.11% prose; rows unset |
+| 4 | `0515622` | nvfp4 | previous, fast, sparse-w2 (fixed MTP 3) | NVFP4 decoder +43.25% tide, +2.83% code, +3.12% prose; first sparse W2 +4.45%/+4.21%/+5.13% over fast, held |
+| 5 | `d5fedeeb` | nvfp4 | fast, prior-sparse, sparse-w2 (fixed MTP 3) | revised sparse W2 +6.64% tide, +6.95% code, +8.14% prose; screen passed |
+
+Recommended decode settings: NVFP4 cache, `NANO_NATIVE_EXPERT=1`,
+`NANO_GB10_PROJECTIONS=1`, `NANO_GB10_KERNELS=1`, `NANO_SHARED_INT4=1`,
+`NANO_GB10_PIPELINE=1`, `NANO_GB10_FUSION=1`,
+`NANO_GB10_DECODE_ATTENTION=1`, `NANO_FUSED_PREFILL=1`,
+`NANO_GB10_SPARSE_W2=1`, `NANO_PDL=0`, with MTP draft depth 3 and paired
+rows/reuse unset. For a max-prefill suggestion on NVFP4, keep the same block
+without `NANO_GB10_SPARSE_W2`: it lowers first-token latency by 22.2, 0.4 and
+1.0 ms while lowering decode by 6.64% to 8.14%. The unconstrained-prefill
+cache-layout alternative remains the earlier E4M3 fast-profile measurement
+(4,956.1 prefill versus 3,618.3 tok/s for NVFP4) in the cache section above.
+
+The fourth run showed the NVFP4 attention kernel `mix_nvfp4` falling from
+892.90 to 118.65 ms over 623 launches, and the first sparse W2 L1TEX load
+sectors falling 87.75% (964,239,360 to 118,156,992). Revised sparse W2
+reduced L1TEX load sectors 97.38% versus fast (25,259,712) and four-row
+verifier W2 time from 209.97 to 140.31 us per launch over 1,540 launches;
+the revision improved over prior-sparse by +1.85%/+1.94%/+2.70% on the same
+workloads. All CUDA correctness tests passed; see
+[the benchmark record](tools/benchmarks/gb10-decode-2026-12-19/README.md)
+for all tables, raw CSV, graphs, budgets and evidence. The fifth-run figure
+is for the 270,336-position build; the 1M paged-context build restores the
+larger context and was not separately benchmarked in that record.
+
 ## 8.1–8.2 experiments
 
 Before measuring `NANO_SPLIT_MTP=1`, run the isolated 270K test on a free GB10:

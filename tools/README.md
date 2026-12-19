@@ -1,66 +1,86 @@
 # Benchmark tools
 
-Follow the [fifth Spark run](SPARK.md#fifth-spark-run) to build both engines
-from Git and compare native, prior sparse and revised sparse W2 at fixed MTP3
-with NVFP4 context. `--sparse-w2` checks the budgets and profiles W2 loads.
+The tools in this directory measure Nosia Nano on an idle DGX Spark GB10
+(`sm_121a`). They cover live HTTP context sweeps, offline CLI decode
+comparisons, PDL graph-edge comparisons, CUDA correctness gates, Nsight
+Systems traces, Nsight Compute counters, and graph rendering. All tools are
+offline-testable; live runs need a Spark, CUDA 13 runtime and cuBLAS 13, the
+checkpoint directory in `MODEL_DIR`, and for HTTP runs an idle authenticated
+server (`NANO_BASE_URL`, `NANO_API_KEY_FILE`, or `--base-url` and
+`--api-key-file`).
 
-For the [second Spark run](SPARK.md#second-spark-run), use
-`MODEL_DIR=/path/to/checkpoint bash tools/check-spark.sh --decode`.
-`spark_decode.py` compares five configurations and checks greedy tokens and
-draft counts. It can also summarize adaptive MTP graph kernels with Nsight
-Systems. Run `python3 tools/spark_decode.py --self-test` offline.
+| Tool | What it measures | Prerequisites |
+|---|---|---|
+| `bench_sweep.py` | Full-prefill context sweep against a running HTTP server: one greedy request per frontier (2,048 to 65,536 tokens by default), fresh cache salt, zero cached prompt tokens, scheduler timers for prefill and decode rates. Writes CSV and a metadata sidecar without credentials or local paths. | Python 3.10+, idle authenticated server |
+| `plot_bench.py` | Validates a campaign directory and renders prefill/decode panels with median curves and min-max bands; writes `summary.json`, `tables.md`, `throughput.svg`; `--png` adds PNG when matplotlib is installed; `--single` plots one sweep with dual axes. | Python 3.10+; matplotlib only for `--png` |
+| `spark_decode.py` | Offline CLI comparison for stock/native/projections/fast/reuse, `--expert-rows` (fast vs rows), or `--sparse-w2` (NVFP4 fast vs prior-sparse vs sparse-w2). Uses `mtp3` fixed depth 3 for the NVFP4-row comparisons and adaptive MTP for the five-profile comparison. Validates greedy IDs, draft counts, timings, mode, and budgets. `--trace` collects Nsight Systems kernel tables; `--w2-counters` profiles the first four-row verifier with 28 W2 launches under Nsight Compute. | Built engine and test binaries, checkpoint, idle GB10; `nsys`/`ncu` for profiler modes |
+| `spark_pdl.py` | Compares `NANO_PDL=0` and `1` in off-on-on-off order with one target-only and one adaptive-MTP tide-log case, checks rewrites and greedy parity, writes `report.md`. | Built engine and checkpoint, idle GB10 |
+| `check-spark.sh` | Runs a full Spark runbook: host/library/checkpoint checks, CUDA test binaries, mode-specific decode comparison, optional telemetry (`gpu.csv`), Nsight Systems trace, and Nsight Compute counters under `receipts/spark-<UTC>/`. Modes: default PDL, `--decode`, `--expert-rows`, `--sparse-w2`. | Extracted experiment or checkout with `target/spark/` binaries and `MODEL_DIR` |
+| `plot_decode.py` | Renders decode and first-token latency graphs from a decode CSV. Standard-library SVG; `--png` adds PNG when Pillow is installed. | Python 3.10+; Pillow only for `--png` |
+| `SPARK.md` | Reproducible runbooks for the five Spark runs, including build commands, CUDA checks, decision thresholds, profiler notes, and receipt requirements. | Read with the tools above |
 
-For the opt-in INT4 decode experiment, see the [DGX Spark runbook](SPARK.md).
-`spark_pdl.py` compares the same engine with `NANO_PDL=0` and `1` and writes
-a Markdown report after checking graph rewrites and greedy token parity.
+## Measured records
 
-These tools reproduce the ds4-dfm-rs HVQ sweep and graph protocol on Nosia Nano.
+- `benchmarks/nvfp4-gb10-2026-12-19/` compares `NANO_KV_CACHE=e4m3` and
+  `nvfp4` over 2K-64K full-prefill sweeps with 128 greedy tokens per request
+  and the automatic MTP policy: three fresh processes per mode in the default
+  profile and one process per mode in the fast `throughput-attention`
+  profile. Summary medians: default E4M3 4,760.4 prefill / 52.02 decode
+  tok/s, NVFP4 3,538.0 / 34.03; fast E4M3 4,956.1 / 55.68, NVFP4 3,618.3 /
+  35.26. NVFP4 reduces the 1M cache from 12,079,595,520 to 3,472,883,712
+  bytes per session (3.478x). Raw CSV, metadata, summaries, tables and
+  graphs are retained in that directory, including `fast/`.
+- `benchmarks/gb10-decode-2026-12-19/` records all five GB10 decode
+  experiments on fixed prompts and workloads. The fifth run establishes the
+  supported NVFP4 settings: `NANO_KV_CACHE=nvfp4` with the fast switches plus
+  `NANO_GB10_SPARSE_W2=1`, fixed MTP depth 3. Against `fast` on NVFP4 it
+  gained +6.64% tide, +6.95% code and +8.14% prose, with a repeatability
+  floor of +6.52% and full-request savings of 97.7, 113.5 and 147.7 ms.
+  First-token time rose by 22.2, 0.4 and 1.0 ms; the max-prefill suggestion
+  on NVFP4 is the same profile with `NANO_GB10_SPARSE_W2` unset, which
+  measured 831.2 / 117.5 / 117.4 ms first-token time and 65.80 / 72.44 /
+  64.27 tok/s decode. Each run's report, host record, correctness lines,
+  budgets, kernel table and counter summary are in `evidence/`; graphs and
+  `decode.csv` are at the directory root.
 
-- `bench_sweep.py` drives a running HTTP server through full-prefill context
-  frontiers. Each frontier gets one greedy request with a fresh cache salt and
-  128 generated tokens. Server scheduler timers supply prefill and decode
-  rates, and the CSV keeps the ds4 speed-bench columns plus the extra timing
-  and MTP counters needed here.
-- `plot_bench.py` renders the ds4 HVQ style graphs. `--single` draws one sweep
-  with dual prefill and generation axes. `--data DIR` reads
-  `<prefix>-N.csv` runs for two cache modes, writes `summary.json` and
-  `tables.md`, and draws a two-panel graph with median curves and min-max
-  bands. Both modes use only the Python standard library; `--png` optionally
-  writes a PNG when matplotlib is installed.
+Recommended Spark decode settings are exported by
+`benchmarks/gb10-decode-2026-12-19/best-settings.sh`:
 
-## Sweep a server
+```sh
+source tools/benchmarks/gb10-decode-2026-12-19/best-settings.sh
+# Max-prefill suggestion on NVFP4 (lower decode, lower first-token latency):
+unset NANO_GB10_SPARSE_W2
+```
 
-The server must be idle and authenticated. Set `NANO_BASE_URL` and
-`NANO_API_KEY_FILE`, or pass `--base-url` and `--api-key-file`.
+The script clears inherited unmeasured switches, exports NVFP4, native
+experts, GB10 projections, kernels, shared INT4, pipeline, fusion, decode
+attention, fused prefill and sparse W2, and sets `NANO_PDL=0`. Keep MTP at
+its default depth 3 (`Mode::Mtp` and `Mode::Mtp3` both map to depth 3).
+`NANO_GB10_EXPERT_REUSE` and `NANO_GB10_EXPERT_ROWS` stay unset: neither
+cleared the screen.
+
+## HTTP context sweep and plot
+
+Run `bench_sweep.py` against an idle authenticated server:
 
 ```sh
 export NANO_BASE_URL=http://127.0.0.1:8024/v1
 export NANO_API_KEY_FILE="$HOME/.config/nosia-nano/api-key"
 
-python3 tools/bench_sweep.py --expect-cache e4m3 --label e4m3 \
+python3 tools/bench_sweep.py --expect-cache nvfp4 --label nvfp4 \
   --commit "$(git rev-parse HEAD)" --flags "release, FP4, MTP, paged-context" \
-  --corpus corpus.txt --output run/e4m3-1.csv
+  --corpus corpus.txt --output run/nvfp4-1.csv
 ```
 
 Use a corpus large enough for the largest frontier. Without `--corpus` the
-script generates a deterministic tide-log corpus large enough for the
-requested frontiers. The default frontiers are 2,048 through 65,536 in
-2,048-token steps. The script rejects a busy server, a cache mode that does
-not match `--expect-cache`, a cache hit, a token count mismatch or a
-non-greedy finish. Its sidecar `<csv>.meta.json` records the server version,
-commit, settings, cache mode and corpus SHA-256 without credentials or local
-paths.
+tool generates a deterministic tide-log corpus large enough for the requested
+frontiers. The script rejects a busy server, an unexpected cache mode, a
+cache hit, a token-count mismatch or a non-greedy finish. Its sidecar
+`<csv>.meta.json` records server version, commit, settings, cache mode and
+corpus SHA-256 without credentials or local paths.
 
-## Render a campaign
-
-Collect at least one CSV per cache mode in one directory:
-
-```text
-run/e4m3-1.csv
-run/nvfp4-1.csv
-```
-
-Then render the comparison:
+To render a campaign, collect at least one CSV per cache mode in one
+directory (`run/e4m3-1.csv`, `run/nvfp4-1.csv`) and run:
 
 ```sh
 python3 tools/plot_bench.py --data run \
@@ -70,27 +90,108 @@ python3 tools/plot_bench.py --data run \
   --heading "Nosia Nano KV cache throughput"
 ```
 
-The tool validates that every run has the same frontiers and prompt token
-counts, that no request hit the cache and that all timing values are positive
-and finite. It writes `run/summary.json`, `run/tables.md` and
-`run/throughput.svg`. A `run/plot.json` file can override the title, subtitle,
-heading, labels, prefixes, colors and footer lines, matching the ds4 HVQ
-campaign layout.
-
-For one sweep and the dual-axis single plot:
+The tool validates equal frontiers and prompt counts, rejects cached
+requests, writes `summary.json`, `tables.md` and `throughput.svg`, and draws
+a two-panel graph with median curves and min-max bands. A `run/plot.json`
+file can override titles, labels, prefixes, colors and footer lines. For one
+sweep:
 
 ```sh
 python3 tools/plot_bench.py --single run/e4m3-1.csv -o run/e4m3-1.svg
 ```
 
-Run the offline checks with:
+## Offline Spark decode comparison
+
+`spark_decode.py` drives the engine's `batch` mode, one fresh process per
+profile, two reversed-order passes, and 128 greedy tokens per request. It
+defaults to the five-profile adaptive comparison; `--expert-rows` and
+`--sparse-w2` select fixed MTP depth 3 comparisons. It validates engine
+identity, settings logging, greedy token IDs, draft counts, timing
+consistency, and memory budgets before writing `report.md`.
+
+Prepare binaries as described in `SPARK.md` (five runs; the fifth run builds
+`target/spark/nosia-nano` from the current commit and
+`target/spark/nosia-nano-previous` from the previous commit, plus the CUDA
+test binaries listed in the runbook), then:
 
 ```sh
-python3 tools/bench_sweep.py --self-test
-python3 tools/plot_bench.py --self-test
+export MODEL_DIR=/absolute/path/to/checkpoint
+python3 tools/spark_decode.py --self-test
+python3 tools/spark_decode.py --sparse-w2 --model "$MODEL_DIR" --output receipts/decode
+# Optional profilers, after the clean timing run:
+python3 tools/spark_decode.py --sparse-w2 --trace --model "$MODEL_DIR" --output receipts/trace
+python3 tools/spark_decode.py --w2-counters --model "$MODEL_DIR" --output receipts/counters-retry
 ```
 
-The protocol follows ds4-dfm-rs `speed-bench/ds41_spark_sweep.sh`,
-`speed-bench/plot_speed.py` and `docs/benchmarks/plot-ds41-64k.py`. The
-measured GB10 record and raw CSV, metadata and graph files are kept under
-`tools/benchmarks/nvfp4-gb10-2026-12-19/` for reuse.
+For the earlier PDL comparison, `spark_pdl.py` clears inherited `NANO_*`
+settings for child processes, runs `NANO_PDL=0`, `1`, `1`, `0`, and writes
+`report.md` with target-only and adaptive-MTP decode rates, first-token
+timing, prefill rates, and draft counts. Run `python3 tools/spark_pdl.py
+--self-test` offline.
+
+## Full Spark runner
+
+`check-spark.sh` requires the extracted experiment or checkout with
+`target/spark/` binaries and `MODEL_DIR` set. It writes one
+`receipts/spark-<UTC>/` directory per run:
+
+```sh
+export MODEL_DIR=/absolute/path/to/checkpoint
+bash tools/check-spark.sh                 # PDL experiment
+bash tools/check-spark.sh --decode        # adaptive five-profile comparison
+bash tools/check-spark.sh --expert-rows   # fast vs paired rows
+bash tools/check-spark.sh --sparse-w2     # NVFP4 fast/prior-sparse/sparse-w2
+```
+
+Before the GPU work it checks the host via `scripts/host.sh`, verifies the
+checkpoint manifest, and records engine hashes and commit plus test sources
+in `host.txt`. It runs `test_graph`, `test_low`, and the mode's mixer, expert
+and model checks. During decode modes it samples `gpu.csv` and, after clean
+timing, runs optional Nsight Systems and Nsight Compute collection. `--decode`
+uses sparse/adaptive checks; `--sparse-w2` additionally runs `test_nvfp4`,
+`test_prompt`, `test_decode_heads`, and `test_expert_decode`, and requests the
+supported L1TEX global load sector metric for W2 counters. If Nsight Compute
+cannot run without GPU counter access, keep `nsys` traces and timing files
+and rerun the counter command with access as noted in `SPARK.md`. Inspect
+`nsys.log` and `ncu.log` for collection failures; profiler timing is kept
+separate from clean decode timing.
+
+## Decode graphs
+
+`plot_decode.py` reads a decode CSV with columns `run`, `profile`, `case`,
+`median_decode_tok_s`, and `first_token_ms`. It writes grouped decode and
+first-token bar charts:
+
+```sh
+python3 tools/plot_decode.py --self-test
+python3 tools/plot_decode.py \
+  --csv tools/benchmarks/gb10-decode-2026-12-19/decode.csv --png
+```
+
+`--png` requires Pillow; the SVG output requires only the standard library.
+
+## Interpreting the measurements
+
+- Decode rates are medians after warmup. A pass is the median of three
+  measured repetitions per profile and workload in one process; the overall
+  value is the median across both reversed-order passes.
+- The repeatability floor is the smallest median decode change across the
+  MTP workloads and both passes of a run. The 5% screen is a suggested
+  threshold for further testing; also check full-request median time and
+  first-token latency separately.
+- Compare equal launch counts in kernel traces and keep trace overhead out of
+  the timing table. Nsight Compute L1TEX sectors count global load traffic
+  including cache hits; DRAM traffic is not reported on this GB10 query.
+- All decode results in `benchmarks/gb10-decode-2026-12-19/` run on NVFP4
+  cache. The E4M3 cache comparison is retained in
+  `benchmarks/nvfp4-gb10-2026-12-19/` for the cache-layout tradeoff; do not
+  mix its decode rates with the NVFP4-only decode settings.
+
+Run the offline checks in `scripts/check-cpu.sh` with:
+
+```sh
+bash scripts/check-cpu.sh
+```
+
+The self-tests of `bench_sweep.py`, `plot_bench.py`, `spark_decode.py`,
+`spark_pdl.py` and `plot_decode.py` require no server, model or key.

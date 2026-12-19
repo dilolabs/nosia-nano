@@ -12,7 +12,7 @@ set -euo pipefail
 export MODEL_DIR=/absolute/path/to/NemoChonk-Nano
 export CUDA_HOME=${CUDA_HOME:-/usr/local/cuda}
 export PATH="$CUDA_HOME/bin:$PATH"
-git clone --branch feature/pdl-edge-rewrite-optimize https://github.com/JLFN/nosia-nano.git nosia-spark-w2
+git clone --branch feature/pdl-edge-rewrite-optimize <repository-url> nosia-spark-w2
 cd nosia-spark-w2
 git rev-parse HEAD
 git worktree add --detach ../nosia-spark-previous 0515622379bc6b580648e56d7b7a8e80c531899d
@@ -130,6 +130,34 @@ counter access and `ncu` on PATH. Set `run` to the new receipt directory.
 export LD_LIBRARY_PATH="$CUDA_HOME/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 python3 tools/spark_decode.py --w2-counters --model "$MODEL_DIR" --output "$run/counters-retry"
 ```
+
+### Fifth Spark run results
+
+Receipt `receipts/spark-20261219T205121Z/` compared `d5fedeeb` against the
+prior `0515622` engine on GB10 with driver 580.196.07. Greedy IDs and draft
+counts matched, all profiles used fixed MTP 3 and NVFP4 cache, and all six
+workload/pass comparisons cleared the 5% screen against fast with a
+repeatability floor of +6.52% and no full-request regression.
+
+| Workload | fast pass 1 / 2 | prior-sparse pass 1 / 2 | sparse-w2 pass 1 / 2 | sparse-w2 vs fast | First token sparse / fast ms |
+|---|---:|---:|---:|---:|---:|
+| Tide | 65.61 / 65.95 | 69.19 / 68.65 | 70.06 / 70.24 | +6.64% | 853.4 / 831.2 |
+| Code | 72.31 / 72.57 | 76.08 / 75.61 | 77.52 / 77.43 | +6.95% | 117.9 / 117.5 |
+| Prose | 64.27 / 64.27 | 67.91 / 67.48 | 69.52 / 69.35 | +8.14% | 118.4 / 117.4 |
+
+The revision gained +1.85% tide, +1.94% code and +2.70% prose against
+prior-sparse (floor +1.26%). The four-row verifier W2 kernel fell from
+209.97 to 140.31 us per launch over 1,540 launches; L1TEX global load
+sectors across 28 W2 launches fell from 964,239,360 on fast to 25,259,712
+on sparse-w2 (-97.38%). All correctness binaries passed. Keep the best
+decode profile (`best-settings.sh` in
+`benchmarks/gb10-decode-2026-12-19/`); the max-prefill suggestion on NVFP4
+is the same profile without `NANO_GB10_SPARSE_W2`. The complete table,
+graphs, CSV, budgets and evidence are in
+[the GB10 decode record](../tools/benchmarks/gb10-decode-2026-12-19/README.md).
+The fifth-run figures were measured on the 270,336-position build; a
+paged-context 1M build restores the larger service context and is not
+separately benchmarked in that receipt.
 
 ## Fourth Spark run
 

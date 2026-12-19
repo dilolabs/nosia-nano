@@ -1,0 +1,3 @@
+Sparse W2: bitwise equal for rows 1..8 at 0, 1, 25, 50 and 100 percent density
+Native and two-output expert warps: activation and W2 bitwise equal for rows 1..8 and MTP draft
+Expert reuse: disjoint, partial and reversed routes bitwise equal for rows 2..8
