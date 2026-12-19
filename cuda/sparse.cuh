@@ -57,14 +57,29 @@ constexpr bool stage_queries(bool enabled, int end) {
 }
 
 inline void fast_attend(Gemm &g, const BF *kv, const int *selected, bool double_buffer = false,
-                        bool staged = false, int offset = 0) {
+                        bool pipeline = false, int position = 0, int offset = 0) {
     if (g.status != CUBLAS_STATUS_SUCCESS)
         return;
     auto *p = g.p;
     const BF *query = p->result + offset * 4096;
+    int end = position + offset + g.n;
+    bool staged = stage_queries(pipeline, end);
+    bool packed = prefill_qk::use_packed(pipeline, g.n + offset, end);
+    // The first dense window has finished using the scratch beyond Q.
+    // The two remaining bands hold packed queries and the key history.
+    static_assert(2 * CHUNK * 4096 + prefill_qk::key_limit * 256 <=
+                  std::extent_v<decltype(Prompt::result)>);
+    auto *queries = p->result + CHUNK * 4096;
+    auto *keys = queries + CHUNK * 4096;
+    if (packed)
+        prefill_qk::pack<<<(g.n * 16 + end + 1) / 2, 256>>>(query, kv, queries, keys, g.n, end);
     for (int i = 0; i < g.n; i += ATTN_TILE) {
         int count = std::min(g.n - i, ATTN_TILE);
-        if (staged)
+        if (packed)
+            prefill_qk::packed_score<<<dim3(WINDOW / 32, count), 128>>>(
+                reinterpret_cast<const uint4 *>(queries + i * 4096),
+                reinterpret_cast<const uint4 *>(keys), selected + i * WINDOW, p->scores);
+        else if (staged)
             prefill_qk::score<<<dim3(WINDOW / 32, count), 128>>>(query + i * 4096, kv,
                                                                  selected + i * WINDOW, p->scores);
         else
@@ -83,11 +98,11 @@ inline void fast_attend(Gemm &g, const BF *kv, const int *selected, bool double_
 // Dense GEMM scratch starts after all query windows. Only the first window
 // is dense; the sparse suffix uses the remaining original query rows.
 inline void first_pair_attention(Gemm &g, const BF *kv, const int *selected, bool double_buffer,
-                                 bool staged) {
+                                 bool pipeline) {
     Gemm part = g;
     part.n = WINDOW;
     part.attend(g.p->result, kv, g.p->input);
     part.n = g.n - WINDOW;
-    fast_attend(part, kv, selected, double_buffer, staged, WINDOW);
+    fast_attend(part, kv, selected, double_buffer, pipeline, 0, WINDOW);
     g.status = part.status;
 }

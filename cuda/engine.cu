@@ -1000,11 +1000,9 @@ struct Engine {
                     // K and V are cached, so Q can keep the BF16 projection buffer.
                     project(4, nullptr, 4096);
                     if (position)
-                        fast_attend(gemm, kv, dsa->selected, gb10_kernels,
-                                    stage_queries(pipeline, position + n));
+                        fast_attend(gemm, kv, dsa->selected, gb10_kernels, pipeline, position);
                     else if (n > WINDOW)
-                        first_pair_attention(gemm, kv, dsa->selected, gb10_kernels,
-                                             stage_queries(pipeline, n));
+                        first_pair_attention(gemm, kv, dsa->selected, gb10_kernels, pipeline);
                     else
                         gemm.attend(prompt->result, kv, prompt->input);
                     width = 4096;

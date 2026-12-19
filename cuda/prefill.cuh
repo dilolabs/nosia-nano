@@ -78,13 +78,27 @@ struct GdpStream {
             return rc;
         return cudaEventCreateWithFlags(&done, cudaEventDisableTiming);
     }
+    cudaError_t enqueue(const GdpInput *input, const float *v, const GdpCoefficients *coeff,
+                        float *state, float *out, int n, Midpoints<float> mid) {
+        // Keep the recurrence resident while the expert projections run.
+        // The standalone path is faster with separate checkpoint copies.
+        if (CHUNK > PAIR_ROWS && n == CHUNK) {
+            if (mid[0] || mid[1] || mid[2])
+                prompt_recurrent<true><<<dim3(4, 24), 128, 0, stream>>>(
+                    input, v, coeff, state, out, n, mid[0], mid[1], mid[2]);
+            else
+                prompt_recurrent<<<dim3(4, 24), 128, 0, stream>>>(input, v, coeff, state, out, n);
+            return cudaGetLastError();
+        }
+        return prefill_recurrence(input, v, coeff, state, out, n, mid, stream);
+    }
     cudaError_t start(const GdpInput *input, const float *v, const GdpCoefficients *coeff,
                       float *state, float *out, int n, Midpoints<float> mid = {}) {
         if (auto rc = cudaEventRecord(ready, cudaStreamPerThread))
             return rc;
         if (auto rc = cudaStreamWaitEvent(stream, ready))
             return rc;
-        if (auto rc = prefill_recurrence(input, v, coeff, state, out, n, mid, stream))
+        if (auto rc = enqueue(input, v, coeff, state, out, n, mid))
             return rc;
         return cudaEventRecord(done, stream);
     }

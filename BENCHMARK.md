@@ -1,5 +1,87 @@
 # Nosia Nano — DGX Spark measurements
 
+## SparkModelBench v2 with vision (2026-12-19)
+
+The measured candidate is **`bcebbd255dde`**. Both standard runs used a
+single GB10, 270,336 positions × 8 sessions, FP4 + MTP, six snapshots,
+`throughput-attention-sparse` and low reasoning effort. The historical
+V9 run predates vision. Each column represents one complete seven-lane run.
+
+| Metric | V9 `6ec0d56` | `bcebbd2` | Target |
+|---|---:|---:|---:|
+| Decode, geometric mean (tokens/s) | 96.506 | 96.147 | ≥100 |
+| Cold 32K prefill (tokens/s) | 5,202.028 | 5,459.499 | ≥5,800 |
+| Eight clients, aggregate (tokens/s) | 186.076 | 186.426 | 220–240 |
+| Quality | 10/12 | 10/12 | 12/12 |
+| SparkIndex 2.1, local comparison | 86.7 | 87.1 | >90 |
+
+SparkIndex uses relative references. V9 scores 86.8 when evaluated alone.
+With both results in the reference set V9 scores 86.7. The candidate
+scores 87.1 either way. No result was submitted.
+
+Cold prefill improved by 4.95% at 32K and by 3.84–5.39% across the five
+depths from 8K through 256K. All 15 cold runs were faster. The generation
+hashes matched for all 15 decode runs and 45 concurrent streams. All
+concurrent streams exhausted their 256 tokens in reasoning, with no visible
+text. Needles passed 24/24. NLL matched on 47 segments (52,384 tokens).
+All 234 requests completed without server errors, cancellations or
+rejections. `payment-recovery` reported `5,000` where the check requires
+`5000`. `statement-redact` failed to preserve unrelated text in both hidden
+cases. The prompts and grading rules are unchanged.
+
+A separate private HTTP test compared the vision baseline `7ba9e66`
+with `bcebbd2`. All 58 responses matched. Median cold 32K prefill rose
+from 5,123.806 to 5,503.828 tokens/s (+7.42%). Eight clients generating
+96 visible tokens each reached 155.262 and 155.802 aggregate tokens/s.
+A short request submitted about 154 ms after a 32K request took **0.664 s
+vs 1.296 s**. The first 8192-row block delayed admission. The candidate
+also passed the live vision, streaming, JSON and tool checks.
+
+Suite: `ecc51d7b4747dceda20e0b0f235ba353f9bf9359`. Scoring snapshot:
+`830aff7c0a88928d166f037f21a68521f17086ee`. The measured `raw/result.json`
+SHA-256 is `a1068113e3badfa541ebbe8215ee5e1c32c3d2855911e17a7bb0227df6c6afb9`.
+On the measurement host, `python3 -B receipts/perf_verify.py` revalidates
+the results in a clean checkout of the measured commit.
+
+## Follow-up kernel tests
+
+The follow-up changes have only been tested on fixtures. On a server with
+multiple slots the scheduler yields after at most 4096 tokens at the start
+of a cold prefill. The 32K test now exercises 4096 / 8192 / 8192 / 8192 /
+4096. A later arrival can still wait for an entire 8192-token block.
+The new HTTP latency and end-to-end throughput remain unmeasured.
+
+With `NANO_GB10_PIPELINE=1`, eligible wide passes use two optimizations.
+The table gives paired median time reductions from two alternating series
+on synthetic inputs. Each row measures a separate part of a layer.
+
+| Operation | Scope | Faster pairs | Median reduction |
+|---|---|---:|---:|
+| DSA key selection | 11 starting positions from 4096 to 24576 | 351/352 | 30.19% |
+| Sparse attention after selection | Five starts, two key distributions, up to 65,536 keys | 240/240 | 18.21% |
+
+Selection processes 256 query rows through 16,384 keys and 128 through
+32,768 keys, writing both masks directly from the cached scores. Batches
+crossing the pruning threshold keep the previous path. Every selected
+index matched the 512-row control. The attention timing includes packing
+the queries and keys in existing scratch, softmax, the value product and
+the final BF16 cast. All FP32 outputs and the final tile's scores matched
+bit for bit. `NANO_BENCH_QK=1` enables the timing loop in `cuda/test_prefill_qk.cu`.
+The 32-row expert tiles were slower than the 16-row control. Reordering
+the value product and grouping shared decode routes gave inconsistent
+gains. The decoder and MTP policy are unchanged.
+
+On layers where the GDP recurrence overlaps routed expert projections,
+the 8192-row path now saves its intermediate states directly from
+registers. With at least one internal checkpoint the combined time fell
+from a median 17.756 to 15.121 ms (14.47% paired reduction, 168/168
+faster). With no checkpoints, changing the launch from 64 to 128 threads
+saved 3.94% in the same fixture (24/24 faster). All eight checkpoint
+masks, mixed outputs and final states matched. In a separate test,
+writing checkpoints inside the standalone recurrence slowed it by 14.21%,
+so those layers retain the original split launches and copies. These
+timings overlap the expert work measured below and cannot be added to it.
+
 ## Four-window prefill on GB10 (2026-12-19)
 
 The 270K build can process 8192 cold text tokens in one pass when the
@@ -47,6 +129,8 @@ NANO_ISOLATED_GPU=1 NANO_TEST_DIR="$MODEL_DIR" cargo test --frozen --release \
 
 This compares FP32 logits, token IDs and MTP counts on a 32K input,
 including replay from four checkpoints and an edit after each checkpoint.
+It also tests a 20K input ending in an 8192-token pass, including the
+8191 MTP pairs and a replay from inside the final pass.
 Use the [standard seven-lane protocol](tests/sparkmodelbench.md) for
 end-to-end throughput, Quality and fidelity. The timings above do not
 establish a new serving rate or SparkIndex.

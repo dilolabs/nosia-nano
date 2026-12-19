@@ -290,9 +290,12 @@ __global__ void gdp_conv(const BF *proj, float *history, const BF *weight, int n
     }
 }
 
+template <bool Save = false>
 __global__ void prompt_recurrent(const GdpInput *__restrict__ packed, const float *__restrict__ v,
                                  const GdpCoefficients *__restrict__ coeff,
-                                 float *__restrict__ state, float *__restrict__ out, int n) {
+                                 float *__restrict__ state, float *__restrict__ out, int n,
+                                 float *first = nullptr, float *second = nullptr,
+                                 float *third = nullptr) {
     int h = blockIdx.y, j = blockIdx.x * (blockDim.x / 8) + threadIdx.x / 8;
     int row = h * 64 + j, lane = threadIdx.x % 8;
     float x[4][4];
@@ -301,6 +304,13 @@ __global__ void prompt_recurrent(const GdpInput *__restrict__ packed, const floa
 #pragma unroll
         for (int i = 0; i < 4; ++i)
             x[r][i] = state[row * 128 + lane + 8 * r + 32 * i];
+    auto store = [&](float *dst) {
+#pragma unroll
+        for (int r = 0; r < 4; ++r)
+#pragma unroll
+            for (int i = 0; i < 4; i++)
+                dst[row * 128 + lane + 8 * r + 32 * i] = x[r][i];
+    };
     struct Step {
         GdpVector vec[4][4];
         GdpCoefficients c;
@@ -361,12 +371,17 @@ __global__ void prompt_recurrent(const GdpInput *__restrict__ packed, const floa
                         x[r][i] = fmaf(delta * inv, key[r][i], x[r][i]);
             }
         }
+        if constexpr (Save) {
+            // Each lane owns its slice of the state at every time step.
+            // Save it before the next decay without rereading global memory.
+            if ((t + 1) % WINDOW == 0 && t + 1 < n) {
+                float *dst = t < WINDOW ? first : t < 2 * WINDOW ? second : third;
+                if (dst)
+                    store(dst);
+            }
+        }
     }
-#pragma unroll
-    for (int r = 0; r < 4; ++r)
-#pragma unroll
-        for (int i = 0; i < 4; i++)
-            state[row * 128 + lane + 8 * r + 32 * i] = x[r][i];
+    store(state);
 }
 
 // One vector of 128 recurrent values per warp.

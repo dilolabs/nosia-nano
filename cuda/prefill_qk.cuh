@@ -2,6 +2,52 @@
 #include "prefill.cuh"
 
 namespace prefill_qk {
+// A lane consumes four pairs of BF16 values from each group of 32 columns.
+// Transpose the 4x4 words once per projection so both MMAs can use a single
+// vector load. The cache and the order of the dot product stay unchanged.
+__global__ void pack(const BF *query, const BF *kv, BF *queries, BF *keys, int rows, int end) {
+    int vec = blockIdx.x * 2 + threadIdx.x / 128;
+    if (vec >= rows * 16 + end)
+        return;
+    int i = threadIdx.x % 128;
+    int dst = (i & ~15) + (i % 4) * 4 + i / 4 % 4;
+    bool q = vec < rows * 16;
+    const BF *src = q ? query + vec * 256 : kv + (vec - rows * 16) * 512;
+    BF *out = q ? queries + vec * 256 : keys + (vec - rows * 16) * 256;
+    memcpy(out + 2 * dst, src + 2 * i, sizeof(unsigned));
+}
+
+__global__ void packed_score(const uint4 *__restrict__ queries, const uint4 *__restrict__ keys,
+                             const int *__restrict__ selected, float *__restrict__ scores) {
+    int row = blockIdx.y, t = threadIdx.x, head = t % 32 / 4, lane = t % 4;
+    int j = (blockIdx.x * 4 + t / 32) * 8;
+    queries += (row * 16 + head) * 32 + lane;
+    keys += selected[row * WINDOW + j + head] * 32 + lane;
+    float v[4] = {};
+#pragma unroll
+    for (int k = 0; k < 32; k += 4) {
+        uint4 a = queries[k], b = queries[k + 8 * 32], c = keys[k];
+        asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                     "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+                     : "+f"(v[0]), "+f"(v[1]), "+f"(v[2]), "+f"(v[3])
+                     : "r"(a.x), "r"(b.x), "r"(a.y), "r"(b.y), "r"(c.x), "r"(c.y));
+        asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                     "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+                     : "+f"(v[0]), "+f"(v[1]), "+f"(v[2]), "+f"(v[3])
+                     : "r"(a.z), "r"(b.z), "r"(a.w), "r"(b.w), "r"(c.z), "r"(c.w));
+    }
+    scores += (row * 16 + head) * WINDOW + j + 2 * lane;
+    *reinterpret_cast<float2 *>(scores) = make_float2(v[0] * .0625f, v[1] * .0625f);
+    *reinterpret_cast<float2 *>(scores + 8 * WINDOW) = make_float2(v[2] * .0625f, v[3] * .0625f);
+}
+
+// Only four-window passes amortize the packing here. Bound the scratch
+// space and leave unmeasured, longer histories on their original path.
+constexpr int key_limit = 65536;
+constexpr bool use_packed(bool pipeline, int rows, int end) {
+    return pipeline && CHUNK > PAIR_ROWS && rows == CHUNK && end >= rows && end <= key_limit;
+}
+
 // Each warp covers all 16 heads and 8 selected keys. Four warps reuse one tile.
 // Preserve the original order of the 16 BF16 matrix products per score.
 __global__ void score(const BF *__restrict__ q, const BF *__restrict__ kv,

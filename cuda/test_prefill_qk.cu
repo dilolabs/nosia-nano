@@ -1,0 +1,144 @@
+#include "sparse.cuh"
+#include <cassert>
+#include <cstdio>
+#include <cstdlib>
+
+#ifdef NDEBUG
+#error "requires assertions"
+#endif
+
+namespace {
+template <class T> T *allocate(size_t count) {
+    T *ptr;
+    assert(!cudaMalloc(&ptr, count * sizeof(T)));
+    return ptr;
+}
+
+__global__ void values(BF *x, unsigned seed) {
+    unsigned i = blockIdx.x * 256 + threadIdx.x;
+    unsigned u = seed + i * 0x9e3779b9u;
+    u ^= u >> 17;
+    u *= 31727;
+    x[i] = BF(ldexpf(float(int(u % 4095) - 2039), int(u >> 29) - 14));
+}
+
+// Each query sees a sorted subset of the keys up to its own position.
+// The second distribution gives all queries a common prefix and recent tail.
+__global__ void select_keys(int *ids, int start, int phase) {
+    int i = blockIdx.x * 256 + threadIdx.x;
+    int j = i % WINDOW, row = i / WINDOW;
+    int length = start + row + 1;
+    int edge = phase ? 512 : 1;
+    unsigned u = (j * 0x9e3779b9u) ^ (row * 48731u);
+    u ^= u >> 13;
+    if (j < edge)
+        ids[i] = j;
+    else if (j >= WINDOW - edge)
+        ids[i] = length - WINDOW + j;
+    else {
+        int span = length - 2 * edge, bins = WINDOW - 2 * edge;
+        int lo = (j - edge) * span / bins;
+        int hi = (j - edge + 1) * span / bins;
+        ids[i] = edge + lo + u % (hi - lo);
+    }
+}
+
+__global__ void compare(const unsigned *expected, const unsigned *actual, int *bad, int n) {
+    for (int i = blockIdx.x * 256 + threadIdx.x; i < n; i += gridDim.x * 256)
+        if (expected[i] != actual[i])
+            atomicExch(bad, 1);
+}
+
+void check(Gemm g, BF *kv, int *ids, int start, int phase, bool time) {
+    auto *p = g.p;
+    auto *expected = allocate<float>(g.n * 4096);
+    auto *scores = allocate<float>(ATTN_TILE * 16 * WINDOW);
+    auto *bad = allocate<int>(1);
+    values<<<g.n * 16, 256>>>(p->result, 2 + phase);
+    values<<<(g.n + start) * 2, 256>>>(kv, 63 + phase);
+    select_keys<<<g.n * 8, 256>>>(ids, start, phase);
+    auto run = [&](bool packed) {
+        fast_attend(g, kv, ids, true, packed, start);
+        assert(!g.status && !cudaGetLastError());
+    };
+    run(false);
+    assert(!cudaMemcpy(expected, p->rows.mixed, g.n * 4096 * sizeof(float), cudaMemcpyDeviceToDevice));
+    assert(!cudaMemcpy(scores, p->scores, sizeof(p->scores), cudaMemcpyDeviceToDevice));
+    assert(!cudaMemset(p->rows.mixed, 255, sizeof(p->rows.mixed)));
+    assert(!cudaMemset(p->scores, 255, sizeof(p->scores)));
+    auto *query = p->result + CHUNK * 4096;
+    assert(!cudaMemset(query, 255, g.n * 4096 * sizeof(BF)));
+    run(true);
+    auto equal = [&](const float *a, const float *b, int n) {
+        assert(!cudaMemset(bad, 0, sizeof(int)));
+        compare<<<1024, 256>>>(reinterpret_cast<const unsigned *>(a),
+                               reinterpret_cast<const unsigned *>(b), bad, n);
+        int result;
+        assert(!cudaMemcpy(&result, bad, sizeof(int), cudaMemcpyDeviceToHost));
+        return result == 0;
+    };
+    assert(equal(expected, p->rows.mixed, g.n * 4096));
+    assert(equal(scores, p->scores, ATTN_TILE * 16 * WINDOW));
+    // Detect both a disabled dispatch and packing beyond the scratch limit.
+    unsigned original[16], reordered[16];
+    assert(!cudaMemcpy(original, p->result, sizeof(original), cudaMemcpyDeviceToHost));
+    assert(!cudaMemcpy(reordered, query, sizeof(reordered), cudaMemcpyDeviceToHost));
+    for (int i = 0; i < 16; ++i) {
+        if (start + g.n <= 65536)
+            assert(reordered[i / 4 + 4 * (i % 4)] == original[i]);
+        else
+            assert(reordered[i] == ~0u);
+    }
+    assert(!cudaMemset(expected, 255, sizeof(float)));
+    assert(!equal(expected, p->rows.mixed, g.n * 4096));
+    if (time) {
+        cudaEvent_t a, b;
+        assert(!cudaEventCreate(&a));
+        assert(!cudaEventCreate(&b));
+        for (int r = -1; r < 12; ++r)
+            for (int m = 0; m < 2; ++m) {
+                bool packed = (m + r + 2) % 2;
+                assert(!cudaEventRecord(a, cudaStreamPerThread));
+                run(packed);
+                assert(!cudaEventRecord(b, cudaStreamPerThread));
+                assert(!cudaEventSynchronize(b));
+                float ms;
+                assert(!cudaEventElapsedTime(&ms, a, b));
+                if (r >= 0)
+                    printf("start=%d rows=%d phase=%d run=%d packed=%d ms=%.4f\n", start, g.n,
+                           phase, r, int(packed), ms);
+            }
+        assert(!cudaEventDestroy(a));
+        assert(!cudaEventDestroy(b));
+    }
+    assert(!cudaFree(bad));
+    assert(!cudaFree(scores));
+    assert(!cudaFree(expected));
+}
+} // namespace
+
+int main() {
+    static_assert(CHUNK == 8192);
+    static_assert(!prefill_qk::use_packed(false, CHUNK, CHUNK));
+    static_assert(!prefill_qk::use_packed(true, PAIR_ROWS, 32768));
+    static_assert(prefill_qk::use_packed(true, CHUNK, CHUNK));
+    static_assert(prefill_qk::use_packed(true, CHUNK, 65536));
+    static_assert(!prefill_qk::use_packed(true, CHUNK, 65537));
+    bool time = std::getenv("NANO_BENCH_QK");
+    auto *p = allocate<Prompt>(1);
+    auto *ids = allocate<int>(CHUNK * WINDOW);
+    auto *kv = allocate<BF>((65536 + 1) * 512);
+    for (int start : {4096, 12288, 20480, 24576, 57344}) {
+        if (!time && start != 4096 && start != 57344)
+            continue;
+        for (int phase : {0, 1})
+            check({nullptr, p, CHUNK}, kv, ids, start, phase, time);
+    }
+    // The first unsupported length must still read the final cache row.
+    check({nullptr, p, CHUNK}, kv, ids, 57345, 0, false);
+    assert(!cudaFree(kv));
+    assert(!cudaFree(ids));
+    assert(!cudaFree(p));
+    puts("Sparse attention: packed queries, final scores and all FP32 outputs exact");
+    return 0;
+}

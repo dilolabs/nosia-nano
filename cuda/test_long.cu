@@ -79,7 +79,7 @@ int main() {
     for (bool pv : {false, true}) {
         assert(cudaMemset(p->input, 0xff, bytes) == cudaSuccess);
         assert(cudaMemset(p->rows.mixed, 0xff, 4096 * n * sizeof(float)) == cudaSuccess);
-        fast_attend(g, compact, indices, pv, true);
+        fast_attend(g, compact, indices, pv, true, 2 * WINDOW - n);
         assert(cudaDeviceSynchronize() == cudaSuccess);
         assert(g.status == CUBLAS_STATUS_SUCCESS);
         assert(!memcmp(ref, p->input, bytes));

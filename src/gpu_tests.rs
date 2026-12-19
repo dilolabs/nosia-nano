@@ -347,6 +347,10 @@ fn start(
 // Recreate the two cold prefill prompts from tests/performance.py. The log
 // checker hashes these IDs and compares them with the HTTP reference.
 fn tide_prompts(tok: &Tekken) -> Result<[Vec<u32>; 2]> {
+    tide_inputs(tok, [4096, 32768])
+}
+
+fn tide_inputs<const N: usize>(tok: &Tekken, sizes: [usize; N]) -> Result<[Vec<u32>; N]> {
     use std::fmt::Write;
     let mut text = String::new();
     for day in 1..=256 {
@@ -367,7 +371,7 @@ fn tide_prompts(tok: &Tekken) -> Result<[Vec<u32>; 2]> {
         &mut tail,
     )?;
     tail.extend([4, 34, 35]);
-    Ok([4096, 32768].map(|size| {
+    Ok(sizes.map(|size| {
         let mut ids = vec![1, 3];
         ids.extend(filler.iter().cycle().take(size - 2 - tail.len()));
         ids.extend_from_slice(&tail);
@@ -556,8 +560,12 @@ pub(crate) fn compare_gb10(
             assert_eq!(control["usage"]["prompt_tokens"], prompt.len());
             let mut offset = 0;
             let first = loop {
-                let end =
-                    crate::scheduler::prefill_boundary(offset, prompt.len(), join, gb10_fusion);
+                let end = crate::scheduler::prefill_boundary(
+                    offset,
+                    prompt.len(),
+                    join,
+                    gb10_fusion && offset != 0,
+                );
                 if let Some(id) =
                     engine.prefill_segment(0, prompt, *options, offset..end, false, &mut [])?
                 {
@@ -668,7 +676,7 @@ fn gpu_wide_prefill() -> Result<()> {
     );
     let root = PathBuf::from(std::env::var_os("NANO_TEST_DIR").unwrap());
     let tok = Tekken::load(&root.join("tekken.json"))?;
-    let [_, prompt] = tide_prompts(&tok)?;
+    let [prompt, final_wide] = tide_inputs(&tok, [32768, 20480])?;
     let mut engine = Engine::load_reserved(&Plan::load(&root)?, 2)?;
     engine.set_trials(crate::Tuning {
         fast_top_k: true,
@@ -682,55 +690,73 @@ fn gpu_wide_prefill() -> Result<()> {
         gb10_decode_attention: true,
         ..Default::default()
     })?;
+    let widths = [4096, 8192, 8192, 4096, 4096, 8192, 8192, 4096];
+    compare_wide_prefill(&mut engine, &prompt, &widths)?;
+    // At 20K the last pass is wide. Its MTP cache has 8191 pairs, and
+    // the replay must use an interior checkpoint from this final pass.
+    compare_wide_prefill(&mut engine, &final_wide, &[4096, 8192])
+}
+
+fn compare_wide_prefill(engine: &mut Engine, prompt: &[u32], widths: &[usize]) -> Result<()> {
     let mut expected = Default::default();
     crate::engine::plan_checkpoints(&mut expected, 0, prompt.len());
     let mut control = None;
-    for (run, width) in [4096, 8192, 8192, 4096, 4096, 8192, 8192, 4096]
-        .into_iter()
-        .enumerate()
-    {
+    for (run, &width) in widths.iter().enumerate() {
         let begin = Instant::now();
         let mut first = None;
-        for offset in (0..prompt.len()).step_by(width) {
+        let mut offset = 0;
+        let mut blocks = vec![];
+        while offset < prompt.len() {
             assert!(first.is_none());
+            let end = crate::scheduler::prefill_boundary(
+                offset,
+                prompt.len(),
+                true,
+                width == 8192 && offset != 0,
+            );
+            blocks.push(end - offset);
             first = engine.prefill_segment(
                 0,
-                &prompt,
+                prompt,
                 Decoding::greedy(32),
-                offset..offset + width,
+                offset..end,
                 false,
                 &mut [],
             )?;
+            offset = end;
         }
         let elapsed = begin.elapsed().as_secs_f64();
         assert_eq!(engine.checkpoints(0)?, expected);
-        let actual = prefill_trace(&mut engine, first.unwrap())?;
+        let actual = prefill_trace(engine, first.unwrap())?;
         eprintln!(
             "wide {}",
-            serde_json::json!({"width":width,"run":run,"seconds":elapsed,"ids":actual.ids,"drafts":actual.drafts})
+            serde_json::json!({"length":prompt.len(),"width":width,"blocks":blocks,"run":run,"seconds":elapsed,"ids":actual.ids,"drafts":actual.drafts})
         );
         if width == 8192 {
-            // Exercise a different real bank on each joined pass, including
-            // the two off-centre positions inside a four-window block.
-            let hit = expected
-                .into_iter()
-                .filter(|&n| n > 0 && n < prompt.len())
-                .nth(run / 2)
-                .unwrap();
-            let mut edited = prompt.clone();
+            let mut hits = expected.into_iter().filter(|&n| n > 0 && n < prompt.len());
+            let hit = if prompt.len() == 20480 {
+                assert_eq!(blocks, [4096, 8192, 8192]);
+                let hit = hits.max().unwrap();
+                assert!(hit > 12288);
+                hit
+            } else {
+                assert_eq!(blocks, [4096, 8192, 8192, 8192, 4096]);
+                hits.nth(run / 2).unwrap()
+            };
+            let mut edited = prompt.to_vec();
             edited[hit] = if prompt[hit] == 711 { 712 } else { 711 };
-            for input in [&prompt, &edited] {
+            for input in [prompt, &edited] {
                 engine.clone_prefix(0, 1, hit, input.len())?;
-                let first = start(&mut engine, 1, input, hit, 32)?;
+                let first = start(engine, 1, input, hit, 32)?;
                 engine.clone_prefix(1, 0, input.len(), input.len())?;
-                assert_eq!(start(&mut engine, 0, input, input.len(), 32)?, first);
-                let resumed = prefill_trace(&mut engine, first)?;
-                if input == &prompt {
+                assert_eq!(start(engine, 0, input, input.len(), 32)?, first);
+                let resumed = prefill_trace(engine, first)?;
+                if input == prompt {
                     assert!(resumed == actual, "replayed prefix at {hit}");
                 } else {
-                    let cold = start(&mut engine, 0, input, 0, 32)?;
+                    let cold = start(engine, 0, input, 0, 32)?;
                     assert!(
-                        resumed == prefill_trace(&mut engine, cold)?,
+                        resumed == prefill_trace(engine, cold)?,
                         "edited suffix at {hit}"
                     );
                 }

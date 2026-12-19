@@ -988,15 +988,22 @@ latency takes priority.
 
 On the 270K profile, enabling both `NANO_GB10_FIRST_PAIR` and
 `NANO_GB10_FUSION` lets an uncontested cold text request process four
-complete windows (8192 tokens) per pass. With an odd number of full windows
-the first 2048 tokens still run separately. Each subsequent pass checks for
-competing work again. The checkpoint plan stays unchanged, including cuts
-inside a pass. Scores, images, prefix hits and other profiles retain the
-previous block sizes. A new arrival can now wait for up to 8192 tokens of
-prefill, so measure interactive latency before enabling this combination.
+complete windows (8192 tokens) per pass. With multiple slots the first
+pass is capped at 4096 tokens so a second client can start sooner. With
+an odd number of full windows the first 2048 tokens still run separately.
+Each subsequent pass checks for competing work again. The checkpoint
+plan stays unchanged, including cuts inside a pass. Scores, images, prefix
+hits and other profiles retain the previous block sizes. An arrival during
+a later pass can still wait for up to 8192 tokens of prefill.
 The 270K build reserves the larger prompt buffer at startup regardless
-of these switches. See the [isolated measurements](BENCHMARK.md#four-window-prefill-on-gb10-2026-12-19)
-and use `nosia-nano "$MODEL_DIR" budget` to check memory for the chosen profile.
+of these switches. Use `nosia-nano "$MODEL_DIR" budget` to check memory.
+
+The [standard run on `bcebbd2`](BENCHMARK.md#sparkmodelbench-v2-with-vision-2026-12-19)
+measured 5,459.499 tokens/s at 32K, up 4.95% over the historical V9 run.
+It also exposed a delay for a second client in a private test. The first
+pass cap and [subsequent CUDA changes](BENCHMARK.md#follow-up-kernel-tests)
+postdate that run. Their impact on HTTP latency and throughput is pending
+validation on the full model.
 
 `decode-attention` enables `NANO_GB10_DECODE_ATTENTION=1` alone.
 `throughput-attention` and `throughput-attention-sparse` add it to the

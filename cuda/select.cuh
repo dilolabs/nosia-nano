@@ -289,9 +289,17 @@ __global__ void prefill_cut(Workspace *ws, int start) {
         ws->cuts[row] = cut;
 }
 
+__device__ inline void write_mask(Workspace *ws, int row, int i, int length, unsigned score,
+                                  unsigned threshold) {
+    unsigned greater = __ballot_sync(~0u, i < length && score > threshold);
+    unsigned equal = __ballot_sync(~0u, i < length && score == threshold);
+    if (!(i & 31))
+        ws->masks[row][i / 32] = {greater, equal};
+}
+
 // Only unpruned prompt rows can take this path. Retain the exact 32-bit
 // scores across the three radix passes, including the last partial stripe.
-template <int Limit> __global__ void cached_cut(Workspace *ws, int start) {
+template <int Limit, bool Mark> __global__ void cached_cut(Workspace *ws, int start) {
     static_assert(Limit % threads == 0 && Limit <= prune_start);
     constexpr int stripes = Limit / threads;
     int t = threadIdx.x, row = blockIdx.x, length = start + row + 1;
@@ -323,20 +331,28 @@ template <int Limit> __global__ void cached_cut(Workspace *ws, int start) {
     }
     if (!t)
         ws->cuts[row] = cut;
+    if constexpr (Mark) {
+        // All lanes participate, including the unused end of the last warp.
+        // The gather reads only masks covering the causal prefix.
+#pragma unroll
+        for (int j = 0; j < stripes; ++j)
+            write_mask(ws, row, t + j * threads, length, values[j], cut.value);
+    }
 }
 
+template <bool Mark = false>
 inline void threshold(Workspace *ws, int rows, int first, bool cached) {
     int end = first + rows;
     if (!cached || end > prune_start)
         prefill_cut<<<rows, threads>>>(ws, first);
     else if (end <= 4096)
-        cached_cut<4096><<<rows, threads>>>(ws, first);
+        cached_cut<4096, Mark><<<rows, threads>>>(ws, first);
     else if (end <= 8192)
-        cached_cut<8192><<<rows, threads>>>(ws, first);
+        cached_cut<8192, Mark><<<rows, threads>>>(ws, first);
     else if (end <= 16384)
-        cached_cut<16384><<<rows, threads>>>(ws, first);
+        cached_cut<16384, Mark><<<rows, threads>>>(ws, first);
     else
-        cached_cut<32768><<<rows, threads>>>(ws, first);
+        cached_cut<32768, Mark><<<rows, threads>>>(ws, first);
 }
 
 // Decode has too few rows to fill the device. Stripe each histogram over
@@ -397,13 +413,8 @@ __global__ void mark(Workspace *ws, int start, const int *position, bool pruned,
     if (length <= WINDOW)
         return;
     unsigned threshold = ws->cuts[row].value;
-    for (int i = blockIdx.x * 256 + threadIdx.x; (i & ~31) < length; i += gridDim.x * 256) {
-        unsigned x = ws->scores[row][i];
-        unsigned greater = __ballot_sync(~0u, i < length && x > threshold);
-        unsigned equal = __ballot_sync(~0u, i < length && x == threshold);
-        if (!(i & 31))
-            ws->masks[row][i / 32] = {greater, equal};
-    }
+    for (int i = blockIdx.x * 256 + threadIdx.x; (i & ~31) < length; i += gridDim.x * 256)
+        write_mask(ws, row, i, length, ws->scores[row][i], threshold);
 }
 
 // Scan both masks in index order. Take exactly rank of the equal bits,
@@ -447,6 +458,15 @@ __global__ void gather(Workspace *ws, int *output, int start, const int *positio
         }
     }
 }
+
+// Bound the working set of the score matrix to 16 MiB. Keep decode,
+// partial windows, and batches crossing the pruning threshold unchanged.
+constexpr int prefill_panel(int n, int start) {
+    static_assert(prune_start == 32768 && (4 * WINDOW) % 256 == 0);
+    if (CONTEXT != 270336 || n != 4 * WINDOW || start < 2 * WINDOW || start + n > prune_start)
+        return batch;
+    return start + n <= 16384 ? 256 : 128;
+}
 } // namespace dsa
 
 constexpr size_t SELECT_BYTES = sizeof(dsa::Workspace);
@@ -461,8 +481,10 @@ inline void select_dsa(const BF *query, const BF *keys, const BF *weights, int *
     if (!position && !lanes && start + n <= WINDOW)
         return;
     auto *ws = static_cast<dsa::Workspace *>(scratch);
-    for (int offset = 0; offset < n; offset += dsa::batch) {
-        int rows = std::min(n - offset, dsa::batch);
+    int panel = cached && !position && !lanes ? dsa::prefill_panel(n, start) : dsa::batch;
+    bool fused = panel < dsa::batch;
+    for (int offset = 0; offset < n; offset += panel) {
+        int rows = std::min(n - offset, panel);
         int length = position || lanes ? limit : start + offset + rows;
         const BF *q = query + offset * 512, *w = weights + offset * 4;
         int first = start + offset;
@@ -481,10 +503,15 @@ inline void select_dsa(const BF *query, const BF *keys, const BF *weights, int *
                 dsa::estimate<<<rows, dsa::threads>>>(ws, first);
                 dsa::prune<<<rows, dsa::warps * 32>>>(ws, first);
             }
-            dsa::threshold(ws, rows, first, cached);
+            if (fused)
+                dsa::threshold<true>(ws, rows, first, true);
+            else
+                dsa::threshold(ws, rows, first, cached);
         }
-        int blocks = std::min((length + 255) / 256, prune ? dsa::shortlist / 256 : 256);
-        dsa::mark<<<dim3(blocks, rows), 256>>>(ws, first, position, prune, lanes);
+        if (!fused) {
+            int blocks = std::min((length + 255) / 256, prune ? dsa::shortlist / 256 : 256);
+            dsa::mark<<<dim3(blocks, rows), 256>>>(ws, first, position, prune, lanes);
+        }
         dsa::gather<<<rows, 512>>>(ws, output + offset * WINDOW, first, position, prune, lanes);
     }
 }

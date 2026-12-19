@@ -946,6 +946,10 @@ impl Scheduler {
                 .enumerate()
                 .all(|(i, s)| i == slot || s.active.is_none())
             && incoming.is_idle();
+        // A short request arriving just after admission can use another
+        // slot at the first 4096-token boundary. In a one-slot server it
+        // cannot run until this request releases the slot.
+        let single = self.slots.len() == 1;
         let s = &mut self.slots[slot];
         let a = s.active.as_mut().unwrap();
         if a.job.cancelled() {
@@ -953,7 +957,10 @@ impl Scheduler {
             return;
         }
         let prompt = &a.job.request.prompt;
-        let wide = self.tuning.gb10_fusion && a.cached == 0 && prompt.images.is_none();
+        let wide = self.tuning.gb10_fusion
+            && (single || a.start != 0)
+            && a.cached == 0
+            && prompt.images.is_none();
         let end = prefill_boundary(a.start, prompt.ids.len(), join && a.scores.is_empty(), wide);
         let started = Instant::now();
         let result = model.prefill(slot, a, end).and_then(|first| {
@@ -3076,6 +3083,45 @@ mod tests {
             assert!(s.step(&mut model, &rx));
             assert!(first.rx.try_recv()??.finished);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn multi_session_prefill_admits_a_new_client_after_the_first_pair() -> Result<()> {
+        let (q, rx) = queue();
+        let mut scheduler = Scheduler::new(2);
+        scheduler.tuning.gb10_first_pair = true;
+        scheduler.tuning.gb10_fusion = true;
+        let mut model = Mock::default();
+        let long = q.submit(request(17, 16 * BLOCK, 1))?;
+        assert!(scheduler.step(&mut model, &rx));
+        let short = q.submit(request(12, 46, 1))?;
+        assert!(scheduler.step(&mut model, &rx));
+        assert!(short.rx.try_recv()??.finished);
+        let progress = |s: &Scheduler| s.slots[0].active.as_ref().unwrap().start;
+        assert_eq!(progress(&scheduler), 2 * BLOCK);
+        assert!(scheduler.step(&mut model, &rx));
+        let next = if crate::CONTEXT == 270336 { 6 } else { 4 };
+        assert_eq!(progress(&scheduler), next * BLOCK);
+        for _ in 0..if crate::CONTEXT == 270336 { 3 } else { 6 } {
+            assert!(scheduler.step(&mut model, &rx));
+        }
+        assert!(long.rx.try_recv()??.finished);
+        model.prefills.clear();
+        let last = q.submit(request(73, 10 * BLOCK, 1))?;
+        let starts = if crate::CONTEXT == 270336 {
+            vec![0, 4096, 12288]
+        } else {
+            vec![0, 4096, 8192, 12288, 16384]
+        };
+        for _ in &starts {
+            assert!(scheduler.step(&mut model, &rx));
+        }
+        assert!(last.rx.try_recv()??.finished);
+        assert_eq!(
+            model.prefills.iter().map(|p| p.1).collect::<Vec<_>>(),
+            starts
+        );
         Ok(())
     }
 

@@ -45,6 +45,25 @@ void check_recurrence(Prompt *p) {
         for (int j = 0; j < cuts; ++j)
             if (mask & (1 << j))
                 points[j] = saved + j * GDP_SIZE;
+        if constexpr (CHUNK > PAIR_ROWS) {
+            // A standalone recurrence keeps the fast split path. Only the
+            // one overlapping expert projections benefits from a single launch.
+            cudaGraph_t graph;
+            assert(!cudaStreamBeginCapture(gdp.stream, cudaStreamCaptureModeThreadLocal));
+            assert(!prefill_recurrence(p->gdp, p->rows.v, p->coeff, state, p->rows.mixed, CHUNK,
+                                       points, gdp.stream));
+            assert(!cudaStreamEndCapture(gdp.stream, &graph));
+            size_t nodes = 0;
+            assert(!cudaGraphGetNodes(graph, nullptr, &nodes));
+            assert(!cudaGraphDestroy(graph));
+            assert(nodes == size_t(1 + 2 * __builtin_popcount(mask)));
+            assert(!cudaStreamBeginCapture(gdp.stream, cudaStreamCaptureModeThreadLocal));
+            assert(!gdp.enqueue(p->gdp, p->rows.v, p->coeff, state, p->rows.mixed, CHUNK, points));
+            assert(!cudaStreamEndCapture(gdp.stream, &graph));
+            assert(!cudaGraphGetNodes(graph, nullptr, &nodes));
+            assert(!cudaGraphDestroy(graph));
+            assert(nodes == 1);
+        }
         for (int i = 0; i < GDP_SIZE; ++i)
             state[i] = ((i * 11) % 29 - 14) / 128.f;
         assert(!cudaMemset(saved, 255, cuts * GDP_SIZE * sizeof(float)));
@@ -54,9 +73,15 @@ void check_recurrence(Prompt *p) {
         assert(!cudaDeviceSynchronize());
         assert(!memcmp(expected, p->rows.mixed, CHUNK * 1536 * sizeof(float)));
         assert(!memcmp(state, final, GDP_SIZE * sizeof(float)));
-        for (int j = 0; j < cuts; ++j)
+        for (int j = 0; j < cuts; ++j) {
             if (points[j])
                 assert(!memcmp(points[j], mid + j * GDP_SIZE, GDP_SIZE * sizeof(float)));
+            else {
+                auto *bytes = reinterpret_cast<unsigned char *>(saved + j * GDP_SIZE);
+                assert(std::all_of(bytes, bytes + GDP_SIZE * sizeof(float),
+                                   [](unsigned char b) { return b == 255; }));
+            }
+        }
     }
     for (float *x : {state, mid, final, expected, saved})
         assert(!cudaFree(x));
