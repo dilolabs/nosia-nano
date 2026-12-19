@@ -108,6 +108,15 @@ pub struct Request {
     pub score: bool,
 }
 
+impl Request {
+    fn plain_text(&self) -> bool {
+        self.prompt.images.is_none()
+            && !self.score
+            && self.generation.is_none()
+            && self.decoding.temperature == 0.
+    }
+}
+
 pub struct Chunk {
     pub index: usize,
     pub ids: Vec<u32>,
@@ -638,11 +647,13 @@ trait Model {
         original: u32,
     ) -> Result<(u32, Option<Selection>)>;
     fn checkpoints(&self, slot: usize) -> Result<Checkpoints>;
+    fn group_prefill(&mut self, inputs: &[(usize, &[u32], usize)]) -> Result<Vec<u32>>;
     fn decode(
         &mut self,
         slots: &[usize],
         tokens: &[u32],
         remaining: &[usize],
+        wide: bool,
     ) -> Result<(Vec<Vec<u32>>, usize)>;
 }
 
@@ -712,13 +723,18 @@ impl Model for Engine {
         self.checkpoints(slot)
     }
 
+    fn group_prefill(&mut self, inputs: &[(usize, &[u32], usize)]) -> Result<Vec<u32>> {
+        self.group_prefill(inputs)
+    }
+
     fn decode(
         &mut self,
         slots: &[usize],
         tokens: &[u32],
         remaining: &[usize],
+        wide: bool,
     ) -> Result<(Vec<Vec<u32>>, usize)> {
-        self.decode_measured(slots, tokens, remaining)
+        self.decode_targets(slots, tokens, remaining, wide)
     }
 }
 
@@ -779,8 +795,52 @@ struct Choice {
     cached: usize,
 }
 
+// Compare equal numbers of full-width calls, accounting for corrections.
+// Ignore the first call of each shape: it may include CUDA graph capture.
+#[derive(Default)]
+struct WideTrial {
+    steps: usize,
+    baseline_ns: u128,
+    trial_ns: u128,
+    committed: usize,
+    disabled: bool,
+}
+
+impl WideTrial {
+    fn enabled(&self) -> bool {
+        !self.disabled && self.steps >= 9
+    }
+
+    fn record(&mut self, nanos: u128, tokens: usize) {
+        if self.disabled {
+            return;
+        }
+        self.steps += 1;
+        match self.steps {
+            1 | 10 => (),
+            2..=9 => self.baseline_ns += nanos,
+            _ => {
+                self.trial_ns += nanos;
+                self.committed += tokens;
+                if self.steps == 18 {
+                    self.disabled = self.trial_ns * (8 * SLOTS) as u128
+                        >= self.baseline_ns * self.committed as u128;
+                    self.steps = 10;
+                    self.trial_ns = 0;
+                    self.committed = 0;
+                }
+            }
+        }
+    }
+}
+
 struct Scheduler {
     tuning: crate::Tuning,
+    wide: WideTrial,
+    #[cfg(test)]
+    force_wide: bool,
+    #[cfg(test)]
+    calls_by_width: [usize; SLOTS],
     #[cfg(test)]
     mixed_pair: bool,
     #[cfg(test)]
@@ -811,6 +871,11 @@ impl Scheduler {
         assert!((1..=SLOTS).contains(&sessions));
         Self {
             tuning: crate::tuning(),
+            wide: WideTrial::default(),
+            #[cfg(test)]
+            force_wide: false,
+            #[cfg(test)]
+            calls_by_width: [0; SLOTS],
             #[cfg(test)]
             mixed_pair: false,
             #[cfg(test)]
@@ -854,12 +919,23 @@ impl Scheduler {
         })
     }
 
-    fn admit_shortest(&mut self) -> Option<usize> {
+    fn shortest(&self, group: &[usize]) -> Option<(usize, Choice)> {
         let mut shortest = None;
         let mut best = (usize::MAX, true, usize::MAX);
         for (index, job) in self.pending.iter().enumerate() {
             let choice = self.choose(&job.request)?;
-            let cost = job.request.prompt.ids.len() - choice.cached;
+            // A short prompt being grouped will expose one exact checkpoint.
+            // Rank a duplicate as a hit, but wait for successful prefill before
+            // using it. Otherwise a cold job can take the last free slot.
+            let pending_hit = group.iter().any(|&i| {
+                let source = &self.slots[i].active.as_ref().unwrap().job.request.prompt;
+                source.hit(&job.request, &[0, 0, 0, 0, 0, source.ids.len()]) > 0
+            });
+            let cost = if pending_hit {
+                0
+            } else {
+                job.request.prompt.ids.len() - choice.cached
+            };
             if cost > BLOCK {
                 continue;
             }
@@ -874,14 +950,13 @@ impl Scheduler {
             let priority = (running, !job.interactive, cost);
             if priority < best {
                 best = priority;
-                shortest = Some((index, choice));
+                shortest = (!pending_hit).then_some((index, choice));
                 if priority == (0, false, 0) || (cost == 0 && job.request.prompt.client.is_none()) {
                     break;
                 }
             }
         }
-        let (index, choice) = shortest?;
-        Some(self.admit(index, choice))
+        shortest
     }
 
     fn admit(&mut self, index: usize, choice: Choice) -> usize {
@@ -913,6 +988,7 @@ impl Scheduler {
     }
 
     fn release(&mut self, slot: usize) {
+        self.wide = WideTrial::default();
         #[cfg(test)]
         {
             self.corrections[slot] = false;
@@ -945,6 +1021,83 @@ impl Scheduler {
         a.job.ticket.outcome = Outcome::Error;
         a.job.report_failure(error);
         self.release(slot);
+    }
+
+    // Take only the uninterrupted run of eligible jobs in scheduler order.
+    // No batching timer, and never displace a cache hit to grow the group.
+    fn short_group(&mut self, first: usize, model: &mut impl Model) -> bool {
+        let a = self.slots[first].active.as_ref().unwrap();
+        if !a.job.request.plain_text() || a.cached != 0 || a.job.cancelled() {
+            return false;
+        }
+        let mut group = vec![first];
+        let mut total = a.job.request.prompt.ids.len();
+        while self.short_burst < SLOTS && total < BLOCK {
+            let Some((index, choice)) = self.shortest(&group) else {
+                break;
+            };
+            let job = &self.pending[index];
+            let req = &job.request;
+            let len = req.prompt.ids.len();
+            if choice.cached != 0 || job.cancelled() || !req.plain_text() || total + len > BLOCK {
+                break;
+            }
+            group.push(self.admit(index, choice));
+            self.short_burst += 1;
+            total += len;
+        }
+        if group.len() == 1 {
+            return false;
+        }
+        let inputs = group
+            .iter()
+            .map(|&i| {
+                let req = &self.slots[i].active.as_ref().unwrap().job.request;
+                (i, req.prompt.ids.as_ref(), req.decoding.min_tokens)
+            })
+            .collect::<Vec<_>>();
+        let start = Instant::now();
+        let results = model.group_prefill(&inputs).and_then(|ids| {
+            ensure!(ids.len() == group.len(), "wrong prefill group size");
+            Ok(ids)
+        });
+        let elapsed = start.elapsed();
+        self.slots[first]
+            .active
+            .as_ref()
+            .unwrap()
+            .job
+            .ticket
+            .grouped_prefill();
+        for (row, slot) in group.into_iter().enumerate() {
+            let a = self.slots[slot].active.as_mut().unwrap();
+            let len = a.job.request.prompt.ids.len();
+            if results.is_ok() {
+                a.job.ticket.block(len, elapsed);
+            }
+            if a.job.cancelled() {
+                self.release(slot);
+                continue;
+            }
+            let result = results
+                .as_ref()
+                .map_err(|error| anyhow!("{error:#}"))
+                .and_then(|ids| {
+                    let mut saved = model.checkpoints(slot)?;
+                    saved.sort_unstable();
+                    ensure!(
+                        saved[..5] == [0; 5] && saved[5] == len,
+                        "invalid short checkpoint"
+                    );
+                    self.slots[slot].checkpoints = saved;
+                    Ok(ids[row])
+                });
+            match result {
+                Ok(id) => self.deliver(model, slot, 0, vec![id]),
+                Err(error) => self.fail(slot, &error),
+            }
+        }
+        true
     }
 
     fn prefill(&mut self, model: &mut impl Model, slot: usize, incoming: &Incoming) {
@@ -1237,12 +1390,37 @@ impl Scheduler {
         if remaining.contains(&1) {
             remaining.fill(1);
         }
+        let trial = self.tuning.wide_mtp
+            && slots.len() == SLOTS
+            && slots.iter().all(|&slot| {
+                let a = self.slots[slot].active.as_ref().unwrap();
+                a.job.request.plain_text()
+                    && a.remaining() >= 2
+                    && a.job.request.prompt.ids.len() + a.generated < BLOCK
+            });
+        #[cfg(test)]
+        let forced = self.force_wide;
+        #[cfg(not(test))]
+        let forced = false;
+        let wide = trial && (forced || self.wide.enabled());
+        let start = (trial && !forced && !self.wide.disabled).then(Instant::now);
+        #[cfg(test)]
+        {
+            self.calls_by_width[slots.len() - 1] += 1;
+        }
         let result = model
-            .decode(slots, tokens, remaining)
+            .decode(slots, tokens, remaining, wide)
             .and_then(|(batch, proposed)| {
                 ensure!(batch.len() == slots.len(), "wrong decode batch size");
                 let accepted = batch.iter().map(|ids| ids.len().saturating_sub(1)).sum();
+                if let Some(start) = start {
+                    self.wide
+                        .record(start.elapsed().as_nanos(), accepted + slots.len());
+                }
                 let first = self.slots[slots[0]].active.as_ref().unwrap();
+                if wide {
+                    first.job.ticket.wide_step();
+                }
                 first.job.ticket.speculation(proposed, accepted, 0);
                 Ok(batch)
             });
@@ -1328,11 +1506,14 @@ impl Scheduler {
         // Short prompts (including cache hits) can join the next decode batch
         // immediately. Cap overtaking to give the oldest long prompt a turn.
         if self.short_burst < SLOTS
-            && let Some(slot) = self.admit_shortest()
+            && let Some((index, choice)) = self.shortest(&[])
         {
+            let slot = self.admit(index, choice);
             self.short_burst += 1;
             self.decode_due = self.decode_due.max(1);
-            self.prefill(model, slot, incoming);
+            if !self.tuning.group_prefill || !self.short_group(slot, model) {
+                self.prefill(model, slot, incoming);
+            }
             return true;
         }
         if !decoding || self.decode_due == 0 {
@@ -1356,6 +1537,10 @@ impl Scheduler {
         true
     }
 }
+
+#[cfg(all(test, not(any(feature = "long-context", feature = "paged-context"))))]
+#[path = "concurrency_gpu_tests.rs"]
+mod concurrency_gpu_tests;
 
 #[cfg(test)]
 mod gpu_tests {
@@ -2104,6 +2289,198 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(any(feature = "long-context", feature = "paged-context")))]
+    fn concurrency_trial_groups_one_window_in_slot_order_and_replays() -> Result<()> {
+        let (q, rx) = queue_for(SLOTS);
+        let mut s = Scheduler {
+            tuning: crate::Tuning::parse(|k| (k == "NANO_GROUP_PREFILL").then(|| "1".into()))?,
+            ..Default::default()
+        };
+        let mut m = Mock::default();
+        for cached in [false, true] {
+            let jobs = (0..SLOTS)
+                .map(|i| q.submit(request(20 + i as u32, 259 - i, 1)))
+                .collect::<Result<Vec<_>>>()?;
+            for _ in 0..if cached { SLOTS } else { 1 } {
+                s.step(&mut m, &rx);
+            }
+            assert_eq!(s.short_burst, SLOTS);
+            for (i, job) in jobs.iter().enumerate() {
+                let chunk = job.rx.try_recv()??;
+                assert_eq!(chunk.ids, [20 + i as u32]);
+                assert!(chunk.finished);
+                assert_eq!(chunk.cached_tokens, if cached { 259 - i } else { 0 });
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn concurrency_trial_compares_cost_per_committed_token() {
+        for (elapsed, committed, enabled) in [(150, 16, true), (150, 12, false), (110, 8, false)] {
+            let mut cost = WideTrial::default();
+            cost.record(10_000, SLOTS);
+            for _ in 0..8 {
+                assert!(!cost.enabled());
+                cost.record(100, SLOTS);
+            }
+            assert!(cost.enabled());
+            cost.record(10_000, SLOTS);
+            for _ in 0..8 {
+                assert!(cost.enabled());
+                cost.record(elapsed, committed);
+            }
+            assert_eq!(cost.enabled(), enabled);
+            for _ in 0..8 {
+                cost.record(120, SLOTS);
+            }
+            assert!(!cost.enabled());
+        }
+    }
+
+    #[test]
+    #[cfg(not(any(feature = "long-context", feature = "paged-context")))]
+    fn concurrency_trial_reserves_next_slot_for_a_pending_cache_hit() -> Result<()> {
+        let (q, rx) = queue_for(2);
+        let mut s = Scheduler::new(2);
+        s.tuning.group_prefill = true;
+        let mut m = Mock::default();
+        let first = q.submit(request(31, 4, 6))?;
+        let other = q.submit(request(32, 4, 6))?;
+        let repeat = q.submit(request(31, 4, 6))?;
+        s.step(&mut m, &rx);
+        assert_eq!(first.rx.try_recv()??.cached_tokens, 0);
+        assert!(other.rx.try_recv().is_err());
+        s.step(&mut m, &rx);
+        assert_eq!(repeat.rx.try_recv()??.cached_tokens, 4);
+        assert_eq!(m.copies.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(not(any(feature = "long-context", feature = "paged-context")))]
+    fn concurrency_trial_respects_short_boundaries_and_cache_scope() -> Result<()> {
+        for kind in [
+            "image", "score", "biased", "sample", "large", "repeat", "salt",
+        ] {
+            let (q, rx) = queue_for(2);
+            let mut s = Scheduler::new(2);
+            s.tuning.group_prefill = true;
+            let mut m = Mock::default();
+            let a = q.submit(request(31, 4, 3))?;
+            let mut req = request(32, 5, 1);
+            match kind {
+                "image" => {
+                    let mut images = vec![];
+                    crate::images::append(
+                        &crate::images::fixture(20, 20),
+                        &mut vec![],
+                        &mut images,
+                    )?;
+                    req.prompt.images = Some(Attachments::new(images.into()));
+                }
+                "score" => req.score = true,
+                "biased" => {
+                    let controls: crate::generation::Controls =
+                        serde_json::from_value(serde_json::json!({"logit_bias":{"2":2}}))?;
+                    req.generation = controls.prepare(&req.prompt.ids, req.decoding, None, None)?;
+                }
+                "sample" => req.decoding.temperature = 0.7,
+                "large" => req = request(32, BLOCK - 3, 1),
+                "repeat" | "salt" => {
+                    req = request(31, 4, 1);
+                    req.prompt.cache_salt = (kind == "salt").then(|| "another".into());
+                }
+                _ => unreachable!(),
+            }
+            let b = q.submit(req)?;
+            s.step(&mut m, &rx);
+            assert_eq!(a.rx.try_recv()??.ids, [31]);
+            if kind != "salt" {
+                assert!(b.rx.try_recv().is_err(), "{kind}");
+                s.step(&mut m, &rx);
+            }
+            assert_eq!(
+                b.rx.try_recv()??.cached_tokens,
+                if kind == "repeat" { 4 } else { 0 }
+            );
+            assert_eq!(m.prefills.len(), if kind == "salt" { 0 } else { 2 });
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(not(any(feature = "long-context", feature = "paged-context")))]
+    fn concurrency_trial_only_publishes_successful_live_slots() -> Result<()> {
+        for fail_prefill in [false, true] {
+            let (q, rx) = queue_for(3);
+            let mut s = Scheduler::new(3);
+            s.tuning.group_prefill = true;
+            let a = q.submit(request(7, 1, 1))?;
+            let b = q.submit(request(8, 2, 1))?;
+            let c = q.submit(request(9, 3, 1))?;
+            let mut m = Mock {
+                fail_prefill,
+                cancel_in_group: Some(b.states[0].clone()),
+                ..Default::default()
+            };
+            s.step(&mut m, &rx);
+            assert!(b.rx.try_recv().is_err());
+            for output in [a, c] {
+                assert_eq!(output.rx.try_recv()?.is_err(), fail_prefill);
+            }
+            assert!(s.slots.iter().all(|slot| slot.active.is_none()));
+            let counters = q.metrics.render();
+            assert!(counters.contains("nosia_group_prefill_batches_total 1\n"));
+            s.tuning.group_prefill = false;
+            m.fail_prefill = false;
+            for i in [1, 3, 2] {
+                let retry = q.submit(request(6 + i as u32, i, 1))?;
+                s.step(&mut m, &rx);
+                assert_eq!(
+                    retry.rx.try_recv()??.cached_tokens,
+                    if fail_prefill || i == 2 { 0 } else { i }
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(not(any(feature = "long-context", feature = "paged-context")))]
+    fn concurrency_trial_wide_checks_every_row_and_returns_sixteen_ids() -> Result<()> {
+        for excluded in [false, true] {
+            let (q, rx) = queue_for(SLOTS);
+            let mut s = Scheduler {
+                tuning: crate::Tuning::parse(|k| (k == "NANO_WIDE_MTP").then(|| "1".into()))?,
+                ..Default::default()
+            };
+            let mut m = Mock::default();
+            let clients = (0..SLOTS)
+                .map(|i| {
+                    let mut req = request(42 + i as u32, 13 + i, 12);
+                    if excluded && i == 7 {
+                        req.decoding.temperature = 0.7;
+                    }
+                    q.submit(req)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            drop(q);
+            while s.step(&mut m, &rx) {}
+            for (i, client) in clients.iter().enumerate() {
+                let chunks = client.rx.try_iter().collect::<Result<Vec<_>, _>>()?;
+                assert_eq!(chunks.iter().any(|c| c.ids.len() == 2), !excluded);
+                assert!(chunks.last().unwrap().finished);
+                assert_eq!(
+                    chunks.into_iter().flat_map(|c| c.ids).collect::<Vec<_>>(),
+                    vec![42 + i as u32; 12]
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn interactive_priority_yields_to_an_unserved_client_and_oldest_work() -> Result<()> {
         let (q, rx) = queue_for(3);
         let bg = q.for_client(client("background", false));
@@ -2151,6 +2528,7 @@ mod tests {
         copies: Vec<(usize, usize, usize)>,
         batches: Vec<Vec<usize>>,
         fail_prefill: bool,
+        cancel_in_group: Option<Arc<ChoiceState>>,
         fail_decode: bool,
     }
 
@@ -2224,11 +2602,28 @@ mod tests {
             Ok(self.saved[slot])
         }
 
+        fn group_prefill(&mut self, inputs: &[(usize, &[u32], usize)]) -> Result<Vec<u32>> {
+            if let Some(state) = self.cancel_in_group.take() {
+                state.signal.store(CANCELLED, Ordering::Release);
+            }
+            ensure!(!self.fail_prefill, "group failed");
+            assert!((2..=SLOTS).contains(&inputs.len()));
+            assert!(inputs.iter().map(|x| x.1.len()).sum::<usize>() <= BLOCK);
+            Ok(inputs
+                .iter()
+                .map(|&(slot, ids, _)| {
+                    crate::engine::plan_checkpoints(&mut self.saved[slot], 0, ids.len());
+                    ids[0]
+                })
+                .collect())
+        }
+
         fn decode(
             &mut self,
             slots: &[usize],
             tokens: &[u32],
             remaining: &[usize],
+            wide: bool,
         ) -> Result<(Vec<Vec<u32>>, usize)> {
             self.batches.push(slots.to_vec());
             ensure!(!self.fail_decode, "decode failed");
@@ -2236,7 +2631,7 @@ mod tests {
             // can use the full verifier; paired rows share SLOTS scratch rows.
             let width = if slots.len() == 1 {
                 remaining[0].min(VERIFY)
-            } else if slots.len() <= SLOTS / 2 && remaining.iter().all(|&n| n >= 2) {
+            } else if (wide || slots.len() <= SLOTS / 2) && remaining.iter().all(|&n| n >= 2) {
                 2
             } else {
                 1

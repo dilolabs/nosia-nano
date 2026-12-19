@@ -519,6 +519,8 @@ change at a time on the same machine before using it for inference.
 | `NANO_GRAMMAR_CACHE_MIB` | `0` | Set a budget from 1 to 256 MiB for up to 32 compiled schemas per tokenizer. Zero disables reuse. |
 | `NANO_CONSTRAINED_MTP` | `0` | Set `1` for two-row verification of constrained requests in the server. |
 | `NANO_SPLIT_MTP` | `0` | Experimental: verify up to eight eligible sessions in two groups. Separate one-token tails and other ineligible rows. |
+| `NANO_GROUP_PREFILL` | `0` | Experimental, 270K only: share projections across queued cold text prompts totalling at most 2048 tokens. |
+| `NANO_WIDE_MTP` | `0` | Experimental, 270K only: try a single 16-row verifier for eight eligible sessions. Incompatible with `NANO_SPLIT_MTP=1`. |
 | `NANO_SPARSE_DRAFT` | `0` | Experimental: score up to 256 permitted IDs for the draft, including rare tokens. Requires `NANO_CONSTRAINED_MTP=1`. |
 | `NANO_PARTIAL_TOP_K` | `0` | Set `1` for exact hierarchical selection in advanced sampling with `top_k` from 1 to 64. Draws without logprobs visit only the ranked prefix after validating all scores. |
 | `NANO_FAST_TOP_K` | `0` | Set `1` for hierarchical selection on ordinary filtered sampling, including MTP. If any filtered row has `top_k` outside 1–64, the entire batch uses the full sort. |
@@ -558,6 +560,27 @@ Check `nosia_split_mtp_enabled` and the draft and acceptance counters in
 authenticated metrics. An extra model pass can cost more than the accepted
 tokens save. Compare throughput, first-token latency and visible text on
 the same prompts before enabling this in a deployment.
+
+`NANO_GROUP_PREFILL=1` accepts only ordinary greedy requests, in scheduler
+order, with no delay to fill the batch. Images, scoring, constraints,
+sampling and cache hits use individual prefill. The group shares FP4 and
+expert projections. Each prompt has separate recurrent state, attention,
+draft history, prefix checkpoints and output selection.
+
+`NANO_WIDE_MTP=1` requires eight ordinary greedy text sessions with two
+target positions left inside each dense window and at least two tokens
+remaining. The scheduler times eight ordinary steps and eight speculative
+steps on the same batch, excluding the first call of each shape for graph
+capture. It compares elapsed time per committed token, including corrections.
+It falls back on a tie or loss, checks again every eight speculative steps
+while winning, and resets when a session leaves. Smaller groups keep the
+existing decoding policy. The 270K binary reserves the extra verification
+scratch even with the flag off. The number of sessions stays at eight.
+
+Authenticated metrics expose `nosia_group_prefill_enabled` and
+`nosia_wide_mtp_enabled`. Check `nosia_group_prefill_batches_total` and
+`nosia_wide_mtp_steps_total` for actual use. Both experiments require
+full-model numerical and performance validation before deployment.
 
 The sparse draft scores just the current grammar's candidates with the Q8
 draft classifier, using the target's position, seed and vocabulary IDs for

@@ -45,10 +45,11 @@ __device__ inline int4 load16(const int8_t *p) {
 
 // One warp streams a row in 512-byte stripes. Each lane reuses its weight
 // vector and scale across inputs, with one independent accumulator per input.
-template <bool Full, int Width, int Batch, bool Gather = false>
-__global__ void gemv(const int8_t *__restrict__ w, const BF *__restrict__ peaks,
-                     const int8_t *__restrict__ x, const float *__restrict__ xs,
-                     float *__restrict__ out, int rows, int cols, const uint32_t *ids = nullptr) {
+template <bool Full, int Width, int Batch, bool Gather>
+__device__ __forceinline__ void project(const int8_t *__restrict__ w, const BF *__restrict__ peaks,
+                                       const int8_t *__restrict__ x, const float *__restrict__ xs,
+                                       float *__restrict__ out, int stride, int cols,
+                                       const uint32_t *ids) {
     int row = (blockIdx.x * blockDim.x + threadIdx.x) / 32, lane = threadIdx.x & 31;
     if constexpr (Width)
         cols = Width;
@@ -89,8 +90,15 @@ __global__ void gemv(const int8_t *__restrict__ w, const BF *__restrict__ peaks,
     if (!lane) {
 #pragma unroll
         for (int k = 0; k < Batch; k++)
-            out[k * rows + row] = Full ? acc[k] : bf(acc[k]);
+            out[k * stride + row] = Full ? acc[k] : bf(acc[k]);
     }
+}
+
+template <bool Full, int Width, int Batch, bool Gather = false>
+__global__ void gemv(const int8_t *__restrict__ w, const BF *__restrict__ peaks,
+                     const int8_t *__restrict__ x, const float *__restrict__ xs,
+                     float *__restrict__ out, int stride, int cols, const uint32_t *ids = nullptr) {
+    project<Full, Width, Batch, Gather>(w, peaks, x, xs, out, stride, cols, ids);
 }
 
 } // namespace q8
@@ -109,7 +117,7 @@ inline void quant_q8(const float *x, int8_t *packed, float *scales, int n, cudaS
 template <bool Full = false, int Batch = 1>
 inline void gemv_q8(const int8_t *w, const BF *peaks, const int8_t *x, const float *xs, float *out,
                     int rows, int cols, cudaStream_t stream) {
-    static_assert(Batch >= 1 && Batch <= 8);
+    static_assert(Batch >= 1 && Batch <= DECODE_ROWS);
     // Rows are multiples of eight. Use smaller CTAs for narrow projections.
     int threads = rows < 512 ? 32 : rows >= 8192 ? 256 : 128;
     int grid = rows * 32 / threads;

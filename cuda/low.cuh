@@ -118,7 +118,7 @@ __global__ void project(const uint8_t *__restrict__ data, const BF *__restrict__
 
 template <bool Full, int Batch>
 inline void gemv(Matrix w, const int8_t *x, const float *xs, float *out, int rows, int cols) {
-    static_assert(Batch >= 1 && Batch <= 8);
+    static_assert(Batch >= 1 && Batch <= DECODE_ROWS);
     if (!rows)
         return;
     int warps = rows < 512 ? 1 : rows >= 8192 ? 8 : 4;

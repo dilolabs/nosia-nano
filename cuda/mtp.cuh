@@ -24,9 +24,7 @@ struct DraftList {
 // A name, line of code or phrase often repeats. Boost only the draft
 // continuation of the longest matching suffix, preferring the latest tie.
 // Draft K/V row p pairs the target state at p with the token at p+1.
-__global__ void suffix_bonus(float *scores, DraftList *list, const uint32_t *token,
-                             const int *draft_position) {
-    int pos = *draft_position + 1;
+__device__ inline void boost_suffix(float *scores, DraftList *list, const uint32_t *token, int pos) {
     if (!threadIdx.x)
         list->prefix[pos] = *token;
     __syncthreads();
@@ -51,6 +49,11 @@ __global__ void suffix_bonus(float *scores, DraftList *list, const uint32_t *tok
             if (list->ids[j] == next)
                 scores[COMMON + j] += bonus;
     }
+}
+
+__global__ void suffix_bonus(float *scores, DraftList *list, const uint32_t *token,
+                             const int *draft_position) {
+    boost_suffix(scores, list, token, *draft_position + 1);
 }
 
 // Reuse the last committed target distribution to suggest rarer tokens.
@@ -82,7 +85,7 @@ __global__ void add_candidates(DraftList *list, const uint32_t *ids, int n, int 
 
 // Normalize only over the distinct candidate IDs. Duplicate entries in
 // the gathered prefix are padded with ID zero, already in the common set.
-__global__ void confidence(const float *logits, DraftList *list, const int *invalid = nullptr) {
+__device__ inline void draft_confidence(const float *logits, DraftList *list, const int *invalid) {
     if ((invalid && *invalid) || !isfinite(list->maximum)) {
         if (!threadIdx.x)
             list->probability = 0;
@@ -95,6 +98,10 @@ __global__ void confidence(const float *logits, DraftList *list, const int *inva
     sum = reduce(sum);
     if (!threadIdx.x)
         list->probability = 1.f / sum;
+}
+
+__global__ void confidence(const float *logits, DraftList *list, const int *invalid = nullptr) {
+    draft_confidence(logits, list, invalid);
 }
 
 // MTP row p joins the normalized target state at p and embedding at p+1.
@@ -132,7 +139,7 @@ __global__ void add_residual(float *x, const float *update, const float *extra =
 
 // The first row always consumes the real input. A mismatch emits the
 // verifier's correction and discards all following predictions.
-__host__ __device__ inline int accepted_rows(const uint32_t *ids, const int *tokens, int batch) {
+__host__ __device__ constexpr int accepted_rows(const uint32_t *ids, const int *tokens, int batch) {
     int n = 1;
     while (n < batch && tokens[n - 1] != 2 && tokens[n - 1] == int(ids[n]))
         n++;

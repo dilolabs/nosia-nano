@@ -25,6 +25,8 @@ __host__ __device__ constexpr size_t kv_offset(int layer, int capacity, int row 
 
 constexpr int Q = 3072, K = 9216, V = 4608, CONV = Q + K + V;
 constexpr int SLOTS = 8;
+// Only the short profile can verify two dense rows for all eight sessions.
+constexpr int DECODE_ROWS = CONTEXT == 270336 ? 2 * SLOTS : SLOTS;
 constexpr int GDP_SIZE = 24 * 64 * 128, TAPS = 3 * CONV;
 constexpr int GDP_BANK = 32 * GDP_SIZE, TAP_BANK = 32 * TAPS;
 struct Workspace;
@@ -33,6 +35,10 @@ struct Lane {
     BF *kv, *keys;
     Workspace *workspace;
     int capacity, position, allow_eos;
+    // Draft bank 8 contains the preceding hidden state paired with this input.
+    __host__ __device__ constexpr int decode_length(int layer) const {
+        return position + (layer != 8);
+    }
 };
 
 __device__ inline float bf(float x) { return __bfloat162float(__float2bfloat16_rn(x)); }
@@ -568,7 +574,7 @@ __global__ void score_keys(const float *q, const BF *kv, float *scores, int leng
     if (lanes) {
         const auto &l = lanes[row];
         kv = l.kv + kv_offset(layer, l.capacity);
-        length = l.position + 1;
+        length = l.decode_length(layer);
     }
     int key = blockIdx.x * 8 + threadIdx.x / 32;
     if (key >= length)
@@ -598,7 +604,7 @@ __global__ void mix_values(const float *scores, const BF *kv, float *out, int le
     if (lanes) {
         const auto &l = lanes[row];
         kv = l.kv + kv_offset(layer, l.capacity);
-        length = l.position + 1;
+        length = l.decode_length(layer);
     }
     __shared__ float p[WINDOW];
     __shared__ int source[WINDOW];

@@ -658,6 +658,65 @@ __global__ void causal_softmax(const float *scores, BF *p, int first, int width)
             p[i] = BF(v[i / 256] * sum);
 }
 
+// Cold prompts share token-wise projections. Every operation with a causal
+// dependency starts again at row zero in its own session.
+struct Gemm;
+struct ShortBatch {
+    int count = 0;
+    Lane lanes[SLOTS];
+    int lengths[SLOTS];
+
+    void push(Lane lane, int length) {
+        lanes[count] = lane;
+        lengths[count++] = length;
+    }
+
+    template <class F> void each(F f) const {
+        int start = 0;
+        for (int i = 0; i < count; ++i) {
+            f(lanes[i], start, lengths[i]);
+            start += lengths[i];
+        }
+    }
+
+    void convolve(Prompt *p, const BF *weight, const BF *a, const BF *bias, int layer,
+                  int slot, int offset, int cols) const {
+        each([&](Lane l, int start, int n) {
+            auto *h = l.history + layer * TAPS + offset;
+            auto *proj = p->result + start * cols;
+            auto *coeff = p->coeff + start * 24;
+            auto *gdp = p->gdp + start * 24;
+            if (slot == 4)
+                gdp_conv<true><<<3 * n, 256>>>(proj, h, weight, n, p->rows.dt + start * 24, a,
+                                               bias, coeff, gdp);
+            else if (slot == 5)
+                gdp_conv<false><<<9 * n, 256>>>(proj, h, weight, n, p->rows.beta + start * 72,
+                                                nullptr, nullptr, coeff, gdp);
+            else
+                prompt_conv<<<dim3(cols / 256, n), 256>>>(proj, p->rows.v + start * cols, h,
+                                                           weight, n, cols);
+        });
+    }
+
+    cudaError_t recur(Prompt *p, int layer) const {
+        each([&](Lane l, int start, int n) {
+            prompt_recurrent<<<dim3(8, 24), 64>>>(
+                p->gdp + start * 24, p->rows.v + start * V, p->coeff + start * 24,
+                l.state + layer * GDP_SIZE, p->rows.mixed + start * 1536, n);
+        });
+        return cudaGetLastError();
+    }
+
+    void store_kv(const float *k, const float *v, int layer) const {
+        each([&](Lane l, int start, int n) {
+            cache_rows<<<dim3(4, n), 128>>>(k + start * 256, v + start * 256,
+                                             l.kv + kv_offset(layer, l.capacity), 0, nullptr);
+        });
+    }
+    void store_keys(const BF *projected, int layer) const;
+    void attend(Gemm &g, const BF *q, BF *mixed, int layer) const;
+};
+
 // Row-major activations and weights are already column-major transposes.
 // Reuse a single packed input for all projections of the same normalized row.
 struct Gemm {
@@ -668,6 +727,7 @@ struct Gemm {
     cublasLtHandle_t lt = nullptr;
     Nvfp4 low_input;
     bool cold_pair = false;
+    const ShortBatch *group = nullptr;
     void quantize(int k) { low_input = pack_fp4<4>(p->input, p->low, n, k); }
     void low_project(Nvfp4 w, float *out, int rows, int k, BF *dst) {
         if (status == CUBLAS_STATUS_SUCCESS)
@@ -707,7 +767,11 @@ struct Gemm {
         // Keep the original cuBLAS reductions for DSA weights, GDP decay
         // and the 128-column index keys (which change at 8192 rows).
         int step = rows <= 24 ? WINDOW : rows == 128 ? PAIR_ROWS : n;
-        for (int i = 0; i < n && status == CUBLAS_STATUS_SUCCESS; i += step) {
+        // Group the NVFP4 projections, but keep the serial cuBLAS shape for
+        // BF16: even one changed router score can change the next layer.
+        for (int i = 0, part = 0; i < n && status == CUBLAS_STATUS_SUCCESS; i += step) {
+            if (group)
+                step = group->lengths[part++];
             void *result = full ? static_cast<void *>(out + i * rows)
                                 : static_cast<void *>((dst ? dst : p->result) + i * rows);
             status = cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, rows, std::min(n - i, step), k,
@@ -719,3 +783,13 @@ struct Gemm {
             cast_rows<<<(rows * n + 255) / 256, 256>>>(p->result, out, n * rows);
     }
 };
+
+inline void ShortBatch::attend(Gemm &g, const BF *q, BF *mixed, int layer) const {
+    each([&](Lane l, int start, int n) {
+        if (g.status == CUBLAS_STATUS_SUCCESS) {
+            Gemm part{g.handle, g.p, n};
+            part.attend(q + start * 4096, l.kv + kv_offset(layer, l.capacity), mixed + start * 4096);
+            g.status = part.status;
+        }
+    });
+}

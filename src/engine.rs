@@ -133,7 +133,15 @@ unsafe extern "C" {
     #[cfg(test)]
     fn nc_suffix_trial(handle: *mut c_void, parallel: bool) -> *const c_char;
     #[cfg(test)]
-    fn nc_prefill_logits(handle: *mut c_void, out: *mut u32, count: usize) -> *const c_char;
+    fn nc_prefill_logits(
+        handle: *mut c_void,
+        slot: usize,
+        out: *mut u32,
+        count: usize,
+    ) -> *const c_char;
+    #[cfg(all(test, not(any(feature = "long-context", feature = "paged-context"))))]
+    fn nc_draft_rows(handle: *mut c_void, slot: usize, out: *mut u16, rows: usize)
+    -> *const c_char;
     fn nc_snapshot_bytes() -> usize;
     #[cfg(feature = "paged-context")]
     fn nc_paged_bytes() -> usize;
@@ -225,6 +233,15 @@ unsafe extern "C" {
         n: usize,
         tail: bool,
     ) -> bool;
+    fn nc_group_prefill(
+        handle: *mut c_void,
+        size: usize,
+        slots: *const usize,
+        ids: *const u32,
+        lengths: *const usize,
+        minimum: *const usize,
+        out: *mut i32,
+    ) -> *const c_char;
     fn nc_decode(
         handle: *mut c_void,
         size: usize,
@@ -236,6 +253,7 @@ unsafe extern "C" {
         proposed: *mut i32,
         staged: *mut Staged,
         drafts: *const SparseDraft,
+        wide: bool,
     ) -> *const c_char;
     fn nc_commit_pairs(
         handle: *mut c_void,
@@ -385,8 +403,28 @@ impl Engine {
 
     #[cfg(test)]
     pub(crate) fn prefill_logits(&mut self) -> Result<Vec<u32>> {
+        self.slot_logits(0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn slot_logits(&mut self, slot: usize) -> Result<Vec<u32>> {
         let mut bits = vec![0; 262144];
-        unsafe { check(nc_prefill_logits(self.0, bits.as_mut_ptr(), bits.len()))? };
+        unsafe {
+            check(nc_prefill_logits(
+                self.0,
+                slot,
+                bits.as_mut_ptr(),
+                bits.len(),
+            ))?
+        };
+        Ok(bits)
+    }
+
+    #[cfg(all(test, not(any(feature = "long-context", feature = "paged-context"))))]
+    pub(crate) fn draft_rows(&mut self, slot: usize, rows: usize) -> Result<Vec<u16>> {
+        ensure!((1..=2048).contains(&rows), "invalid draft row count");
+        let mut bits = vec![0; rows * 640];
+        unsafe { check(nc_draft_rows(self.0, slot, bits.as_mut_ptr(), rows))? };
         Ok(bits)
     }
 
@@ -660,6 +698,51 @@ impl Engine {
         Ok(self.decode_measured(slots, tokens, remaining)?.0)
     }
 
+    pub(crate) fn group_prefill(&mut self, inputs: &[(usize, &[u32], usize)]) -> Result<Vec<u32>> {
+        let n = inputs.len();
+        ensure!(
+            crate::CONTEXT == 270336 && (2..=SLOTS).contains(&n),
+            "invalid prefill group"
+        );
+        let mut slots = [0; SLOTS];
+        let mut lengths = [0; SLOTS];
+        let mut minimum = [0; SLOTS];
+        let mut out = [-1; SLOTS];
+        let mut ids = Vec::new();
+        for (i, &(slot, prompt, min)) in inputs.iter().enumerate() {
+            ensure!(
+                slot < SLOTS && !slots[..i].contains(&slot),
+                "invalid prefill slot"
+            );
+            ensure!(
+                !prompt.is_empty() && prompt.len() <= 2048 - ids.len(),
+                "invalid group length"
+            );
+            slots[i] = slot;
+            lengths[i] = prompt.len();
+            minimum[i] = min;
+            ids.extend_from_slice(prompt);
+        }
+        // All pointers are valid through the synchronous call. The C++ side
+        // validates every segment before retiring any existing checkpoint.
+        unsafe {
+            check(nc_group_prefill(
+                self.0,
+                n,
+                slots.as_ptr(),
+                ids.as_ptr(),
+                lengths.as_ptr(),
+                minimum.as_ptr(),
+                out.as_mut_ptr(),
+            ))?;
+        }
+        ensure!(
+            out[..n].iter().all(|id| (0..262144).contains(id)),
+            "invalid first token"
+        );
+        Ok(out[..n].iter().map(|&id| id as u32).collect())
+    }
+
     pub(crate) fn stage(
         &mut self,
         slots: &[usize],
@@ -692,6 +775,7 @@ impl Engine {
                 } else {
                     drafts.as_ptr()
                 },
+                false,
             ))?;
         }
         Ok(rows)
@@ -709,21 +793,36 @@ impl Engine {
         }
     }
 
+    #[cfg(test)]
     pub fn decode_measured(
         &mut self,
         slots: &[usize],
         tokens: &[u32],
         remaining: &[usize],
     ) -> Result<(Vec<Vec<u32>>, usize)> {
+        self.decode_targets(slots, tokens, remaining, false)
+    }
+
+    pub(crate) fn decode_targets(
+        &mut self,
+        slots: &[usize],
+        tokens: &[u32],
+        remaining: &[usize],
+        wide: bool,
+    ) -> Result<(Vec<Vec<u32>>, usize)> {
         let n = slots.len();
         ensure!(
             (1..=SLOTS).contains(&n) && tokens.len() == n && remaining.len() == n,
             "invalid GPU batch"
         );
-        let mut out = [0; SLOTS];
+        ensure!(
+            !wide || (crate::CONTEXT == 270336 && n == SLOTS && remaining.iter().all(|&v| v >= 2)),
+            "invalid wide verifier"
+        );
+        let mut out = [0; 2 * SLOTS];
         let mut counts = [0; SLOTS];
         let mut proposed = 0;
-        // The FFI packs accepted tokens in slot order, up to SLOTS total.
+        // Only native eight-session pairs can return more than SLOTS tokens.
         unsafe {
             check(nc_decode(
                 self.0,
@@ -736,15 +835,19 @@ impl Engine {
                 &mut proposed,
                 ptr::null_mut(),
                 ptr::null(),
+                wide,
             ))?;
         }
+        ensure!(!wide || proposed == SLOTS as i32, "missing wide proposals");
         let mut groups = Vec::with_capacity(n);
         let mut cursor = 0;
         for i in 0..n {
             let length = counts[i] as usize;
             let max = if n == 1 { VERIFY } else { 2 };
             ensure!(
-                (1..=max).contains(&length) && length <= remaining[i] && cursor + length <= SLOTS,
+                (1..=max).contains(&length)
+                    && length <= remaining[i]
+                    && cursor + length <= if wide { out.len() } else { SLOTS },
                 "invalid accepted prefix"
             );
             groups.push(out[cursor..cursor + length].to_vec());

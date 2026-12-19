@@ -112,7 +112,7 @@ __global__ void convolve(Weights w, Outputs y, float *history, const Lane *lanes
 template <int B>
 inline void launch(int mode, Matrices w, Weights a, const float *x, const int8_t *in,
                    const float *scales, Outputs y, float *h, const Lane *lanes, int n, int offset) {
-    static_assert(B >= 1 && B <= SLOTS && D == 3072);
+    static_assert(B >= 1 && B <= DECODE_ROWS && D == 3072);
     assert(mode >= 1 && mode <= 4 && n > 0 && B % n == 0 && (lanes || n == B));
     if (mode == 2) {
         matvec<<<dim3(9, B), 256>>>(a.beta, x, y.beta, 72, D);

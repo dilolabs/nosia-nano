@@ -53,6 +53,8 @@ enum PrefixPolicy {
 struct Tuning {
     pairs: bool,
     split_mtp: bool,
+    group_prefill: bool,
+    wide_mtp: bool,
     sparse_draft: bool,
     partial: bool,
     fast_top_k: bool,
@@ -84,6 +86,17 @@ impl Tuning {
             _ => bail!("expected 0 or 1 for {name}"),
         };
         let pairs = flag("NANO_CONSTRAINED_MTP")?;
+        let split_mtp = flag("NANO_SPLIT_MTP")?;
+        let wide_mtp = flag("NANO_WIDE_MTP")?;
+        let group_prefill = flag("NANO_GROUP_PREFILL")?;
+        ensure!(
+            CONTEXT == 270336 || !(wide_mtp || group_prefill),
+            "NANO_WIDE_MTP and NANO_GROUP_PREFILL require the 270K build"
+        );
+        ensure!(
+            !(wide_mtp && split_mtp),
+            "NANO_WIDE_MTP and NANO_SPLIT_MTP are mutually exclusive"
+        );
         let sparse_draft = flag("NANO_SPARSE_DRAFT")?;
         ensure!(
             !sparse_draft || pairs,
@@ -96,7 +109,9 @@ impl Tuning {
                     .map(std::ffi::OsStr::new),
             )? >> 20,
             pairs,
-            split_mtp: flag("NANO_SPLIT_MTP")?,
+            split_mtp,
+            wide_mtp,
+            group_prefill,
             sparse_draft,
             partial: flag("NANO_PARTIAL_TOP_K")?,
             fast_top_k: flag("NANO_FAST_TOP_K")?,
@@ -801,10 +816,31 @@ mod tests {
     }
 
     #[test]
+    fn concurrency_trial_requires_explicit_compatible_options() -> Result<()> {
+        let parse = |names: &[&str], value: &str| {
+            Tuning::parse(|k| names.contains(&k).then(|| value.to_owned()))
+        };
+        for key in ["NANO_WIDE_MTP", "NANO_GROUP_PREFILL"] {
+            assert!(parse(&[key], "2").is_err());
+            assert_eq!(parse(&[key], "0")?, Tuning::default());
+            if CONTEXT == 270336 {
+                assert_ne!(parse(&[key], "1")?, Tuning::default());
+            } else {
+                assert!(parse(&[key], "1").is_err());
+            }
+        }
+        assert!(parse(&["NANO_WIDE_MTP", "NANO_SPLIT_MTP"], "1").is_err());
+        Ok(())
+    }
+
+    #[test]
     fn tuning_defaults_to_reference_and_rejects_unknown_switches() -> Result<()> {
         assert_eq!(Tuning::parse(|_| None)?, Tuning::default());
         assert!(Tuning::parse(|_| Some("maybe".to_owned())).is_err());
         let all = Tuning::parse(|k| {
+            if matches!(k, "NANO_WIDE_MTP" | "NANO_GROUP_PREFILL") {
+                return None;
+            }
             Some(
                 if k == "NANO_PREFIX_POLICY" {
                     "last"

@@ -15,7 +15,7 @@ template <bool Dense, int Heads>
 __global__ void score(const float *__restrict__ q, const BF *kv, float *__restrict__ scores,
                       const int *position, const int *selected, const Lane *lanes, int layer) {
     int row = blockIdx.y;
-    int length = lanes ? lanes[row].position + 1 : *position + row + 1;
+    int length = lanes ? lanes[row].decode_length(layer) : *position + row + 1;
     if (lanes)
         kv = lanes[row].kv + kv_offset(layer, lanes[row].capacity);
     int lane = threadIdx.x % 32, first = row * 16 + blockIdx.z * Heads;
@@ -53,7 +53,7 @@ template <bool Dense, int Unroll, int Parts>
 __global__ void mix(const float *scores, const BF *kv, float *out, const int *position,
                     const int *selected, const Lane *lanes, int layer) {
     int row = blockIdx.y, head = row * 16 + blockIdx.x, t = threadIdx.x;
-    int length = lanes ? lanes[row].position + 1 : *position + row + 1;
+    int length = lanes ? lanes[row].decode_length(layer) : *position + row + 1;
     if (lanes)
         kv = lanes[row].kv + kv_offset(layer, lanes[row].capacity);
     __shared__ float p[WINDOW];

@@ -80,6 +80,8 @@ struct Snapshot {
     cached: u64,
     generated: u64,
     drafted: u64,
+    grouped_prefills: u64,
+    wide_steps: u64,
     sparse_drafted: u64,
     accepted: u64,
     prefill_time: Duration,
@@ -196,6 +198,18 @@ impl Metrics {
             "nosia_split_mtp_enabled",
             u8::from(settings.split_mtp)
         );
+        metric!(
+            gauge,
+            "nosia_group_prefill_enabled",
+            u8::from(settings.group_prefill)
+        );
+        metric!(gauge, "nosia_wide_mtp_enabled", u8::from(settings.wide_mtp));
+        metric!(
+            counter,
+            "nosia_group_prefill_batches_total",
+            s.grouped_prefills
+        );
+        metric!(counter, "nosia_wide_mtp_steps_total", s.wide_steps);
         metric!(
             gauge,
             "nosia_sparse_draft_enabled",
@@ -381,6 +395,14 @@ impl Ticket {
         s.drafted += proposed as u64;
         s.sparse_drafted += sparse as u64;
         s.accepted += accepted as u64;
+    }
+
+    pub fn grouped_prefill(&self) {
+        self.metrics.counters.lock().unwrap().grouped_prefills += 1;
+    }
+
+    pub fn wide_step(&self) {
+        self.metrics.counters.lock().unwrap().wide_steps += 1;
     }
 
     pub fn admit(&mut self, slot: usize, cached: usize) {

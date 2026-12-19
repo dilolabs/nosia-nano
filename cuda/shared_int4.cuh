@@ -6,7 +6,7 @@ namespace low {
 // one DP4A chain, 3 = two rows with two independent half-group sums.
 template <int Batch>
 constexpr int shared_mode(bool enabled, char kind, int slot, int rows, int width) {
-    static_assert(Batch >= 1 && Batch <= 8);
+    static_assert(Batch >= 1 && Batch <= DECODE_ROWS);
     if (!enabled || kind != 'E' || Batch < 3)
         return 0;
     if ((slot == 4 && rows == 4096 && width == D) || (slot == 5 && rows == D && width == 4096))
@@ -28,7 +28,7 @@ template <int Batch, int Width>
 __global__ void shared_project(const uint8_t *__restrict__ packed, const BF *__restrict__ scales,
                                const int8_t *__restrict__ x, const float *__restrict__ xs,
                                float *__restrict__ out) {
-    static_assert(Batch >= 3 && Batch <= 8 && (Width == D || Width == 4096));
+    static_assert(Batch >= 3 && Batch <= DECODE_ROWS && (Width == D || Width == 4096));
     constexpr int rows = Width == D ? 4096 : D;
     static_assert(rows % 8 == 0 && Width % 1024 == 0);
     int base = (blockIdx.x * blockDim.x + threadIdx.x) / 32 * 2;

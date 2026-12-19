@@ -55,6 +55,13 @@ __global__ void index_fp8(const T *src, BF *out, int start, const int *position,
     }
 }
 
+inline void ShortBatch::store_keys(const BF *projected, int layer) const {
+    each([&](Lane l, int start, int n) {
+        index_fp8<<<n, 128>>>(projected + start * 128, l.keys + layer * l.capacity * 128, 0,
+                               nullptr);
+    });
+}
+
 #ifdef CHECK_SPARSE_REFERENCE
 // The same selected rows feed all sixteen heads of one query. Gather only
 // the current tile, so temporary storage does not grow with prefix length.
