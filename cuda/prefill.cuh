@@ -838,9 +838,17 @@ struct Prompt {
     BF update[CHUNK * D], shortcut[CHUNK * D];
     Groups groups;
     GdpCoefficients coeff[CHUNK * 24];
+#if defined(NANO_LONG_CONTEXT) || defined(NANO_PAGED_CONTEXT)
     GdpInput gdp[CHUNK * 24];
     float scores[ATTN_TILE * 16 * WINDOW];
     BF probabilities[ATTN_TILE * 16 * WINDOW];
+#else
+    // Move the padding before low to the start of GDP's Q/K vectors.
+    // Keep the original cuBLAS alignment: changing it can change dense scores.
+    alignas(8) float scores[ATTN_TILE * 16 * WINDOW];
+    BF probabilities[ATTN_TILE * 16 * WINDOW];
+    alignas(256) GdpInput gdp[CHUNK * 24];
+#endif
     alignas(256) uint8_t low[fp4_bytes(CHUNK, 12288)];
     alignas(256) uint8_t workspace[LT_WORKSPACE];
 };
@@ -853,33 +861,7 @@ template <class T, class U> __global__ void cast_rows(const T *x, U *y, int coun
         y[i] = U(x[i]);
 }
 
-// A full sparse window uses exactly eight warps. Repeat the last three
-// shuffles in each warp so the block only waits once per reduction. Separate
-// max/sum scratch prevents reuse before the last warp reads the partials.
-template <bool Max> __device__ float window_reduce(float x) {
-    __shared__ float partial[8];
-    int t = threadIdx.x;
-#pragma unroll
-    for (int d = 16; d; d >>= 1) {
-        float y = __shfl_xor_sync(0xffffffff, x, d);
-        x = Max ? fmaxf(x, y) : x + y;
-    }
-    if (!(t % 32))
-        partial[t / 32] = x;
-    __syncthreads();
-    x = partial[t % 8];
-#pragma unroll
-    for (int d = 4; d; d >>= 1) {
-        float y = __shfl_xor_sync(0xffffffff, x, d);
-        x = Max ? fmaxf(x, y) : x + y;
-    }
-    return x;
-}
-
-template <bool Full = false>
 __global__ void causal_softmax(const float *scores, BF *p, int first, int width) {
-    if constexpr (Full)
-        first = width = WINDOW;
     int last = first + blockIdx.x / 16;
     scores += blockIdx.x * width;
     p += blockIdx.x * width;
@@ -892,7 +874,7 @@ __global__ void causal_softmax(const float *scores, BF *p, int first, int width)
         high = fmaxf(high, s);
         v[i / 256] = s;
     }
-    high = Full ? window_reduce<true>(high) : reduce<true>(high);
+    high = reduce<true>(high);
 #pragma unroll
     for (int i = threadIdx.x; i < WINDOW; i += 256) {
         if (i >= width)
@@ -901,7 +883,7 @@ __global__ void causal_softmax(const float *scores, BF *p, int first, int width)
         sum += s;
         v[i / 256] = s;
     }
-    sum = 1.f / (Full ? window_reduce<false>(sum) : reduce(sum));
+    sum = 1.f / reduce(sum);
 #pragma unroll
     for (int i = threadIdx.x; i < WINDOW; i += 256)
         if (i < width)

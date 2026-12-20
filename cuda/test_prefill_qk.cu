@@ -50,8 +50,9 @@ __global__ void compare(const unsigned *expected, const unsigned *actual, int *b
             atomicExch(bad, 1);
 }
 
-// A value pack alone would still pass parity if the product fell back to WMMA.
-void check_product(cudaGraph_t graph, int rows) {
+// Output parity alone cannot distinguish the two softmax and PV paths.
+void check_kernels(cudaGraph_t graph, int rows) {
+    int heads = rows * 16;
     size_t count = 0;
     assert(!cudaGraphGetNodes(graph, nullptr, &count) && count);
     std::vector<cudaGraphNode_t> nodes(count);
@@ -64,8 +65,13 @@ void check_product(cudaGraph_t graph, int rows) {
             rows -= int(params.gridDim.y);
             assert(rows >= 0);
         }
+        if (params.func == reinterpret_cast<void *>(sparse_softmax)) {
+            assert(params.blockDim.x == 128 && params.gridDim.y == 1);
+            heads -= int(params.gridDim.x);
+            assert(heads >= 0);
+        }
     }
-    assert(rows == 0);
+    assert(rows == 0 && heads == 0);
 }
 
 void check(Gemm g, BF *kv, int *ids, int start, int phase, bool time, bool double_buffer = true) {
@@ -107,7 +113,7 @@ void check(Gemm g, BF *kv, int *ids, int start, int phase, bool time, bool doubl
         assert(!cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeThreadLocal));
         run(true);
         assert(!cudaStreamEndCapture(cudaStreamPerThread, &graph));
-        check_product(graph, pack_v ? g.n : 0);
+        check_kernels(graph, pack_v ? g.n : 0);
         assert(!cudaGraphDestroy(graph));
     }
     run(true);
@@ -179,7 +185,12 @@ void check_probabilities(Prompt *p) {
     }
     assert(!cudaMemcpy(scores, data, sizeof(data), cudaMemcpyHostToDevice));
     causal_softmax<<<heads, 256>>>(scores, expected, WINDOW, WINDOW);
-    causal_softmax<true><<<heads, 256>>>(scores, p->probabilities, WINDOW, WINDOW);
+    assert(!cudaMemset(p->probabilities, 255, heads * WINDOW * sizeof(BF) + 4));
+    sparse_softmax<<<heads, 128>>>(scores, p->probabilities);
+    unsigned guard;
+    assert(!cudaMemcpy(&guard, p->probabilities + heads * WINDOW, sizeof(guard),
+                       cudaMemcpyDeviceToHost));
+    assert(guard == ~0u);
     assert(!cudaMemset(bad, 0, sizeof(int)));
     compare<<<128, 256>>>(reinterpret_cast<unsigned *>(expected),
                           reinterpret_cast<unsigned *>(p->probabilities), bad, heads * WINDOW / 2);

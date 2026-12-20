@@ -232,6 +232,13 @@ void check_attention(Prompt *p) {
 } // namespace
 
 int main() {
+    // Keep dense cuBLAS destinations at their original offsets modulo 256.
+    static_assert(offsetof(Prompt, scores) % 256 == 136);
+    static_assert(offsetof(Prompt, probabilities) % 256 == 136);
+    static_assert(offsetof(Prompt, coeff) % 256 == 132);
+    static_assert(offsetof(Prompt, gdp) % 256 == (CHUNK > PAIR_ROWS ? 0 : 136));
+    static_assert(CHUNK == PAIR_ROWS ||
+                  offsetof(Prompt, gdp) + sizeof(Prompt::gdp) == offsetof(Prompt, low));
     static_assert(!cold_pass(PAIR_ROWS, false));
     static_assert(!cold_pass(WINDOW, true));
     static_assert(!cold_pass(PAIR_ROWS - 1, true));

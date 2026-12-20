@@ -52,6 +52,64 @@ __global__ void sparse_pv(const BF *p, const BF *kv, const int *selected, float 
     wmma::store_matrix_sync(out + row * 4096 + d + warp * 16, c, 256, wmma::mem_row_major);
 }
 
+// A half-warp owns the even and odd lanes of one original 32-lane reduction.
+// XOR 8..1 reproduces distances 16..2. Combine neighbors last (distance 1).
+// Max and sum have separate scratch so each needs only one barrier.
+template <bool Max> __device__ float window_reduce(float x, float y) {
+    __shared__ float partial[8];
+    auto combine = [](float a, float b) { return Max ? fmaxf(a, b) : a + b; };
+    int t = threadIdx.x;
+#pragma unroll
+    for (int d = 8; d; d >>= 1) {
+        x = combine(x, __shfl_xor_sync(0xffffffff, x, d));
+        y = combine(y, __shfl_xor_sync(0xffffffff, y, d));
+    }
+    x = combine(x, y);
+    if (!(t % 16))
+        partial[t / 16] = x;
+    __syncthreads();
+    x = partial[t % 8];
+#pragma unroll
+    for (int d = 4; d; d >>= 1)
+        x = combine(x, __shfl_xor_sync(0xffffffff, x, d));
+    return x;
+}
+
+// Each selected window is full and causal. Process neighboring scores in
+// pairs, preserving the eight FP32 additions at stride 256 in each lane.
+__global__ void sparse_softmax(const float *__restrict__ scores, BF *__restrict__ p) {
+    static_assert(WINDOW == 2048);
+    static_assert(offsetof(Prompt, scores) % 8 == 0 && offsetof(Prompt, probabilities) % 4 == 0);
+    static_assert((offsetof(Prompt, rows) + offsetof(Rows<CHUNK>, q)) % 8 == 0);
+    static_assert((offsetof(Prompt, rows) + offsetof(Rows<CHUNK>, intermediate)) % 4 == 0);
+    int index = blockIdx.x * WINDOW + threadIdx.x * 2;
+    float2 v[8];
+    float x = -INFINITY, y = -INFINITY;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        auto *src = scores + index + j * 256;
+        memcpy(&v[j], __builtin_assume_aligned(src, 8), sizeof(float2));
+        x = fmaxf(x, v[j].x);
+        y = fmaxf(y, v[j].y);
+    }
+    float high = window_reduce<true>(x, y);
+    x = y = 0;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        v[j].x = expf(v[j].x - high);
+        v[j].y = expf(v[j].y - high);
+        x += v[j].x;
+        y += v[j].y;
+    }
+    float inv = 1.f / window_reduce<false>(x, y);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        auto *dst = p + index + j * 256;
+        alignas(4) BF values[2] = {BF(v[j].x * inv), BF(v[j].y * inv)};
+        memcpy(__builtin_assume_aligned(dst, 4), values, sizeof(values));
+    }
+}
+
 constexpr bool stage_queries(bool enabled, int end) {
     return enabled && end > WINDOW && end <= 4096;
 }
@@ -117,7 +175,7 @@ inline void fast_attend(Gemm &g, const BF *kv, const int *selected, bool double_
             sparse_qk<<<dim3(WINDOW / 32, count), 128>>>(query + i * 4096, kv,
                                                          selected + i * WINDOW, p->scores);
         if (cold)
-            causal_softmax<true><<<count * 16, 256>>>(scores, probabilities, WINDOW, WINDOW);
+            sparse_softmax<<<count * 16, 128>>>(scores, probabilities);
         else
             causal_softmax<<<count * 16, 256>>>(scores, probabilities, WINDOW, WINDOW);
         auto *out = p->rows.mixed + i * 4096;
