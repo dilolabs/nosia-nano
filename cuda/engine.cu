@@ -47,6 +47,7 @@ constexpr size_t SCRATCH_BYTES =
 
 constexpr int VERIFY = 6, DRAFT_GRAPH = VERIFY + 1, GRAPHS = 2 * VERIFY;
 constexpr int SPARSE_DRAFT_GRAPH = GRAPHS; // captured on demand, staged pairs only
+constexpr int SINGLE_VERIFY_GRAPH = GRAPHS + 1; // captured on demand, batch == 1 fallback
 // The strongest requirement in a batch wins. A single filtered row with
 // k > 64 needs the full sort even if all other rows can take the shortcut.
 enum class Filter { Off, Partial, Full };
@@ -63,6 +64,7 @@ struct Workspace {
     float recurrent_state[VERIFY * GDP_BANK];
     float history[VERIFY * TAP_BANK];
     int allow_eos;
+    int state_bank;
     Rows<1> row;
     Rows<SLOTS> verify;
     int8_t input[SLOTS * 12288];
@@ -71,6 +73,7 @@ struct Workspace {
         uint32_t ids[SLOTS];
         int position;
         int draft_position[VERIFY - 1];
+        int max_drafts;
         Lane lanes[SLOTS];
     } step;
     float logits[SLOTS * VOCAB];
@@ -78,12 +81,14 @@ struct Workspace {
     int winners[SLOTS * 256];
     struct Result {
         int token[SLOTS], committed;
+        int proposed;
         int lengths[SLOTS / 2];
         uint32_t proposals[SLOTS / 2];
     } result;
     uint32_t proposal;
     alignas(16) float paired_hidden[SLOTS / 2 * D];
     Lane paired_lanes[SLOTS / 2];
+    Lane draft_lanes[SLOTS / 2];
     uint32_t paired_ids[SLOTS / 2];
     struct Errors {
         int target[SLOTS], draft;
@@ -128,8 +133,9 @@ struct Session {
     size_t lengths[SNAPSHOTS]{};
     int banks = SNAPSHOTS;
     std::unique_ptr<uint32_t[]> ids;
-    cudaGraphExec_t graphs[GRAPH_SETS][GRAPHS + 1]{};
+    cudaGraphExec_t graphs[GRAPH_SETS][GRAPHS + 2]{};
     int capacity = 0, pos = 0, allow = 0, exact = 0, cloned = 0, prompt_length = 0;
+    int state_bank = 0;
     bool ready = false;
     bool nvfp4 = false;
     Filter filter = Filter::Off;
@@ -147,7 +153,7 @@ struct Session {
     }
     Lane lane() const {
         return {ws->recurrent_state, ws->history, data, keys(), ws, capacity, pos, allow,
-                int(nvfp4)};
+                int(nvfp4), state_bank};
     }
 };
 // matvec reads the final normalized row with aligned vector loads.
@@ -191,8 +197,13 @@ static cudaError_t sample(Workspace *s, void *scratch, Filter kind) {
 __global__ void finish_verify(Workspace *s, int batch) {
     int n = accepted_rows(s->step.ids, s->result.token, batch);
     int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (!i)
+    if (!i) {
         s->result.committed = n;
+        int nb = s->state_bank + n;
+        if (nb >= VERIFY)
+            nb -= VERIFY;
+        s->state_bank = nb;
+    }
     if (i < n)
         s->list.remember(s->step.ids[i], s->step.position + i);
     s->last[i] = s->hidden[(n - 1) * D + i];
@@ -205,6 +216,173 @@ __global__ void prepare_lanes(Workspace *s) {
     s->hidden[row * D + i] = lane.workspace->last[i];
     if (!i)
         lane.workspace->list.remember(s->step.ids[row], lane.position);
+}
+// Prepare batched draft inputs from the active paired lanes on device.
+__global__ void prepare_draft_lanes(Workspace *s) {
+    int b = blockIdx.y, i = blockIdx.x * blockDim.x + threadIdx.x;
+    auto lane = s->step.lanes[2 * b];
+    s->hidden[b * D + i] = lane.workspace->last[i];
+    if (!i) {
+        s->paired_ids[b] = s->step.ids[2 * b];
+        s->paired_lanes[b] = lane;
+        Lane d = lane;
+        d.position -= 1;
+        s->draft_lanes[b] = d;
+        lane.workspace->errors.draft = 0;
+        if (!b)
+            s->errors.draft = 0;
+    }
+}
+__global__ void clear_target_errors(Workspace *s) {
+    if (threadIdx.x < SLOTS)
+        s->errors.target[threadIdx.x] = 0;
+}
+__global__ void gather_draft_lanes(const int8_t *__restrict__ w, const BF *__restrict__ peaks,
+                                   const int8_t *__restrict__ x, const float *__restrict__ xs,
+                                   Workspace *s) {
+    int b = blockIdx.y;
+    int row = (blockIdx.x * blockDim.x + threadIdx.x) / 32, lane = threadIdx.x & 31;
+    const uint32_t *ids = s->step.lanes[2 * b].workspace->list.ids;
+    int source = int(ids[row]);
+    w += size_t(source) * D;
+    peaks += source * (D / 64);
+    x += b * D;
+    xs += b * (D / 64);
+    float acc = 0.f;
+#pragma unroll 6
+    for (int base = 0; base < D; base += 512) {
+        int i = base + lane * 16;
+        int4 a = q8::load16(w + i);
+        float scale = float(peaks[i / 64]) / 127.f;
+        int4 v = q8::load16(x + i);
+        int dot = __dp4a(a.x, v.x, 0);
+        dot = __dp4a(a.y, v.y, dot);
+        dot = __dp4a(a.z, v.z, dot);
+        dot = __dp4a(a.w, v.w, dot);
+        acc = fmaf(float(dot), scale * xs[i / 64], acc);
+    }
+    acc = warp_sum(acc);
+    if (!lane)
+        s->logits[b * VOCAB + COMMON + row] = acc;
+}
+__global__ void suffix_bonus_lanes(Workspace *s) {
+    int b = blockIdx.x;
+    const auto &lane = s->step.lanes[2 * b];
+    DraftList *list = &lane.workspace->list;
+    float *scores = s->logits + b * VOCAB;
+    int pos = lane.position;
+    if (!threadIdx.x)
+        list->prefix[pos] = s->step.ids[2 * b];
+    __syncthreads();
+    int best = 0;
+    for (int j = threadIdx.x; j < pos; j += blockDim.x) {
+        int n = 0;
+        while (n <= j && n < 6 && list->prefix[j - n] == list->prefix[pos - n])
+            n++;
+        if (n)
+            best = max(best, n * CONTEXT + j);
+    }
+    best = int(reduce<true>(float(best)));
+    if (!best)
+        return;
+    uint32_t next = list->prefix[best % CONTEXT + 1];
+    float bonus = 0.6f * (best / CONTEXT);
+    if (next < COMMON) {
+        if (!threadIdx.x)
+            scores[next] += bonus;
+    } else {
+        for (int j = threadIdx.x; j < GATHER; j += blockDim.x)
+            if (list->ids[j] == next)
+                scores[COMMON + j] += bonus;
+    }
+}
+__global__ void suffix_matches_lanes(Workspace *s) {
+    int b = blockIdx.y;
+    const auto &lane = s->step.lanes[2 * b];
+    const DraftList *list = &lane.workspace->list;
+    const int pos = lane.position;
+    const uint32_t last = s->step.ids[2 * b];
+    const auto *p = list->prefix;
+    int best = 0;
+    for (int j = blockIdx.x * blockDim.x + threadIdx.x; j < pos; j += blockDim.x * gridDim.x) {
+        if (p[j] != last)
+            continue;
+        int n = 1;
+#pragma unroll
+        for (; n < 6; ++n)
+            if (n > j || p[j - n] != p[pos - n])
+                break;
+        best = max(best, n * CONTEXT + j);
+    }
+    int winner = int(reduce<true>(float(best)));
+    if (!threadIdx.x)
+        s->winners[b * 256 + blockIdx.x] = winner;
+}
+__global__ void suffix_update_lanes(Workspace *s) {
+    int b = blockIdx.y;
+    const auto &lane = s->step.lanes[2 * b];
+    DraftList *list = &lane.workspace->list;
+    float *scores = s->logits + b * VOCAB;
+    if (!threadIdx.x)
+        list->prefix[lane.position] = s->step.ids[2 * b];
+    __syncthreads();
+    int best = int(reduce<true>(float(s->winners[b * 256 + threadIdx.x])));
+    if (!best)
+        return;
+    uint32_t next = list->prefix[best % CONTEXT + 1];
+    float bonus = 0.6f * (best / CONTEXT);
+    if (next < COMMON) {
+        if (!threadIdx.x)
+            scores[next] += bonus;
+    } else {
+        for (int i = threadIdx.x; i < GATHER; i += blockDim.x)
+            if (list->ids[i] == next)
+                scores[COMMON + i] += bonus;
+    }
+}
+template <bool Last>
+__global__ void argmax_draft_lanes(Workspace *s, int blocks) {
+    int b = blockIdx.y, t = threadIdx.x;
+    const auto &lane = s->step.lanes[2 * b];
+    int *winners = s->winners + b * 256;
+    const float *logits = s->logits + b * VOCAB;
+    int best = -1;
+    float high = -INFINITY;
+    for (int j = 0; j < (Last ? 1 : 4); j++) {
+        if (Last && t >= blocks)
+            break;
+        int i = Last ? winners[t] : (blockIdx.x * 1024 + j * 256 + t);
+        float score = i < 0 ? INFINITY : logits[i];
+        if (!Last && i == 2 && lane.position < lane.allow_eos)
+            continue;
+        if (!isfinite(score)) {
+            best = -1;
+            high = INFINITY;
+            break;
+        }
+        if (score > high) {
+            high = score;
+            best = i;
+        }
+    }
+    __shared__ int winner;
+    if (!t)
+        winner = VOCAB;
+    float maximum = reduce<true>(high);
+    if (high == maximum)
+        atomicMin(&winner, best);
+    __syncthreads();
+    if (!t) {
+        if (Last) {
+            auto &list = lane.workspace->list;
+            list.maximum = maximum;
+            uint32_t tok = winner < 0 ? 0 : winner < COMMON ? winner : list.ids[winner - COMMON];
+            lane.workspace->proposal = tok;
+            s->step.ids[2 * b + 1] = tok;
+        } else {
+            winners[blockIdx.x] = winner;
+        }
+    }
 }
 // A constrained target must be sampled by Rust/CUDA before committing. The
 // provisional MTP K/V row is beyond the causal prefix on rejection. The next
@@ -226,6 +404,10 @@ template <bool Deferred = false> __global__ void commit_pairs(Workspace *s) {
     s->result.lengths[pair] = n;
     s->paired_ids[pair] = s->step.ids[first + 1];
     s->paired_lanes[pair] = s->step.lanes[first + 1];
+    if constexpr (!Deferred) {
+        const auto &lane = s->step.lanes[first];
+        lane.workspace->state_bank = (lane.bank + n) % VERIFY;
+    }
     for (int j = 0; j < n; ++j) {
         const auto &lane = s->step.lanes[first + j];
         lane.workspace->list.remember(s->step.ids[first + j], lane.position);
@@ -682,8 +864,8 @@ struct Engine {
     // The draft keeps its native W2 layout even when target layers use columns.
     void expert_pair(const uint64_t *w, const Route *routes, float *latent, float *intermediate,
                      float *bank, int batch, bool draft, bool reuse = false) {
-        dim3 up = draft ? dim3(512, 10) : dim3(32, 10 * batch, 16);
-        dim3 down = draft ? dim3(96, 10) : dim3(4, 10 * batch, 24);
+        dim3 up = draft ? dim3(512, 10 * batch) : dim3(32, 10 * batch, 16);
+        dim3 down = draft ? dim3(96, 10 * batch) : dim3(4, 10 * batch, 24);
         if (reuse) {
             expert_mv<false, true, true><<<up, 256>>>(base + w[15], base + w[16], latent, routes,
                                                       intermediate, 4096, 768);
@@ -697,12 +879,17 @@ struct Engine {
         } else if (native_expert) {
             expert_mv<false, true><<<up, 256>>>(base + w[15], base + w[16], latent, routes,
                                                 intermediate, 4096, 768);
-            if (sparse_w2_enabled && !draft)
-                sparse_w2::project<<<dim3(sparse_w2::tiles, down.y), 512>>>(
-                    base + w[17], base + w[18], intermediate, routes, bank);
-            else
+            if (sparse_w2_enabled) {
+                if (draft)
+                    sparse_w2::project_draft<<<dim3(sparse_w2::tiles, 10 * batch), 512>>>(
+                        base + w[17], base + w[18], intermediate, routes, bank);
+                else
+                    sparse_w2::project<<<dim3(sparse_w2::tiles, down.y), 512>>>(
+                        base + w[17], base + w[18], intermediate, routes, bank);
+            } else {
                 expert_mv<true, true><<<down, 256>>>(base + w[17], base + w[18], intermediate,
                                                      routes, bank, 768, 4096);
+            }
         } else {
             expert_mv<false><<<up, 256>>>(base + w[15], base + w[16], latent, routes,
                                           intermediate, 4096, 768);
@@ -808,8 +995,80 @@ struct Engine {
         confidence<<<1, 256>>>(s->logits, &s->list, &s->errors.draft);
     }
 
+    // Batched draft proposal across Batch concurrent unconstrained lanes,
+    // reading layer 72, layer 73 and classifier COMMON weights once.
+    template <int Batch> void propose_multi() {
+        auto *r = &s->verify;
+        auto *w72 = layer[72].w;
+        Gemm gemm{handle, prompt, Batch};
+        prepare_draft_lanes<<<dim3(D / 256, Batch), 256>>>(s);
+        join_draft<<<2 * Batch, 256>>>(weight(top[0]), s->paired_ids, s->hidden, weight(top[4]),
+                                       weight(top[5]), r->ff);
+        compressed_mv<Batch, true>(fusion, r->ff, r->streams, D, 2 * D);
+        // Write index keys at seq.pos - 1 via paired_lanes (position = seq.pos),
+        // and run DSA selection at seq.pos - 1 via draft_lanes.
+        norm_wide<false><<<Batch, 1024>>>(r->streams, nullptr, weight(w72[1]), r->ff);
+        if (!dense_only)
+            matvec_idx_kw<<<dim3(17, Batch), 256>>>(weight(w72[12]), weight(w72[19]), r->ff,
+                                                    r->mixed, dsa->weights, D);
+        else
+            matvec<<<dim3(16, Batch), 256>>>(weight(w72[12]), r->ff, r->mixed, 128, D);
+        index_norm<128><<<Batch, 128>>>(r->mixed, weight(w72[13]), weight(w72[14]), r->mixed);
+        if (nvfp4)
+            write_index_nvfp4(r->mixed, nullptr, Batch, 0, nullptr, s->paired_lanes, 8);
+        else
+            index_fp8<<<Batch, 128>>>(r->mixed, nullptr, 0, nullptr, s->paired_lanes, 8);
+        if (!dense_only) {
+            index_norm_wide<<<Batch, 1024>>>(r->ff, weight(w72[15]), weight(w72[16]), r->ff);
+            matvec<<<dim3(64, Batch), 256>>>(weight(w72[17]), r->ff, r->mixed, 512, D);
+            index_fp8<<<4 * Batch, 128>>>(r->mixed, dsa->query, 0, nullptr);
+            select_dsa(dsa->query, nullptr, dsa->weights, dsa->selected, scratch, Batch, 0, nullptr,
+                       s->draft_lanes, 8, false, nvfp4, key_limit);
+        }
+        norm_wide<true><<<Batch, 1024>>>(r->streams, nullptr, weight(w72[1]), r->x);
+        matvec_kv<<<dim3(64, Batch), 256>>>(weight(w72[5]), weight(w72[6]), r->x, r->k, r->v, D);
+        if (nvfp4)
+            write_cache_rows_nvfp4(r->k, r->v, nullptr, Batch, 0, nullptr, s->paired_lanes, 8);
+        else
+            cache_rows<<<dim3(4, Batch), 128>>>(r->k, r->v, static_cast<BF *>(nullptr), 0, nullptr,
+                                                s->paired_lanes, 8);
+
+        compressed_mv<Batch>(packed[72][4], r->x, r->q, 4096, D);
+        attend_step(r->q, nullptr, nullptr, r->mixed, Batch, nullptr, s->draft_lanes, 8);
+        compressed_mv<Batch, true>(packed[72][7], r->mixed, r->update, D, 4096);
+
+        auto *w = layer[73].w;
+        norm_wide<false><<<Batch, 1024>>>(r->streams, nullptr, weight(w[9]), r->shortcut);
+        add_residual<<<dim3(D / 256, Batch), 256>>>(r->streams, r->update);
+        norm_wide<false><<<Batch, 1024>>>(r->streams, nullptr, weight(w[1]), r->x);
+        compressed_mv<Batch, true>(packed[73][4], r->x, r->ff, 4096, D);
+        compressed_mv<Batch, true, true>(packed[73][5], r->ff, r->update, D, 4096);
+        decode_route<Batch>(w, r, s->errors.target, gb10_kernels);
+        expert_pair(w, r->route, r->latent, r->intermediate, r->bank, Batch, true);
+        decode_latent(r->bank, r->route, weight(w[13]), r->latent, Batch, gb10_fusion);
+        decode_expand<Batch>(w, r, gb10_kernels);
+        add_residual<<<dim3(D / 256, Batch), 256>>>(r->streams, r->update, r->extra);
+        norm_wide<false><<<Batch, 1024>>>(r->streams, nullptr, weight(top[8]), s->hidden);
+
+        quant_q8(s->hidden, s->input, s->scales, Batch * D, cudaStreamPerThread);
+        gemv_q8<true, Batch, VOCAB>(classifier.data, classifier.peaks, s->input, s->scales,
+                                    s->logits, COMMON, D, cudaStreamPerThread);
+        gather_draft_lanes<<<dim3(GATHER / 4, Batch), 128>>>(classifier.data, classifier.peaks,
+                                                             s->input, s->scales, s);
+        if (parallel_suffix && !dense_only) {
+            suffix_matches_lanes<<<dim3(suffix::blocks, Batch), 256>>>(s);
+            suffix_update_lanes<<<dim3(1, Batch), suffix::blocks>>>(s);
+        } else {
+            suffix_bonus_lanes<<<Batch, 256>>>(s);
+        }
+        constexpr int blocks = (COMMON + GATHER) / 1024;
+        argmax_draft_lanes<false><<<dim3(blocks, Batch), 256>>>(s, blocks);
+        argmax_draft_lanes<true><<<dim3(1, Batch), 256>>>(s, blocks);
+        clear_target_errors<<<1, SLOTS>>>(s);
+    }
+
     template <int Batch> void verify() {
-        forward<Batch>(&s->verify, Batch, s->step.ids, true, true);
+        forward<Batch, false, 1, SLOTS, true>(&s->verify, Batch, s->step.ids, true, true);
         finish_verify<<<D / 256, 256>>>(s, Batch);
         shortlist<<<BUCKETS, 256>>>(s->logits, &s->list, &s->result.committed);
         // Replace provisional K/V with projections of real target states.
@@ -826,11 +1085,15 @@ struct Engine {
     }
     template <int Batch, bool Deferred = false> void pairs() {
         static_assert(2 * Batch <= SLOTS);
-        gather_proposals<<<1, Batch>>>(s);
-        forward<2 * Batch, true, 2>(&s->verify, 2 * Batch, s->step.ids, true, true);
         if constexpr (Deferred) {
+            gather_proposals<<<1, Batch>>>(s);
+            forward<2 * Batch, true, 2, SLOTS, false>(&s->verify, 2 * Batch, s->step.ids, true,
+                                                      true);
             stage_pairs<<<Batch, 256>>>(s);
         } else {
+            propose_multi<Batch>();
+            forward<2 * Batch, true, 2, SLOTS, true>(&s->verify, 2 * Batch, s->step.ids, true,
+                                                     true);
             commit_pairs<><<<1, Batch>>>(s);
             update_lanes<true><<<dim3(BUCKETS, Batch), 256>>>(s);
         }
@@ -918,7 +1181,8 @@ struct Engine {
             gemm.status = CUBLAS_STATUS_EXECUTION_FAILED;
     }
 
-    template <int Batch = 1, bool Multi = false, int Span = 1, int Capacity>
+    template <int Batch = 1, bool Multi = false, int Span = 1, int Capacity = CHUNK,
+              bool Rotate = false>
     cublasStatus_t forward(Rows<Capacity> *r, int n, const uint32_t *ids, bool compressed,
                            bool predict, Snapshot *mid = nullptr, const BF *const *images = nullptr) {
         constexpr bool block = Capacity == CHUNK;
@@ -1056,10 +1320,10 @@ struct Engine {
                                 prompt->result, x, h, weight(w[slot + 4]), n, cols, prev);
                     } else {
                         project(slot, x, cols);
-                        conv<<<dim3(cols / 256, Multi ? Batch / Span : 1), 256>>>(
+                        conv<Rotate><<<dim3(cols / 256, Multi ? Batch / Span : 1), 256>>>(
                             x, h, weight(w[slot + 4]), CONV, Multi ? Span : n, cols,
-                            !Multi && Batch > 1 ? h + TAP_BANK : nullptr, TAP_BANK, lanes,
-                            l.slot * TAPS + offset);
+                            !Multi && !Rotate && Batch > 1 ? h + TAP_BANK : nullptr, TAP_BANK,
+                            lanes, l.slot * TAPS + offset, Multi ? nullptr : &s->state_bank);
                     }
                 };
                 // Q/K/V use bit 4 and the gate uses bit 8. Leave partial INT4,
@@ -1067,11 +1331,12 @@ struct Engine {
                 bool grouped = !block && gb10_projections && compressed && (variant & 12) == 12;
                 if (grouped) {
                     const auto *m = compact[i];
-                    mixer_decode::launch<Batch>(
+                    mixer_decode::launch<Batch, Rotate>(
                         mixer_decode::mode(Batch), {m[4], m[5], m[6], m[15]},
                         {weight(w[11]), weight(w[12]), weight(w[8]), weight(w[9]), weight(w[10])},
                         r->x, s->input, s->scales, {r->q, r->k, r->v, r->gate, r->beta, r->dt},
-                        s->history + l.slot * TAPS, lanes, Multi ? Span : n, l.slot * TAPS);
+                        s->history + l.slot * TAPS, lanes, Multi ? Span : n, l.slot * TAPS,
+                        Multi ? nullptr : &s->state_bank);
                 } else {
                     project(11, r->beta, 72);
                     project(12, r->dt, 24);
@@ -1102,12 +1367,19 @@ struct Engine {
                     }
                     width = 1536;
                 } else {
-                    recurrent<<<dim3(8, 24, Multi ? Batch / Span : 1), 256>>>(
+                    recurrent<Rotate><<<dim3(8, 24, Multi ? Batch / Span : 1), 256>>>(
                         r->q, r->k, r->v, r->dt, r->beta, weight(w[13]), weight(w[14]), state,
                         r->mixed, Multi ? Span : n,
-                        !Multi && Batch > 1 ? state + GDP_BANK : nullptr, GDP_BANK, lanes, l.slot);
-                    gate_norm<<<24 * n, 64>>>(r->mixed, r->gate, weight(w[16]));
-                    input(r->mixed, 1536);
+                        !Multi && !Rotate && Batch > 1 ? state + GDP_BANK : nullptr, GDP_BANK,
+                        lanes, l.slot, Multi ? nullptr : &s->state_bank);
+                    if (fuse_decode && packed[i][7].data) {
+                        gate_norm_q8<<<24 * n, 64>>>(r->mixed, r->gate, weight(w[16]), s->input,
+                                                     s->scales);
+                        width = 1536;
+                    } else {
+                        gate_norm<<<24 * n, 64>>>(r->mixed, r->gate, weight(w[16]));
+                        input(r->mixed, 1536);
+                    }
                 }
                 project(7, r->update, D);
             } else if (l.kind == '*') {
@@ -1546,7 +1818,7 @@ extern "C" const char *nc_prepare(Engine *e) {
             if (l.kind == 'E') {
                 pack_experts<768><<<512 * 4096 / 8, 256>>>(e->base + w[15], e->base + w[16]);
                 pack_experts<4096><<<512 * 768 / 8, 256>>>(e->base + w[17], e->base + w[18]);
-                if (e->sparse_w2_enabled && i < 72)
+                if (e->sparse_w2_enabled)
                     sparse_w2::pack<<<dim3(512 * sparse_w2::tiles, 32), 256>>>(e->base + w[17]);
             }
         }
@@ -1559,7 +1831,7 @@ extern "C" const char *nc_prepare(Engine *e) {
 }
 
 static const char *solo_graphs(Engine *e, int first) {
-    const int end = first == SPARSE_DRAFT_GRAPH ? GRAPHS + 1 : GRAPHS;
+    const int end = first >= GRAPHS ? first + 1 : GRAPHS;
     for (int q = first; q < end; q++) {
         if (e->graph[q])
             continue;
@@ -1580,7 +1852,11 @@ static const char *solo_graphs(Engine *e, int first) {
             e->verify<6>();
         else if (q == SPARSE_DRAFT_GRAPH)
             e->propose(0, true);
-        else
+        else if (q == SINGLE_VERIFY_GRAPH) {
+            add_candidate_device<<<1, 1>>>(&e->s->list, e->s->step.ids, &e->s->step.position);
+            e->forward(&e->s->row, 1, e->s->step.ids, true, true);
+            shortlist<<<BUCKETS, 256>>>(e->s->logits, &e->s->list, nullptr);
+        } else
             e->propose(q - DRAFT_GRAPH);
         TRY(cudaStreamEndCapture(cudaStreamPerThread, &graph));
         if (e->sampling_error != cudaSuccess) {
@@ -1908,17 +2184,32 @@ extern "C" const char *nc_verify(Engine *e, uint32_t token, int batch, uint32_t 
     if (auto *err = e->bound->pages.grow(pos + batch))
         return err;
 #endif
+    // Use dense_only (<=2K) and compact (<=16K) graphs on direct nc_verify calls too.
+    Session *seq = &e->sessions[0];
+    for (size_t i = 0; i < e->session_limit; ++i)
+        if (e->sessions[i].ws == e->s) {
+            seq = &e->sessions[i];
+            break;
+        }
+    int limit = dsa::decode_limit(pos + batch);
+    if (e->key_limit != limit) {
+        seq->pos = pos;
+        e->bind(*seq, limit);
+    }
     Workspace::Step step{{token}, pos};
     for (int i = 0; i < batch - 1; ++i)
         step.draft_position[i] = pos - 1 + i;
     auto *s = e->s;
     if (e->host) {
         e->host->step = step;
-        TRY(cudaMemcpyAsync(&s->step, &e->host->step, sizeof(step), cudaMemcpyHostToDevice,
-                            cudaStreamPerThread));
+        TRY(cudaMemcpyAsync(&s->step, &e->host->step, offsetof(Workspace::Step, lanes),
+                            cudaMemcpyHostToDevice, cudaStreamPerThread));
     } else {
-        TRY(cudaMemcpy(&s->step, &step, sizeof(step), cudaMemcpyHostToDevice));
+        TRY(cudaMemcpy(&s->step, &step, offsetof(Workspace::Step, lanes), cudaMemcpyHostToDevice));
     }
+    if (std::find(e->graph + 1, e->graph + GRAPHS, nullptr) != e->graph + GRAPHS)
+        if (auto *err = solo_graphs(e, 1))
+            return err;
     // Discarded verifier rows and the draft have independent error flags.
     // Only the accepted prefix is examined, and none leak into the next round.
     TRY(cudaMemsetAsync(&s->errors, 0, sizeof(s->errors), cudaStreamPerThread));
@@ -1949,9 +2240,10 @@ extern "C" const char *nc_verify(Engine *e, uint32_t token, int batch, uint32_t 
     batch = width;
     *proposed = batch - 1;
     if (batch == 1) {
-        add_candidates<<<1, 1>>>(&s->list, s->step.ids, 1, pos);
-        TRY(cudaGraphLaunch(e->graph[1], cudaStreamPerThread));
-        shortlist<<<BUCKETS, 256>>>(s->logits, &s->list, nullptr);
+        if (!e->graph[SINGLE_VERIFY_GRAPH])
+            if (auto *err = solo_graphs(e, SINGLE_VERIFY_GRAPH))
+                return err;
+        TRY(cudaGraphLaunch(e->graph[SINGLE_VERIFY_GRAPH], cudaStreamPerThread));
         int next;
         if (auto *error = prediction(e, &next))
             return error;
@@ -1980,13 +2272,7 @@ extern "C" const char *nc_verify(Engine *e, uint32_t token, int batch, uint32_t 
             return "non-finite logits";
         out[i] = verified.token[i];
     }
-    if (n < batch) {
-        TRY(cudaMemcpyAsync(s->recurrent_state, s->recurrent_state + n * GDP_BANK,
-                            GDP_BANK * sizeof(float), cudaMemcpyDeviceToDevice,
-                            cudaStreamPerThread));
-        TRY(cudaMemcpyAsync(s->history, s->history + n * TAP_BANK, TAP_BANK * sizeof(float),
-                            cudaMemcpyDeviceToDevice, cudaStreamPerThread));
-    }
+    seq->state_bank = (seq->state_bank + n) % VERIFY;
     *count = n;
     e->position += n;
     return nullptr;
@@ -2319,6 +2605,8 @@ extern "C" const char *nc_prefill(Engine *e, const uint32_t *ids, size_t n, int 
     e->mode = Mode(mode);
     // Cache rows are overwritten before use. Only the recurrent state must
     // be cleared, including the three raw convolution taps.
+    e->sessions[0].state_bank = 0;
+    TRY(cudaMemset(&e->s->state_bank, 0, sizeof(int)));
     TRY(cudaMemset(e->s->recurrent_state, 0, GDP_BANK * sizeof(float)));
     TRY(cudaMemset(e->s->history, 0, TAP_BANK * sizeof(float)));
     TRY(cudaMemset(&e->s->errors, 0, sizeof(e->s->errors)));
@@ -2443,6 +2731,8 @@ extern "C" const char *nc_part(Engine *e, size_t slot, const uint32_t *ids, size
 #endif
     if (!start || resume) {
         seq.allow = int(n + minimum) - 1;
+        seq.state_bank = 0;
+        TRY(cudaMemsetAsync(&seq.ws->state_bank, 0, sizeof(int), cudaStreamPerThread));
         if (resume) {
             if (auto *err = snapshot(seq, start, true, start == end && start == seq.exact))
                 return err;
@@ -2532,6 +2822,20 @@ struct Staged {
 };
 static_assert(sizeof(Staged) == 16);
 
+static const char *ensure_bank0(Session &seq) {
+    if (seq.state_bank == 0)
+        return nullptr;
+    auto *ws = seq.ws;
+    int b = seq.state_bank;
+    TRY(cudaMemcpyAsync(ws->recurrent_state, ws->recurrent_state + b * GDP_BANK,
+                        GDP_BANK * sizeof(float), cudaMemcpyDeviceToDevice, cudaStreamPerThread));
+    TRY(cudaMemcpyAsync(ws->history, ws->history + b * TAP_BANK, TAP_BANK * sizeof(float),
+                        cudaMemcpyDeviceToDevice, cudaStreamPerThread));
+    TRY(cudaMemsetAsync(&ws->state_bank, 0, sizeof(int), cudaStreamPerThread));
+    seq.state_bank = 0;
+    return nullptr;
+}
+
 static const char *rollback_second(Session &seq) {
     auto *ws = seq.ws;
     TRY(cudaMemcpyAsync(ws->recurrent_state, ws->recurrent_state + GDP_BANK,
@@ -2604,6 +2908,9 @@ extern "C" const char *nc_decode(Engine *e, size_t n, const size_t *slots, const
         int width = paired ? 2 : n == 1 ? int(std::min<size_t>(VERIFY, remaining[i])) : 1;
         if (auto *err = reserve(seq, seq.pos + width, seq.pos))
             return err;
+        if (staged)
+            if (auto *err = ensure_bank0(seq))
+                return err;
         end = std::max(end, seq.pos + width);
         filter = std::max(filter, seq.filter);
         int row = paired ? i * 2 : i;
@@ -2622,13 +2929,13 @@ extern "C" const char *nc_decode(Engine *e, size_t n, const size_t *slots, const
     if (n == 1 && !staged) {
         auto &seq = e->sessions[slots[0]];
         e->bind(seq, limit);
-        if (std::find(e->graph + 1, e->graph + GRAPHS, nullptr) != e->graph + GRAPHS)
-            if (auto *err = solo_graphs(e, 1))
-                return err;
         int width = int(std::min<size_t>(VERIFY, remaining[0]));
         if (width == 1) {
+            if (!e->graph[1])
+                if (auto *err = solo_graphs(e, 1))
+                    return err;
             int next;
-            TRY(cudaMemset(&e->s->errors, 0, sizeof(e->s->errors)));
+            TRY(cudaMemsetAsync(&e->s->errors, 0, sizeof(e->s->errors), cudaStreamPerThread));
             if (auto *err = nc_step(e, tokens[0], &next))
                 return err;
             out[0] = next;
@@ -2639,10 +2946,10 @@ extern "C" const char *nc_decode(Engine *e, size_t n, const size_t *slots, const
         seq.pos = e->position;
         return nullptr;
     }
-    // Reuse the one-token draft graph of each participating session. The
-    // primary workspace may itself be among these slots: keep its proposal
-    // outside the step structure, overwritten below with interleaved rows.
-    if (paired) {
+    // Staged pairs (constrained generation) run per-session draft graphs
+    // (supporting sparse draft proposals). Unconstrained paired batches run
+    // propose_multi<Batch>() directly inside the single pairs<Batch, false> graph.
+    if (paired && staged) {
         for (size_t i = 0; i < n; ++i) {
             auto &seq = e->sessions[slots[i]];
             e->bind(seq, limit);
@@ -2674,8 +2981,7 @@ extern "C" const char *nc_decode(Engine *e, size_t n, const size_t *slots, const
             }
             TRY(cudaMemsetAsync(&seq.ws->errors, 0, sizeof(seq.ws->errors), cudaStreamPerThread));
             TRY(cudaGraphLaunch(e->graph[graph], cudaStreamPerThread));
-            if (staged)
-                staged[i].sparse = graph == SPARSE_DRAFT_GRAPH;
+            staged[i].sparse = graph == SPARSE_DRAFT_GRAPH;
         }
     }
     // The primary workspace supplies scratch buffers, never the positions,
@@ -2722,9 +3028,7 @@ extern "C" const char *nc_decode(Engine *e, size_t n, const size_t *slots, const
             count[i] = result.lengths[i];
             if (count[i] != 1 && count[i] != 2)
                 return "invalid accepted pair";
-            if (count[i] == 1)
-                if (auto *err = rollback_second(seq))
-                    return err;
+            seq.state_bank = (seq.state_bank + count[i]) % VERIFY;
         }
         for (int j = 0; j < count[i]; j++) {
             int id = result.token[(paired ? i * 2 : i) + j];

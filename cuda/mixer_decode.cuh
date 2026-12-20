@@ -77,18 +77,25 @@ __global__ void project(Matrices w, const int8_t *__restrict__ x, const float *_
     }
 }
 
+template <bool Rotate = false>
 __global__ void convolve(Weights w, Outputs y, float *history, const Lane *lanes, int n,
-                         int offset) {
+                         int offset, const int *state_bank = nullptr) {
     int c = blockIdx.x * 256 + threadIdx.x;
     int first = blockIdx.y * n;
     int width = c < Q ? Q : c < Q + K ? K : V;
     int j = c < Q ? c : c < Q + K ? c - Q : c - Q - K;
     auto *weights = (c < Q ? w.q : c < Q + K ? w.k : w.v) + 4 * j;
     auto *proj = (c < Q ? y.q : c < Q + K ? y.k : y.v) + first * width + j;
-    if (lanes)
+    int bank = 0;
+    if (lanes) {
         history = lanes[first].history + offset;
+        bank = lanes[first].bank;
+    } else if (state_bank) {
+        bank = *state_bank;
+    }
     history += c;
-    float a = history[0], b = history[CONV], d = history[2 * CONV];
+    float *h0 = history + bank * TAP_BANK;
+    float a = h0[0], b = h0[CONV], d = h0[2 * CONV];
     for (int t = 0; t < n; ++t) {
         float u = proj[t * width];
         float z = a * float(weights[0]) + b * float(weights[1]) + d * float(weights[2]) +
@@ -98,20 +105,36 @@ __global__ void convolve(Weights w, Outputs y, float *history, const Lane *lanes
         b = d;
         d = u;
         if (t + 1 < n) {
-            float *saved = history + (t + 1) * TAP_BANK;
+            int next_bank = t + 1;
+            if constexpr (Rotate) {
+                next_bank = bank + t + 1;
+                if (next_bank >= 6)
+                    next_bank -= 6;
+            }
+            float *saved = history + next_bank * TAP_BANK;
             saved[0] = a;
             saved[CONV] = b;
             saved[2 * CONV] = d;
         }
     }
-    history[0] = a;
-    history[CONV] = b;
-    history[2 * CONV] = d;
+    int out_bank = bank;
+    if constexpr (Rotate) {
+        if (n > 1) {
+            out_bank = bank + n;
+            if (out_bank >= 6)
+                out_bank -= 6;
+        }
+    }
+    float *dst = history + out_bank * TAP_BANK;
+    dst[0] = a;
+    dst[CONV] = b;
+    dst[2 * CONV] = d;
 }
 
-template <int B>
+template <int B, bool Rotate = false>
 inline void launch(int mode, Matrices w, Weights a, const float *x, const int8_t *in,
-                   const float *scales, Outputs y, float *h, const Lane *lanes, int n, int offset) {
+                   const float *scales, Outputs y, float *h, const Lane *lanes, int n, int offset,
+                   const int *state_bank = nullptr) {
     static_assert(B >= 1 && B <= SLOTS && D == 3072);
     assert(mode >= 1 && mode <= 4 && n > 0 && B % n == 0 && (lanes || n == B));
     if (mode == 2) {
@@ -131,15 +154,16 @@ inline void launch(int mode, Matrices w, Weights a, const float *x, const int8_t
     }
     if (mode == 2) {
         auto reference = [&](float *dst, const BF *weight, int channels, int pos) {
-            conv<<<dim3(channels / 256, B / n), 256>>>(
+            conv<Rotate><<<dim3(channels / 256, B / n), 256>>>(
                 dst, h + pos, weight, CONV, n, channels,
-                !lanes && B > 1 ? h + pos + TAP_BANK : nullptr, TAP_BANK, lanes, offset + pos);
+                !lanes && !Rotate && B > 1 ? h + pos + TAP_BANK : nullptr, TAP_BANK, lanes,
+                offset + pos, state_bank);
         };
         reference(y.q, a.q, Q, 0);
         reference(y.k, a.k, K, Q);
         reference(y.v, a.v, V, Q + K);
     } else {
-        convolve<<<dim3(CONV / 256, B / n), 256>>>(a, y, h, lanes, n, offset);
+        convolve<Rotate><<<dim3(CONV / 256, B / n), 256>>>(a, y, h, lanes, n, offset, state_bank);
     }
 }
 } // namespace mixer_decode

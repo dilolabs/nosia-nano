@@ -35,6 +35,7 @@ struct Lane {
     Workspace *workspace;
     int capacity, position, allow_eos;
     int nvfp4;
+    int bank;
 };
 
 __device__ inline float bf(float x) { return __bfloat162float(__float2bfloat16_rn(x)); }
@@ -343,6 +344,12 @@ __global__ void decode_stream_norm(float *__restrict__ streams, const BF *__rest
         sum = warp_sum(sum);
         if (!lane)
             partial[0][warp] = sum;
+        asm volatile("bar.sync 1, 256;");
+        if (tid < 32) {
+            float v0 = warp_sum(tid < 8 ? partial[0][tid] : 0.f);
+            if (!tid)
+                inv_s[0] = rsqrtf(v0 / D + 1.e-5f);
+        }
     } else if constexpr (HasShortcut) {
         if (grp == 1) {
             float rsum = 0.f;
@@ -354,20 +361,12 @@ __global__ void decode_stream_norm(float *__restrict__ streams, const BF *__rest
             rsum = warp_sum(rsum);
             if (!lane)
                 partial[1][warp] = rsum;
-        }
-    }
-    __syncthreads();
-
-    if (t < 32) {
-        float v0 = warp_sum(t < 8 ? partial[0][t] : 0.f);
-        if (!t)
-            inv_s[0] = rsqrtf(v0 / D + 1.e-5f);
-    } else if constexpr (HasShortcut) {
-        if (t < 64) {
-            int l = t - 32;
-            float v1 = warp_sum(l < 8 ? partial[1][l] : 0.f);
-            if (!l)
-                inv_s[1] = rsqrtf(v1 / D + 1.e-5f);
+            asm volatile("bar.sync 2, 256;");
+            if (tid < 32) {
+                float v1 = warp_sum(tid < 8 ? partial[1][tid] : 0.f);
+                if (!tid)
+                    inv_s[1] = rsqrtf(v1 / D + 1.e-5f);
+            }
         }
     }
     __syncthreads();
@@ -396,7 +395,14 @@ __global__ void decode_stream_norm(float *__restrict__ streams, const BF *__rest
             dst_shortcut[row * D + i] = bf(y_loc[k] * rinv * float(route_weight[i]));
     }
     if constexpr (DoQ8) {
-        __syncthreads();
+        if (grp == 0)
+            asm volatile("bar.sync 3, 256;");
+        else if (grp == 1)
+            asm volatile("bar.sync 4, 256;");
+        else if (grp == 2)
+            asm volatile("bar.sync 5, 256;");
+        else
+            asm volatile("bar.sync 6, 256;");
         const int pair = warp >> 1;
 #pragma unroll
         for (int k = 0; k < PerGroup; ++k) {
@@ -527,17 +533,24 @@ inline void launch_decode_stream_norm(int n, float *streams, const BF *w_write, 
     }
 }
 
+template <bool Rotate = false>
 __global__ void conv(float *proj, float *history, const BF *w, int stride, int n = 1, int width = 0,
                      float *snapshots = nullptr, int pitch = 0, const Lane *lanes = nullptr,
-                     int offset = 0) {
+                     int offset = 0, const int *state_bank = nullptr) {
+    int bank = 0;
     if (lanes) {
         int first = blockIdx.y * n;
         history = lanes[first].history + offset;
+        bank = lanes[first].bank;
         proj += first * width;
-        snapshots = n > 1 ? history + pitch : nullptr;
+        if constexpr (!Rotate)
+            snapshots = n > 1 ? history + pitch : nullptr;
+    } else if (state_bank) {
+        bank = *state_bank;
     }
     int c = blockIdx.x * 256 + threadIdx.x;
-    float a = history[c], b = history[stride + c], d = history[2 * stride + c];
+    float *h0 = history + bank * pitch;
+    float a = h0[c], b = h0[stride + c], d = h0[2 * stride + c];
     w += c * 4;
     for (int t = 0; t < n; t++) {
         float u = proj[c + t * width];
@@ -546,16 +559,35 @@ __global__ void conv(float *proj, float *history, const BF *w, int stride, int n
         a = b;
         b = d;
         d = u;
-        if (snapshots && t + 1 < n) {
-            float *saved = snapshots + t * pitch;
-            saved[c] = a;
-            saved[stride + c] = b;
-            saved[2 * stride + c] = d;
+        if (t + 1 < n) {
+            if constexpr (Rotate) {
+                int nb = bank + t + 1;
+                if (nb >= 6)
+                    nb -= 6;
+                float *saved = history + nb * pitch;
+                saved[c] = a;
+                saved[stride + c] = b;
+                saved[2 * stride + c] = d;
+            } else if (snapshots) {
+                float *saved = snapshots + t * pitch;
+                saved[c] = a;
+                saved[stride + c] = b;
+                saved[2 * stride + c] = d;
+            }
         }
     }
-    history[c] = a;
-    history[stride + c] = b;
-    history[2 * stride + c] = d;
+    int out_bank = bank;
+    if constexpr (Rotate) {
+        if (n > 1) {
+            out_bank = bank + n;
+            if (out_bank >= 6)
+                out_bank -= 6;
+        }
+    }
+    float *dst = history + out_bank * pitch;
+    dst[c] = a;
+    dst[stride + c] = b;
+    dst[2 * stride + c] = d;
 }
 
 struct GdpCoefficients {
@@ -708,28 +740,36 @@ __global__ void prompt_recurrent(const GdpInput *__restrict__ packed, const floa
 
 // One vector of 128 recurrent values per warp.
 // Each of the three updates sees the state left by the preceding one.
+template <bool Rotate = false>
 __global__ void recurrent(const float *q, const float *k, const float *v, const float *dt,
                           const float *beta, const BF *a, const BF *bias, float *state, float *out,
                           int n = 1, float *snapshots = nullptr, int pitch = 0,
-                          const Lane *lanes = nullptr, int layer = 0) {
+                          const Lane *lanes = nullptr, int layer = 0,
+                          const int *state_bank = nullptr) {
+    int bank = 0;
     if (lanes) {
         int i = blockIdx.z * n;
         state = lanes[i].state + layer * GDP_SIZE;
-        snapshots = n > 1 ? state + pitch : nullptr;
+        bank = lanes[i].bank;
+        if constexpr (!Rotate)
+            snapshots = n > 1 ? state + pitch : nullptr;
         q += i * Q;
         k += i * K;
         v += i * V;
         dt += i * 24;
         beta += i * 72;
         out += i * 1536;
+    } else if (state_bank) {
+        bank = *state_bank;
     }
     int h = blockIdx.y, j = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32,
         lane = threadIdx.x & 31;
     int row = h * 64 + j;
+    float *s0 = state + bank * pitch;
     float x[4];
 #pragma unroll
     for (int i = 0; i < 4; i++)
-        x[i] = state[row * 128 + lane + 32 * i];
+        x[i] = s0[row * 128 + lane + 32 * i];
 #pragma unroll 1
     for (int token = 0; token < n; token++) {
         float decay = gdp_decay(dt[h] + float(bias[h]), float(a[h]));
@@ -763,10 +803,20 @@ __global__ void recurrent(const float *q, const float *k, const float *v, const 
         float y = warp_sum(dot) * inv * 0.08838834765f;
         if (!lane)
             out[row] = bf(y);
-        if (snapshots && token + 1 < n) {
+        if (token + 1 < n) {
+            if constexpr (Rotate) {
+                int nb = bank + token + 1;
+                if (nb >= 6)
+                    nb -= 6;
+                float *saved = state + nb * pitch;
 #pragma unroll
-            for (int i = 0; i < 4; i++)
-                snapshots[token * pitch + row * 128 + lane + 32 * i] = x[i];
+                for (int i = 0; i < 4; i++)
+                    saved[row * 128 + lane + 32 * i] = x[i];
+            } else if (snapshots) {
+#pragma unroll
+                for (int i = 0; i < 4; i++)
+                    snapshots[token * pitch + row * 128 + lane + 32 * i] = x[i];
+            }
         }
         q += Q;
         k += K;
@@ -775,15 +825,59 @@ __global__ void recurrent(const float *q, const float *k, const float *v, const 
         beta += 72;
         out += 1536;
     }
+    int out_bank = bank;
+    if constexpr (Rotate) {
+        if (n > 1) {
+            out_bank = bank + n;
+            if (out_bank >= 6)
+                out_bank -= 6;
+        }
+    }
+    float *dst = state + out_bank * pitch;
 #pragma unroll
     for (int i = 0; i < 4; i++)
-        state[row * 128 + lane + 32 * i] = x[i];
+        dst[row * 128 + lane + 32 * i] = x[i];
 }
 
 __global__ void gate_norm(float *out, const float *gate, const BF *weight) {
     int i = blockIdx.x * 64 + threadIdx.x;
     float y = out[i] * gate[i] * sigmoid(gate[i]);
     out[i] = bf(y * rsqrtf(reduce(y * y) / 64 + 1.e-5f) * float(weight[i % 1536]));
+}
+
+// Fused gate_norm + quant_q8: each 64-channel head is exactly one Q8 block.
+// Bitwise identical to gate_norm<<<24 * n, 64>>> followed by quant_q8(..., 1536 * n).
+__global__ void gate_norm_q8(const float *__restrict__ mixed, const float *__restrict__ gate,
+                             const BF *__restrict__ weight, int8_t *__restrict__ packed,
+                             float *__restrict__ scales) {
+    int block = blockIdx.x;
+    int t = threadIdx.x;
+    int i = block * 64 + t;
+    float y = mixed[i] * gate[i] * sigmoid(gate[i]);
+    __shared__ float partial[2];
+    float sq = y * y;
+#pragma unroll
+    for (int d = 16; d; d >>= 1)
+        sq += __shfl_xor_sync(0xffffffff, sq, d);
+    if (!(t & 31))
+        partial[t >> 5] = sq;
+    __syncthreads();
+    float sum = partial[0] + partial[1];
+    float out = bf(y * rsqrtf(sum / 64.f + 1.e-5f) * float(weight[i % 1536]));
+
+    __shared__ unsigned wmax[2];
+    unsigned peak = __reduce_max_sync(0xffffffff, __float_as_uint(fabsf(out)));
+    if (!(t & 31))
+        wmax[t >> 5] = peak;
+    __syncthreads();
+    float maximum = __uint_as_float(max(wmax[0], wmax[1]));
+    float scale = maximum / 127.f;
+    if (!t)
+        scales[block] = scale;
+    int8_t q = 0;
+    if (scale != 0.f)
+        q = int8_t(max(-127, min(127, __float2int_rn(out / scale))));
+    packed[i] = q;
 }
 
 // Current position is device-side for CUDA graph replay. The cache uses a
@@ -1480,8 +1574,10 @@ __global__ void pack(uint8_t *w) {
 }
 
 // Each warp follows one lane of the native dot product across 64 output rows.
-__global__ void project(const uint8_t *__restrict__ packed, const uint8_t *__restrict__ scales,
-                        const float *__restrict__ x, const Route *route, float *y) {
+__device__ __forceinline__ void project_impl(const uint8_t *__restrict__ packed,
+                                             const uint8_t *__restrict__ scales,
+                                             const float *__restrict__ x, const Route *route,
+                                             float *y) {
     int slot = blockIdx.y, expert = route[slot / 10].id[slot % 10];
     int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     int tile = expert * tiles + blockIdx.x, row = lane / 8 * 16 + lane % 8;
@@ -1530,6 +1626,19 @@ __global__ void project(const uint8_t *__restrict__ packed, const uint8_t *__res
         if (!(lane % 16))
             y[slot * rows + blockIdx.x * 64 + r] = bf(sum);
     }
+}
+
+// Keep target-only non-templated symbol _ZN9sparse_w27projectE for spark_decode.py.
+__global__ void project(const uint8_t *__restrict__ packed, const uint8_t *__restrict__ scales,
+                        const float *__restrict__ x, const Route *route, float *y) {
+    project_impl(packed, scales, x, route, y);
+}
+
+// Separate symbol for the MTP draft layer W2 so target W2 counters stay untouched.
+__global__ void project_draft(const uint8_t *__restrict__ packed,
+                              const uint8_t *__restrict__ scales, const float *__restrict__ x,
+                              const Route *route, float *y) {
+    project_impl(packed, scales, x, route, y);
 }
 } // namespace sparse_w2
 

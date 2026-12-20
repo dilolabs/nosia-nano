@@ -1100,9 +1100,26 @@ impl Scheduler {
         if !self.tuning.parallel {
             return;
         }
+        let active_grammars = self
+            .slots
+            .iter()
+            .filter(|s| {
+                s.active.as_ref().is_some_and(|a| {
+                    a.last.is_some()
+                        && a.job
+                            .request
+                            .generation
+                            .as_ref()
+                            .is_some_and(|g| g.has_grammar())
+                })
+            })
+            .count();
+        if active_grammars < 2 {
+            return;
+        }
         let max_workers = self.slots.len().saturating_sub(1);
-        let mut slot_ids = Vec::with_capacity(self.slots.len());
-        let mut grammars = Vec::with_capacity(self.slots.len());
+        let mut slot_ids = Vec::with_capacity(active_grammars);
+        let mut grammars = Vec::with_capacity(active_grammars);
         for (i, s) in self.slots.iter_mut().enumerate() {
             if let Some(a) = s.active.as_mut()
                 && a.last.is_some()
@@ -1111,9 +1128,6 @@ impl Scheduler {
                 slot_ids.push(i);
                 grammars.push(g);
             }
-        }
-        if grammars.len() < 2 {
-            return;
         }
         // Reuse persistent CPU workers to avoid per-step thread creation overhead.
         // The GPU stays on this thread.

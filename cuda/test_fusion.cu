@@ -257,4 +257,36 @@ int main() {
             assert(!cudaFree(p));
         puts("Fused matvec_kv and matvec_idx_kw: bitwise exact");
     }
+
+    // Verify fused gate_norm_q8 against gate_norm + quant_q8 across batch sizes.
+    {
+        auto *mixed = allocate<float>(8 * 1536);
+        auto *mixed_ref = allocate<float>(8 * 1536);
+        auto *gate = allocate<float>(8 * 1536);
+        auto *w = allocate<BF>(1536);
+        auto *q_ref = allocate<int8_t>(8 * 1536);
+        auto *q_opt = allocate<int8_t>(8 * 1536);
+        auto *s_ref = allocate<float>(8 * 24);
+        auto *s_opt = allocate<float>(8 * 24);
+        for (int i = 0; i < 8 * 1536; ++i) {
+            unsigned a = (i + 313u) * 2654435761u;
+            unsigned b = (i + 997u) * 2246822519u;
+            mixed[i] = (i % 128 < 64 && i < 128) ? 0.f : float(BF((int(a % 4099) - 2049) / 257.f));
+            gate[i] = float(BF((int(b % 4099) - 2049) / 311.f));
+        }
+        for (int i = 0; i < 1536; ++i)
+            w[i] = BF((i % 73 - 36) * 0.083f);
+        for (int n : {1, 2, 3, 4, 6, 8}) {
+            memcpy(mixed_ref, mixed, size_t(n) * 1536 * sizeof(float));
+            gate_norm<<<24 * n, 64>>>(mixed_ref, gate, w);
+            quant_q8(mixed_ref, q_ref, s_ref, n * 1536, cudaStreamPerThread);
+            gate_norm_q8<<<24 * n, 64>>>(mixed, gate, w, q_opt, s_opt);
+            assert(!cudaDeviceSynchronize());
+            assert(!memcmp(q_ref, q_opt, size_t(n) * 1536));
+            assert(!memcmp(s_ref, s_opt, size_t(n) * 24 * sizeof(float)));
+        }
+        for (void *p : std::vector<void *>{mixed, mixed_ref, gate, w, q_ref, q_opt, s_ref, s_opt})
+            assert(!cudaFree(p));
+        puts("Fused gate_norm_q8: bitwise exact");
+    }
 }

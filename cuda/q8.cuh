@@ -45,7 +45,7 @@ __device__ inline int4 load16(const int8_t *p) {
 
 // One warp streams a row in 512-byte stripes. Each lane reuses its weight
 // vector and scale across inputs, with one independent accumulator per input.
-template <bool Full, int Width, int Batch, bool Gather = false>
+template <bool Full, int Width, int Batch, bool Gather = false, int OutStride = 0>
 __global__ void gemv(const int8_t *__restrict__ w, const BF *__restrict__ peaks,
                      const int8_t *__restrict__ x, const float *__restrict__ xs,
                      float *__restrict__ out, int rows, int cols, const uint32_t *ids = nullptr) {
@@ -86,10 +86,11 @@ __global__ void gemv(const int8_t *__restrict__ w, const BF *__restrict__ peaks,
 #pragma unroll
     for (int k = 0; k < Batch; k++)
         acc[k] = warp_sum(acc[k]);
+    constexpr int stride = OutStride;
     if (!lane) {
 #pragma unroll
         for (int k = 0; k < Batch; k++)
-            out[k * rows + row] = Full ? acc[k] : bf(acc[k]);
+            out[k * (stride ? stride : rows) + row] = Full ? acc[k] : bf(acc[k]);
     }
 }
 
@@ -106,7 +107,7 @@ inline void quant_q8(const float *x, int8_t *packed, float *scales, int n, cudaS
 }
 
 // Packed batch strides: cols bytes in x, cols / 64 scales in xs, rows floats in out.
-template <bool Full = false, int Batch = 1>
+template <bool Full = false, int Batch = 1, int OutStride = 0>
 inline void gemv_q8(const int8_t *w, const BF *peaks, const int8_t *x, const float *xs, float *out,
                     int rows, int cols, cudaStream_t stream) {
     static_assert(Batch >= 1 && Batch <= 8);
@@ -114,16 +115,24 @@ inline void gemv_q8(const int8_t *w, const BF *peaks, const int8_t *x, const flo
     int threads = rows < 512 ? 32 : rows >= 8192 ? 256 : 128;
     int grid = rows * 32 / threads;
     if (cols == 3072)
-        q8::gemv<Full, 3072, Batch><<<grid, threads, 0, stream>>>(w, peaks, x, xs, out, rows, cols);
+        q8::gemv<Full, 3072, Batch, false, OutStride>
+            <<<grid, threads, 0, stream>>>(w, peaks, x, xs, out, rows, cols);
     else if (cols == 1536)
-        q8::gemv<Full, 1536, Batch><<<grid, threads, 0, stream>>>(w, peaks, x, xs, out, rows, cols);
+        q8::gemv<Full, 1536, Batch, false, OutStride>
+            <<<grid, threads, 0, stream>>>(w, peaks, x, xs, out, rows, cols);
     else if (cols == 4096)
-        q8::gemv<Full, 4096, Batch><<<grid, threads, 0, stream>>>(w, peaks, x, xs, out, rows, cols);
+        q8::gemv<Full, 4096, Batch, false, OutStride>
+            <<<grid, threads, 0, stream>>>(w, peaks, x, xs, out, rows, cols);
+    else if (cols == 6144 && Batch != 2)
+        q8::gemv<Full, 6144, Batch, false, OutStride>
+            <<<grid, threads, 0, stream>>>(w, peaks, x, xs, out, rows, cols);
     else if (cols == 12288)
-        q8::gemv<Full, 12288, Batch>
+        q8::gemv<Full, 12288, Batch, false, OutStride>
             <<<grid, threads, 0, stream>>>(w, peaks, x, xs, out, rows, cols);
     else if (cols == 768)
-        q8::gemv<Full, 768, Batch><<<grid, threads, 0, stream>>>(w, peaks, x, xs, out, rows, cols);
+        q8::gemv<Full, 768, Batch, false, OutStride>
+            <<<grid, threads, 0, stream>>>(w, peaks, x, xs, out, rows, cols);
     else // Other multiples of 64
-        q8::gemv<Full, 0, Batch><<<grid, threads, 0, stream>>>(w, peaks, x, xs, out, rows, cols);
+        q8::gemv<Full, 0, Batch, false, OutStride>
+            <<<grid, threads, 0, stream>>>(w, peaks, x, xs, out, rows, cols);
 }

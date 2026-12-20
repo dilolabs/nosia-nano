@@ -271,6 +271,10 @@ impl Generation {
         self.grammar.is_some() && self.history.is_none() && self.options.top_n < 0
     }
 
+    pub fn has_grammar(&self) -> bool {
+        self.grammar.is_some()
+    }
+
     pub fn grammar_mut(&mut self) -> Option<&mut Grammar> {
         self.grammar.as_mut()
     }

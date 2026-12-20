@@ -80,6 +80,11 @@ __global__ void add_candidates(DraftList *list, const uint32_t *ids, int n, int 
         list->remember(ids[i], position + i);
 }
 
+__global__ void add_candidate_device(DraftList *list, const uint32_t *id, const int *position) {
+    if (!threadIdx.x)
+        list->remember(*id, *position);
+}
+
 // Normalize only over the distinct candidate IDs. Duplicate entries in
 // the gathered prefix are padded with ID zero, already in the common set.
 __global__ void confidence(const float *logits, DraftList *list, const int *invalid = nullptr) {
@@ -127,7 +132,8 @@ __global__ void join_draft(const BF *table, const uint32_t *ids, const float *hi
 
 __global__ void add_residual(float *x, const float *update, const float *extra = nullptr) {
     int i = blockIdx.x * 256 + threadIdx.x;
-    x[i] = bf(x[i] + (extra ? bf(update[i] + extra[i]) : update[i]));
+    int off = blockIdx.y * D;
+    x[off + i] = bf(x[off + i] + (extra ? bf(update[off + i] + extra[off + i]) : update[off + i]));
 }
 
 // The first row always consumes the real input. A mismatch emits the
