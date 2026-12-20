@@ -1,6 +1,31 @@
 # Nosia Nano releases
 
 ## 9.0.0 — 270K and 512K candidate
+- Validate resumable non-window-aligned prompt-end checkpoints in the CUDA
+  engine. `nc_part` accepts an unaligned resume only with `resume=1`, an
+  existing saved bank at the offset, ready or cloned session state,
+  `offset <= seq.exact` for an unaligned offset and matching saved prefix
+  IDs; score prefills and image patches stay rejected. `nc_clone_prefix`
+  accepts unaligned lengths only from an existing source bank at or below
+  `seq.exact` with paged NVFP4 coverage, and clears destination checkpoint
+  state on any validation, allocation or copy failure, mirroring the
+  llama.cpp `state_read` failure clearing at `56e2e3`
+  (`src/llama-kv-cache.cpp:2535-2536`,
+  `src/llama-memory-recurrent.cpp:955-956`). Checkpoint planning
+  keeps source banks and the new prompt end only, never shifted-grid
+  intermediates, and exact replay is not re-saved. Audited the saved state
+  as the reference K contract: `state[GDP_BANK]`, `history[TAP_BANK]`,
+  `last[D]` and `logits[VOCAB]` only at the exact prompt end
+  (`ds4_ds41_kvreuse.inc:174-356`); K/V and DSA rows stay in the session or
+  paged mapping, DSA selection rows are recomputed per block, and the MTP
+  pair is rebuilt on resume. Added model-free CUDA tests for the 883->886
+  plan, NVFP4 row copies across a 131072-row VMM tile boundary, reserve
+  grow/trim around an unaligned start, saved-bank byte lengths, unaligned
+  exact replay and failure paths, an ignored full-model token/logit parity
+  test, and a host planner unit test. Documented the FP chunk-boundary caveat.
+  The scheduler still fails closed to cold on non-window-aligned prompt-end
+  continuations until the admission phase enables them.
+
 - Classify each admitted request's prefix reuse decision at admission as
   `cold`, `exact`, `partial` or `fork`, and each cold miss as
   `no-checkpoint`, `salt-or-client-mismatch`, `image-uncacheable`,

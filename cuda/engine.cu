@@ -98,6 +98,13 @@ struct Snapshot {
     float state[GDP_BANK], history[TAP_BANK], last[D];
     float logits[VOCAB];
 };
+// A checkpoint bank at an exact prompt end saves the mutable recurrent state
+// (state[GDP_BANK]), the three raw convolution taps (history[TAP_BANK]), the
+// normalized last row (last[D]) and the prompt-end logits[VOCAB], matching the
+// reference K spans (ds4_ds41_kvreuse.inc:174-356). K/V and DSA rows stay in
+// the session cache or paged NVFP4 mapping; DSA selection is recomputed per
+// block and the MTP draft pair is rebuilt on resume. Score prefills and image
+// patches stay fail-closed on resume.
 // Bank zero is for an unaligned exact prompt. The other banks hold up to
 // four intermediate checkpoints and the last complete window.
 constexpr int SNAPSHOTS = 6;
@@ -1791,17 +1798,35 @@ static int replacement_bank(const size_t *lengths, size_t end) {
 
 // This host-only planner is also used by the scheduler's model-free tests.
 // Retain actual banks from the verified prefix; never invent snapshots for
-// windows skipped by a previous prefill or a resume.
+// windows skipped by a previous prefill or a resume. An unaligned start is a
+// resume from an existing prompt-end bank: the shifted suffix block grid is a
+// named FP-level difference (same class as changing chunk width), so no
+// shifted-grid intermediate banks are invented; only source banks and the
+// new prompt end are kept.
 static bool plan_checkpoints(size_t *lengths, size_t count, size_t start, size_t n, int banks,
                              bool tail = false) {
-    if (count != SNAPSHOTS || !n || start > n || n > INT32_MAX ||
-        (start != n && start % WINDOW))
+    if (count != SNAPSHOTS || !n || start > n || n > INT32_MAX)
+        return false;
+    const bool shifted = start % WINDOW;
+    if (start != n && shifted &&
+        std::none_of(lengths, lengths + count, [start](size_t at) { return at == start; }))
         return false;
     for (int i = 0; i < SNAPSHOTS; ++i)
         if (lengths[i] > start)
             lengths[i] = 0;
     lengths[0] = n % WINDOW ? n : 0;
     size_t aligned = n / WINDOW * WINDOW;
+    if (shifted) {
+        if (banks == 2) {
+            if (!(n % WINDOW))
+                lengths[1] = n;
+            std::fill_n(lengths + 2, SNAPSHOTS - 2, 0);
+            return true;
+        }
+        if (!lengths[0])
+            lengths[replacement_bank(lengths, n)] = n;
+        return true;
+    }
     if (banks == 2) {
         lengths[1] = aligned;
         std::fill_n(lengths + 2, SNAPSHOTS - 2, 0);
@@ -1860,22 +1885,36 @@ __global__ void copy_prefix_rows(uint4 *dst, const uint4 *src, size_t length, si
 
 // Called only after the scheduler has checked the salt and prompt IDs. Never
 // copy mutable decode state or the MTP pair that depends on the next token.
+// An unaligned length is accepted only for an actual source bank at or below
+// seq.exact whose rows are covered by the paged mapping; both K/V and DSA row
+// copies and every saved-bank copy must succeed, and any failure leaves no
+// shareable destination state. This mirrors the reference restore's
+// fail-closed state (ds4_ds41_kvreuse.inc:326-356; llama.cpp 56e2e3
+// src/llama-kv-cache.cpp:2535-2536 state_clear on failed restore and
+// src/llama-memory-recurrent.cpp:955-956).
 extern "C" const char *nc_clone_prefix(Engine *e, size_t from, size_t to, size_t length, size_t n,
                                        float *ms = nullptr) {
-    if (from >= e->session_limit || to >= e->session_limit || from == to || !length || length > n || n >= CONTEXT ||
-        (length != n && length % WINDOW))
+    if (from >= e->session_limit || to >= e->session_limit || from == to || !length ||
+        length > n || n >= CONTEXT)
         return "invalid prefix copy";
     auto &src = e->sessions[from];
     auto &dst = e->sessions[to];
-    if (!src.ready || src.bank(length) < 0 || length > size_t(src.exact) || src.banks != dst.banks)
+    auto reset_dst = [&] {
+        dst.ready = false;
+        dst.cloned = 0;
+        dst.pos = -1;
+        dst.exact = 0;
+        dst.prompt_length = 0;
+        std::fill_n(dst.lengths, SNAPSHOTS, 0);
+    };
+    reset_dst();
+    if (!src.ready || !src.ids || src.bank(length) < 0 || length > size_t(src.exact) ||
+        src.banks != dst.banks)
         return "unavailable source checkpoint";
 #ifdef NANO_PAGED_CONTEXT
     if (!src.pages.covers(int(length)))
         return "unmapped source checkpoint";
 #endif
-    dst.ready = false;
-    dst.cloned = 0;
-    dst.pos = -1;
 #ifdef NANO_PAGED_CONTEXT
     if (auto *err = reserve(dst, int(length), 0))
 #else
@@ -1892,9 +1931,18 @@ extern "C" const char *nc_clone_prefix(Engine *e, size_t from, size_t to, size_t
         }
     } t;
     if (ms) {
-        TRY(cudaEventCreate(&t.start));
-        TRY(cudaEventCreate(&t.end));
-        TRY(cudaEventRecord(t.start, cudaStreamPerThread));
+        if (auto rc = cudaEventCreate(&t.start)) {
+            reset_dst();
+            return cudaGetErrorString(rc);
+        }
+        if (auto rc = cudaEventCreate(&t.end)) {
+            reset_dst();
+            return cudaGetErrorString(rc);
+        }
+        if (auto rc = cudaEventRecord(t.start, cudaStreamPerThread)) {
+            reset_dst();
+            return cudaGetErrorString(rc);
+        }
     }
     auto copy = [&](BF *out, const BF *in, size_t cols) -> cudaError_t {
 #ifdef NANO_PAGED_CONTEXT
@@ -1929,21 +1977,39 @@ extern "C" const char *nc_clone_prefix(Engine *e, size_t from, size_t to, size_t
                                 cudaStreamPerThread);
 #endif
     };
-    TRY(copy(dst.data, src.data, 512));
-    TRY(copy(dst.keys(), src.keys(), 128));
+    if (auto rc = copy(dst.data, src.data, 512)) {
+        reset_dst();
+        return cudaGetErrorString(rc);
+    }
+    if (auto rc = copy(dst.keys(), src.keys(), 128)) {
+        reset_dst();
+        return cudaGetErrorString(rc);
+    }
     for (int i = 0; i < src.banks; ++i) {
         size_t at = src.lengths[i];
         dst.lengths[i] = at <= length ? at : 0;
         if (dst.lengths[i]) {
             size_t bytes = at == size_t(src.exact) ? sizeof(Snapshot) : offsetof(Snapshot, logits);
-            TRY(cudaMemcpyAsync(dst.saved + i, src.saved + i, bytes, cudaMemcpyDeviceToDevice,
-                                cudaStreamPerThread));
+            if (auto rc = cudaMemcpyAsync(dst.saved + i, src.saved + i, bytes,
+                                          cudaMemcpyDeviceToDevice, cudaStreamPerThread)) {
+                reset_dst();
+                return cudaGetErrorString(rc);
+            }
         }
     }
     if (ms) {
-        TRY(cudaEventRecord(t.end, cudaStreamPerThread));
-        TRY(cudaEventSynchronize(t.end));
-        TRY(cudaEventElapsedTime(ms, t.start, t.end));
+        if (auto rc = cudaEventRecord(t.end, cudaStreamPerThread)) {
+            reset_dst();
+            return cudaGetErrorString(rc);
+        }
+        if (auto rc = cudaEventSynchronize(t.end)) {
+            reset_dst();
+            return cudaGetErrorString(rc);
+        }
+        if (auto rc = cudaEventElapsedTime(ms, t.start, t.end)) {
+            reset_dst();
+            return cudaGetErrorString(rc);
+        }
     }
     std::copy_n(src.ids.get(), length, dst.ids.get());
     dst.exact = length == size_t(src.exact) ? src.exact : 0;
@@ -2085,9 +2151,12 @@ extern "C" const char *nc_part(Engine *e, size_t slot, const uint32_t *ids, size
                                 size_t stop, const uint32_t *positions = nullptr,
                                 const uint16_t *visual = nullptr, size_t patches = 0) {
     if (slot >= e->session_limit || !n || n >= CONTEXT || minimum > CONTEXT - n || offset > n ||
-        (offset != n && offset % WINDOW) || (resume && (!offset || scores)))
+        (resume && (!offset || scores)))
         return "invalid prefix segment";
     auto &seq = e->sessions[slot];
+    // A non-window-aligned offset is accepted only as a resume from a saved
+    // prompt-end bank (checked below) or as a later block of that same
+    // resumed prefill (checked by the continuation guard below).
     if (stop > n || !valid_prefill_end(int(offset), int(n), int(stop), scores != nullptr))
         return "invalid prefix boundary";
     int start = int(offset), end = int(stop);
@@ -2123,11 +2192,13 @@ extern "C" const char *nc_part(Engine *e, size_t slot, const uint32_t *ids, size
         if (auto *err = nc_vision::check(cudaMemcpy(images, map, lookup, cudaMemcpyHostToDevice)))
             return err;
     }
+    const bool unaligned = start % WINDOW;
     if (resume) {
-        if ((!seq.ready && seq.cloned != start) || seq.bank(offset) < 0 ||
+        if ((!seq.ready && seq.cloned != start) || !seq.ids || seq.bank(offset) < 0 ||
+            (unaligned && start > seq.exact) ||
             std::memcmp(seq.ids.get(), ids, offset * sizeof(*ids)))
             return "unavailable prefix checkpoint";
-    } else if (start && (seq.ready || seq.pos != start || start == end ||
+    } else if (start && (seq.ready || !seq.ids || seq.pos != start || start == end ||
                          seq.prompt_length != int(n) ||
                          std::memcmp(seq.ids.get(), ids, n * sizeof(*ids)))) {
         return "invalid prefix continuation";

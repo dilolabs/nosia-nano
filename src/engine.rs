@@ -850,6 +850,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn unaligned_prefix_plans_require_and_retain_saved_banks() {
+        let mut saved = Checkpoints::default();
+        plan_checkpoints(&mut saved, 0, 5000);
+        assert_eq!(saved, [5000, 2048, 4096, 0, 0, 0]);
+        plan_checkpoints(&mut saved, 5000, 5003);
+        assert_eq!(saved, [5003, 2048, 4096, 0, 0, 0]);
+
+        let mut short = Checkpoints::default();
+        plan_checkpoints(&mut short, 0, 883);
+        assert_eq!(short, [883, 0, 0, 0, 0, 0]);
+        plan_checkpoints(&mut short, 883, 886);
+        assert_eq!(short, [886, 0, 0, 0, 0, 0]);
+
+        // A shifted suffix never invents aligned or shifted-grid intermediates.
+        let mut long = Checkpoints::default();
+        plan_checkpoints(&mut long, 0, 883);
+        plan_checkpoints(&mut long, 883, 4000);
+        assert_eq!(long, [4000, 0, 0, 0, 0, 0]);
+        let mut aligned_end = Checkpoints::default();
+        plan_checkpoints(&mut aligned_end, 0, 883);
+        plan_checkpoints(&mut aligned_end, 883, 4096);
+        assert_eq!(aligned_end, [0, 4096, 0, 0, 0, 0]);
+
+        // Aligned planning is unchanged and an unaligned resume needs a real
+        // saved bank at its start.
+        let mut aligned = Checkpoints::default();
+        plan_checkpoints(&mut aligned, 0, 4096);
+        assert_eq!(aligned, [0, 2048, 4096, 0, 0, 0]);
+        let mut rejected = Checkpoints::default();
+        assert!(!unsafe {
+            nc_plan_checkpoints(rejected.as_mut_ptr(), rejected.len(), 883, 886, false)
+        });
+    }
+
+    #[test]
     fn fp4_teacher_keeps_the_same_prompt_precision() {
         let mode: Mode = serde_json::from_str("\"fp4\"").unwrap();
         assert_eq!(mode.depth(), VERIFY - 1);

@@ -325,6 +325,326 @@ static void test_nvfp4_cache() {
 #endif
 }
 
+static void check_nvfp4_copy_rows(Session &dst, size_t kept, size_t length) {
+    auto *kv = reinterpret_cast<uint8_t *>(dst.data);
+    auto *keys = reinterpret_cast<uint8_t *>(dst.keys());
+    for (int layer = 0; layer < 9; ++layer) {
+        size_t copy = kept - (layer == 8); // the last draft pair depends on the next token
+        size_t kv_off = size_t(layer) * dst.capacity * ::nvfp4::KV_ROW_BYTES;
+        size_t key_off = size_t(layer) * dst.capacity * ::nvfp4::KEY_STRIDE;
+        check_byte(kv + kv_off, 1 + layer);
+        check_byte(kv + kv_off + (copy - 1) * ::nvfp4::KV_ROW_BYTES +
+                       ::nvfp4::KV_ROW_BYTES - 1,
+                   1 + layer);
+        check_byte(kv + kv_off + copy * ::nvfp4::KV_ROW_BYTES, 22);
+        check_byte(keys + key_off, 11 + layer);
+        check_byte(keys + key_off + (copy - 1) * ::nvfp4::KEY_STRIDE + ::nvfp4::KEY_STRIDE - 1,
+                   11 + layer);
+        check_byte(keys + key_off + copy * ::nvfp4::KEY_STRIDE, 22);
+    }
+    (void)length;
+}
+
+static void fill_unaligned_cache(Session &s, size_t length, uint8_t kv_tag, uint8_t key_tag,
+                                 int add) {
+    auto *kv = reinterpret_cast<uint8_t *>(s.data);
+    auto *keys = reinterpret_cast<uint8_t *>(s.keys());
+    for (int layer = 0; layer < 9; ++layer) {
+        assert(!cudaMemset(kv + size_t(layer) * s.capacity * ::nvfp4::KV_ROW_BYTES,
+                           uint8_t(kv_tag + add * layer),
+                           (length + 1) * ::nvfp4::KV_ROW_BYTES));
+        assert(!cudaMemset(keys + size_t(layer) * s.capacity * ::nvfp4::KEY_STRIDE,
+                           uint8_t(key_tag + add * layer),
+                           (length + 1) * ::nvfp4::KEY_STRIDE));
+    }
+}
+
+// Model-free unaligned prompt-end checkpoint contract: planning, NVFP4 clone
+// row copies, snapshot byte lengths, unaligned exact replay and fail-closed
+// guards. The full-model next-token/logit parity test lives in src/gpu_tests.rs.
+static void test_unaligned_checkpoints() {
+    constexpr size_t length = 883, extended = length + 3;
+    size_t plan[SNAPSHOTS]{};
+    assert(!plan_checkpoints(plan, SNAPSHOTS, length, extended, SNAPSHOTS));
+    assert(plan_checkpoints(plan, SNAPSHOTS, 0, length, SNAPSHOTS));
+    assert(plan[0] == length);
+    for (int i = 1; i < SNAPSHOTS; ++i)
+        assert(!plan[i]);
+    assert(plan_checkpoints(plan, SNAPSHOTS, length, extended, SNAPSHOTS));
+    assert(plan[0] == extended);
+    for (int i = 1; i < SNAPSHOTS; ++i)
+        assert(!plan[i]);
+
+    // A shifted long suffix retains no invented shifted-grid intermediates.
+    size_t shifted[SNAPSHOTS]{};
+    assert(plan_checkpoints(shifted, SNAPSHOTS, 0, length, SNAPSHOTS));
+    assert(plan_checkpoints(shifted, SNAPSHOTS, length, 4096, SNAPSHOTS));
+    assert(shifted[0] == 0 && shifted[1] == 4096);
+    for (int i = 2; i < SNAPSHOTS; ++i)
+        assert(!shifted[i]);
+
+    // Two-bank policy keeps the original aligned window and prompt end.
+    size_t two[SNAPSHOTS]{};
+    assert(plan_checkpoints(two, SNAPSHOTS, 0, 5000, 2));
+    assert(two[0] == 5000 && two[1] == 4096);
+    for (int i = 2; i < SNAPSHOTS; ++i)
+        assert(!two[i]);
+    assert(plan_checkpoints(two, SNAPSHOTS, 5000, 5003, 2));
+    assert(two[0] == 5003 && two[1] == 4096);
+    for (int i = 2; i < SNAPSHOTS; ++i)
+        assert(!two[i]);
+
+    auto *e = new Engine;
+    e->nvfp4 = true;
+    Session &src = e->sessions[0], &dst = e->sessions[1];
+#ifdef NANO_PAGED_CONTEXT
+    assert(!cudaSetDevice(0));
+    assert(!cudaFree(nullptr));
+    for (auto *s : {&src, &dst}) {
+        assert(!init_pages(*s, true));
+        assert(!reserve(*s, extended, 0));
+    }
+    assert(src.pages.mapped() == src.pages.tile());
+#else
+    for (auto *s : {&src, &dst}) {
+        s->nvfp4 = true;
+        s->capacity = 4096;
+        assert(!cudaMalloc(&s->data, cache_bytes(s->capacity, true)));
+        assert(!reserve(*s, extended, 0));
+    }
+#endif
+    std::vector<uint32_t> ids(extended);
+    for (size_t i = 0; i < ids.size(); ++i)
+        ids[i] = uint32_t((i * 17 + 3) % VOCAB);
+    std::memset(src.lengths, 0, sizeof(src.lengths));
+    assert(plan_checkpoints(src.lengths, SNAPSHOTS, 0, length, SNAPSHOTS));
+    size_t source_plan[SNAPSHOTS];
+    std::copy_n(src.lengths, SNAPSHOTS, source_plan);
+    for (int i = 0; i < SNAPSHOTS; ++i)
+        assert(!cudaMemset(src.saved + i, 1 + i, sizeof(Snapshot)));
+    assert(!cudaMemset(dst.saved, 0xee, sizeof(Snapshot) * SNAPSHOTS));
+    assert(!cudaMemset(src.ws, 33, sizeof(Workspace)));
+    assert(!cudaMemset(dst.ws, 9, sizeof(Workspace)));
+    std::copy_n(ids.data(), length, src.ids.get());
+    src.exact = int(length);
+    src.prompt_length = int(length);
+    src.pos = int(length);
+    src.ready = true;
+    fill_unaligned_cache(src, length, 1, 11, 1);
+    fill_unaligned_cache(dst, length, 22, 22, 0);
+
+    float ms = -1;
+    assert(!nc_clone_prefix(e, 0, 1, length, extended, &ms));
+    assert(ms >= 0);
+    assert(!dst.ready && dst.cloned == int(length) && dst.exact == int(length));
+    assert(std::memcmp(dst.lengths, source_plan, sizeof(source_plan)) == 0);
+    assert(src.ready && src.pos == int(length) && src.exact == int(length));
+    check_byte(src.ws->recurrent_state, 33);
+    check_byte(src.saved, 1);
+    check_byte(reinterpret_cast<uint8_t *>(dst.saved) + sizeof(Snapshot) - 1, 1);
+    assert(!cudaDeviceSynchronize());
+    check_nvfp4_copy_rows(dst, length, extended);
+
+    // The unaligned prompt-end bank restores all saved fields at seq.exact.
+    assert(!snapshot(dst, int(length), true, true));
+    assert(!cudaDeviceSynchronize());
+    check_byte(dst.ws->recurrent_state, 1);
+    check_byte(reinterpret_cast<uint8_t *>(dst.ws->recurrent_state + GDP_BANK) - 1, 1);
+    check_byte(dst.ws->history, 1);
+    check_byte(reinterpret_cast<uint8_t *>(dst.ws->history + TAP_BANK) - 1, 1);
+    check_byte(dst.ws->last, 1);
+    check_byte(reinterpret_cast<uint8_t *>(dst.ws->last + D) - 1, 1);
+    check_byte(dst.ws->logits, 1);
+    check_byte(reinterpret_cast<uint8_t *>(dst.ws->logits + VOCAB) - 1, 1);
+    check_byte(src.ws->recurrent_state, 33);
+
+    // Unaligned exact replay restores the logits row and does not re-save.
+    int out = -1;
+    assert(!nc_part(e, 1, ids.data(), length, 0, length, 1, nullptr, &out, 0, 0, VOCAB, 1,
+                    length));
+    assert(out == 0 && dst.ready && dst.pos == int(length) && dst.exact == int(length));
+    assert(std::memcmp(dst.lengths, source_plan, sizeof(source_plan)) == 0);
+    check_byte(dst.saved, 1);
+    check_byte(reinterpret_cast<uint8_t *>(dst.saved) + sizeof(Snapshot) - 1, 1);
+
+    // Failure paths stay cold: wrong prefix IDs, missing bank, scores and
+    // image patches never restore a checkpoint or publish a clone.
+    assert(!nc_clone_prefix(e, 0, 1, length, extended));
+    assert(!dst.ready && dst.cloned == int(length));
+    std::vector<uint32_t> bad(ids.begin(), ids.begin() + length);
+    bad[17] ^= 1;
+    auto *error = nc_part(e, 1, bad.data(), length, 0, length, 1, nullptr, &out, 0, 0, VOCAB, 1,
+                          length);
+    assert(error && !std::strcmp(error, "unavailable prefix checkpoint"));
+    dst.lengths[0] = 0;
+    error = nc_part(e, 1, ids.data(), length, 0, length, 1, nullptr, &out, 0, 0, VOCAB, 1,
+                    length);
+    assert(error && !std::strcmp(error, "unavailable prefix checkpoint"));
+    dst.lengths[0] = length;
+    float scores[1] = {0};
+    error = nc_part(e, 1, ids.data(), length, 0, length, 1, scores, &out, 0, 0, VOCAB, 1,
+                    length);
+    assert(error && !std::strcmp(error, "invalid prefix segment"));
+    uint32_t position = 0;
+    uint16_t visual = 0;
+    error = nc_part(e, 1, ids.data(), extended, 0, length, 1, nullptr, &out, 0, 0, VOCAB, 1,
+                    extended, &position, &visual, 1);
+    assert(error && !std::strcmp(error, "invalid image block"));
+    error = nc_part(e, 1, ids.data(), extended, 0, length, 0, nullptr, &out, 0, 0, VOCAB, 1,
+                    extended);
+    assert(error && !std::strcmp(error, "invalid prefix continuation"));
+
+    // Clone validation and copy failures clear the destination state.
+    src.lengths[0] = 0;
+    error = nc_clone_prefix(e, 0, 1, length, extended);
+    assert(error && !std::strcmp(error, "unavailable source checkpoint"));
+    assert(!dst.ready && dst.cloned == 0 && dst.exact == 0);
+    for (int i = 0; i < SNAPSHOTS; ++i)
+        assert(!dst.lengths[i]);
+    src.lengths[0] = length;
+    src.exact = int(length - 1);
+    error = nc_clone_prefix(e, 0, 1, length, extended);
+    assert(error && !std::strcmp(error, "unavailable source checkpoint"));
+    assert(!dst.ready && dst.cloned == 0);
+    src.exact = int(length);
+    assert(!nc_clone_prefix(e, 0, 1, length, extended));
+    assert(dst.cloned == int(length));
+
+#ifdef NANO_PAGE_TEST
+    assert(!dst.pages.trim(0));
+    dst.pages.fail_create_at = 0;
+    error = nc_clone_prefix(e, 0, 1, length, extended);
+    assert(error);
+    assert(!dst.ready && dst.cloned == 0 && dst.exact == 0 && dst.pages.mapped() == 0);
+    for (int i = 0; i < SNAPSHOTS; ++i)
+        assert(!dst.lengths[i]);
+    assert(!nc_clone_prefix(e, 0, 1, length, extended));
+    assert(dst.cloned == int(length));
+#endif
+#ifdef NANO_PAGED_CONTEXT
+    assert(!src.pages.trim(0));
+    error = nc_clone_prefix(e, 0, 1, length, extended);
+    assert(error && !std::strcmp(error, "unmapped source checkpoint"));
+    assert(!dst.ready && dst.cloned == 0);
+#endif
+    nc_close(e);
+#ifdef NANO_PAGED_CONTEXT
+    assert(nc_paged_bytes() == 0);
+#endif
+    puts("Unaligned prompt-end plan, clone, exact replay and failures passed");
+}
+
+#ifdef NANO_PAGED_CONTEXT
+// Unaligned NVFP4 row copies and reserve grow/trim across a VMM tile boundary.
+static void test_unaligned_tile_checkpoints() {
+    assert(!cudaSetDevice(0));
+    assert(!cudaFree(nullptr));
+    auto *e = new Engine;
+    e->nvfp4 = true;
+    Session &src = e->sessions[0], &dst = e->sessions[1];
+    assert(!init_pages(src, true));
+    assert(!init_pages(dst, true));
+    const size_t tile = src.pages.tile();
+    assert(tile > WINDOW && CONTEXT % tile == 0);
+    const size_t length = tile + 3, extended = length + 3;
+    assert(length < size_t(CONTEXT) && extended < size_t(CONTEXT));
+    assert(!reserve(src, 883, 0));
+    assert(src.pages.mapped() == tile);
+    auto *src_kv = reinterpret_cast<uint8_t *>(src.data);
+    auto *src_keys = reinterpret_cast<uint8_t *>(src.keys());
+    assert(!cudaMemset(src_kv, 0x55, 16));
+    assert(!cudaMemset(src_keys, 0x66, 16));
+    assert(!reserve(src, length, 0));
+    assert(src.pages.mapped() == 2 * tile);
+    check_byte(src_kv, 0x55);
+    check_byte(src_keys, 0x66);
+    assert(!reserve(src, 883, 0));
+    assert(src.pages.mapped() == tile);
+    check_byte(src_kv, 0x55);
+    check_byte(src_keys, 0x66);
+    assert(!reserve(src, length, 0));
+    assert(src.pages.mapped() == 2 * tile);
+    assert(!reserve(dst, length, 0));
+    assert(dst.pages.mapped() == 2 * tile);
+
+    std::vector<uint32_t> ids(extended);
+    for (size_t i = 0; i < ids.size(); ++i)
+        ids[i] = uint32_t((i * 19 + 5) % VOCAB);
+    std::memset(src.lengths, 0, sizeof(src.lengths));
+    assert(plan_checkpoints(src.lengths, SNAPSHOTS, 0, length, SNAPSHOTS));
+    assert(src.lengths[0] == length);
+    assert(src.lengths[SNAPSHOTS - 1] == tile);
+    bool partial_bank = false;
+    for (int i = 0; i < SNAPSHOTS; ++i)
+        if (src.lengths[i] && src.lengths[i] < length)
+            partial_bank = true;
+    assert(partial_bank);
+    size_t source_plan[SNAPSHOTS];
+    std::copy_n(src.lengths, SNAPSHOTS, source_plan);
+    for (int i = 0; i < SNAPSHOTS; ++i)
+        assert(!cudaMemset(src.saved + i, 1 + i, sizeof(Snapshot)));
+    assert(!cudaMemset(dst.saved, 0xee, sizeof(Snapshot) * SNAPSHOTS));
+    assert(!cudaMemset(src.ws, 33, sizeof(Workspace)));
+    assert(!cudaMemset(dst.ws, 9, sizeof(Workspace)));
+    std::copy_n(ids.data(), length, src.ids.get());
+    src.exact = int(length);
+    src.prompt_length = int(length);
+    src.pos = int(length);
+    src.ready = true;
+    fill_unaligned_cache(src, length, 1, 11, 1);
+    fill_unaligned_cache(dst, length, 22, 22, 0);
+
+    float ms = -1;
+    assert(!nc_clone_prefix(e, 0, 1, length, extended, &ms));
+    assert(ms >= 0 && !dst.ready && dst.cloned == int(length) && dst.exact == int(length));
+    assert(std::memcmp(dst.lengths, source_plan, sizeof(source_plan)) == 0);
+    assert(src.pages.mapped() == 2 * tile && dst.pages.mapped() == 2 * tile);
+    assert(!cudaDeviceSynchronize());
+    for (int i = 0; i < SNAPSHOTS; ++i) {
+        size_t at = src.lengths[i];
+        if (!at)
+            continue;
+        auto *saved = reinterpret_cast<uint8_t *>(dst.saved + i);
+        check_byte(saved, 1 + i);
+        if (at == length)
+            check_byte(saved + sizeof(Snapshot) - 1, 1 + i);
+        else {
+            check_byte(saved + offsetof(Snapshot, logits), 0xee);
+            check_byte(saved + sizeof(Snapshot) - 1, 0xee);
+        }
+    }
+    for (int layer = 0; layer < 9; ++layer) {
+        size_t copy = length - (layer == 8);
+        auto *kv = reinterpret_cast<uint8_t *>(dst.data) +
+                   size_t(layer) * dst.capacity * ::nvfp4::KV_ROW_BYTES;
+        auto *keys = reinterpret_cast<uint8_t *>(dst.keys()) +
+                     size_t(layer) * dst.capacity * ::nvfp4::KEY_STRIDE;
+        check_byte(kv, 1 + layer);
+        check_byte(kv + (tile - 1) * ::nvfp4::KV_ROW_BYTES + ::nvfp4::KV_ROW_BYTES - 1,
+                   1 + layer);
+        check_byte(kv + tile * ::nvfp4::KV_ROW_BYTES, 1 + layer);
+        check_byte(kv + (copy - 1) * ::nvfp4::KV_ROW_BYTES + ::nvfp4::KV_ROW_BYTES - 1,
+                   1 + layer);
+        check_byte(kv + copy * ::nvfp4::KV_ROW_BYTES, 22);
+        check_byte(keys, 11 + layer);
+        check_byte(keys + (tile - 1) * ::nvfp4::KEY_STRIDE + ::nvfp4::KEY_STRIDE - 1,
+                   11 + layer);
+        check_byte(keys + tile * ::nvfp4::KEY_STRIDE, 11 + layer);
+        check_byte(keys + (copy - 1) * ::nvfp4::KEY_STRIDE + ::nvfp4::KEY_STRIDE - 1,
+                   11 + layer);
+        check_byte(keys + copy * ::nvfp4::KEY_STRIDE, 22);
+    }
+    check_byte(src.ws->recurrent_state, 33);
+    // Trim back to one tile around the unaligned start keeps the first tile.
+    assert(!reserve(dst, 883, 0));
+    assert(dst.pages.mapped() == tile);
+    check_byte(reinterpret_cast<uint8_t *>(dst.data), 1);
+    nc_close(e);
+    assert(nc_paged_bytes() == 0);
+    puts("Unaligned NVFP4 tile-boundary clone and reserve grow/trim passed");
+}
+#endif
+
 int main() {
     size_t plan[SNAPSHOTS]{};
     assert(plan_checkpoints(plan, SNAPSHOTS, 0, 500000, 2));
@@ -344,7 +664,7 @@ int main() {
     for (bool accelerated : {false, true}) {
         auto *error = nc_open(nullptr, 0, nullptr, nullptr, CONTEXT, 3, 6, false, false, false,
                               false, false, false, false, accelerated, accelerated, accelerated,
-                              false, false, false, false);
+                              false, false, false, false, false);
         assert(error && !std::strcmp(error, "invalid cache configuration"));
     }
     assert(e->session_limit == 2);
@@ -485,6 +805,10 @@ int main() {
 #endif
     puts("Prefix copies and exact replay passed");
     test_nvfp4_writers();
+    test_unaligned_checkpoints();
     test_nvfp4_cache();
+#ifdef NANO_PAGED_CONTEXT
+    test_unaligned_tile_checkpoints();
+#endif
     puts("NVFP4 cache writers, prefix copies, layer-8 rule and reserve growth passed");
 }

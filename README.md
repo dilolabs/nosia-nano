@@ -456,6 +456,32 @@ the matched length. A new salt forces a cold request. Prompt scoring also
 requires a fresh prefill. The cache holds model state; generation controls,
 parser state and random draws are specific to each request.
 
+A checkpoint bank at the exact prompt end stores only mutable decode state:
+the recurrent state (`GDP_BANK`), the three raw convolution taps
+(`TAP_BANK`), the normalized last hidden row (`D`) and the prompt-end logits
+(`VOCAB`). K/V and DSA rows stay in the session cache or paged NVFP4 mapping;
+DSA selection rows are recomputed per block, and the MTP draft pair is rebuilt
+from the saved last row on resume. Score prefills and image patches remain
+rejected on resume. This mirrors the reference K span contract
+(`ds4_ds41_kvreuse.inc:174-356`).
+
+The engine accepts a non-window-aligned resume only from an existing saved
+prompt-end bank whose immutable prefix IDs match a ready or cloned session
+state. Prefix copies accept an unaligned length only when the source bank
+exists at or below `seq.exact`, the paged NVFP4 mapping covers it, and both
+K/V and DSA row copies (288-byte K/V rows and 80-byte DSA key strides across
+nine layers) and saved-bank copies succeed; any failure clears the destination
+state and leaves no shareable checkpoint, matching the llama.cpp state-read
+failure clearing (`src/llama-kv-cache.cpp:2535-2536` and
+`src/llama-memory-recurrent.cpp:955-956` at `56e2e3`). Checkpoint planning
+retains actual source banks and the new prompt end, never inventing banks for shifted or
+skipped windows, and an identical replay is not re-saved, matching the
+reference `reused < np` save rule. A shifted suffix starts its blocks at the
+checkpoint instead of zero; that changes GEMM chunk widths and is a
+floating-point-level difference of the same class as changing chunk width, so
+compare outputs at the actual kept boundary. The HTTP admission policy still
+treats a non-window-aligned prompt-end continuation as a miss for now.
+
 ### Temperature and seeds
 
 Both completion routes and the `batch` CLI accept `temperature` from 0 to 2.
