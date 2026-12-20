@@ -17,10 +17,17 @@ __global__ void pack(const BF *query, const BF *kv, BF *queries, BF *keys, int r
     memcpy(out + 2 * dst, src + 2 * i, sizeof(unsigned));
 }
 
+// Neighboring queries often reuse keys at similar ranks in their sorted
+// selections. Visit a band of queries at each rank without permuting the dots.
+template <int Band = 1>
 __global__ void packed_score(const uint4 *__restrict__ queries, const uint4 *__restrict__ keys,
                              const int *__restrict__ selected, float *__restrict__ scores) {
-    int row = blockIdx.y, t = threadIdx.x, head = t % 32 / 4, lane = t % 4;
-    int j = (blockIdx.x * 4 + t / 32) * 8;
+    static_assert(ATTN_TILE % Band == 0);
+    constexpr int stripes = WINDOW / 32;
+    int block = blockIdx.x + blockIdx.y * stripes;
+    int row = block % Band + block / (Band * stripes) * Band;
+    int t = threadIdx.x, head = t % 32 / 4, lane = t % 4;
+    int j = (block / Band % stripes * 4 + t / 32) * 8;
     queries += (row * 16 + head) * 32 + lane;
     keys += selected[row * WINDOW + j + head] * 32 + lane;
     float v[4] = {};
@@ -41,10 +48,13 @@ __global__ void packed_score(const uint4 *__restrict__ queries, const uint4 *__r
     *reinterpret_cast<float2 *>(scores + 8 * WINDOW) = make_float2(v[2] * .0625f, v[3] * .0625f);
 }
 
-// Keep the first pair on staged queries and bound the packed history.
+// The projection buffer alone holds 64K keys. Cold double-buffered passes
+// can also use the inactive expert buffer for a larger history.
 constexpr int key_limit = 65536;
-constexpr bool use_packed(bool pipeline, int rows, int end, bool cold_pair = false) {
-    return pipeline && cold_pass(rows, cold_pair) && end >= CHUNK && end <= key_limit;
+constexpr bool use_packed(bool pipeline, int rows, int end, bool cold_pair = false,
+                          bool double_buffer = false) {
+    return pipeline && cold_pass(rows, cold_pair) && end >= CHUNK &&
+           end <= (double_buffer ? CONTEXT : key_limit);
 }
 
 // Each warp covers all 16 heads and 8 selected keys. Four warps reuse one tile.

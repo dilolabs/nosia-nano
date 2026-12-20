@@ -64,18 +64,26 @@ inline void fast_attend(Gemm &g, const BF *kv, const int *selected, bool double_
     const BF *query = p->result + offset * 4096;
     int end = position + offset + g.n;
     bool staged = stage_queries(pipeline, end);
-    bool packed = prefill_qk::use_packed(pipeline, g.n + offset, end, g.cold_pair);
+    bool packed = prefill_qk::use_packed(pipeline, g.n + offset, end, g.cold_pair, double_buffer);
+    bool cold = pipeline && double_buffer && cold_pass(g.n + offset, g.cold_pair);
     // The first dense window has finished using the scratch beyond Q.
     // The two remaining bands hold packed queries and the key history.
     static_assert(2 * CHUNK * 4096 + prefill_qk::key_limit * 256 <=
                   std::extent_v<decltype(Prompt::result)>);
     auto *queries = p->result + CHUNK * 4096;
     auto *keys = queries + CHUNK * 4096;
+    constexpr int large = 128;
+    constexpr int probability_rows = large * 16 * WINDOW;
+    if constexpr (CHUNK > PAIR_ROWS) {
+        static_assert(CHUNK == PAIR_ROWS || probability_rows + CONTEXT * 256 <=
+                      std::extent_v<decltype(Rows<CHUNK>::intermediate)>);
+        if (packed && end > prefill_qk::key_limit)
+            keys = p->rows.intermediate + probability_rows;
+    }
     if (packed)
         prefill_qk::pack<<<(g.n * 16 + end + 1) / 2, 256>>>(query, kv, queries, keys, g.n, end);
     // Wider tiles improve reuse for longer histories. The packed QK path
     // doesn't use the FP32 query buffer. W1 scratch is dead during attention.
-    constexpr int large = 128;
     static_assert(large * 16 * WINDOW <= std::extent_v<decltype(Rows<CHUNK>::q)>);
     static_assert(large * 16 * WINDOW <= std::extent_v<decltype(Rows<CHUNK>::intermediate)>);
     bool expand = packed && double_buffer && end >= 20480;
@@ -84,17 +92,26 @@ inline void fast_attend(Gemm &g, const BF *kv, const int *selected, bool double_
     auto *probabilities = expand ? p->rows.intermediate : p->probabilities;
     for (int i = 0; i < g.n; i += tile) {
         int count = std::min(g.n - i, tile);
-        if (packed)
-            prefill_qk::packed_score<<<dim3(WINDOW / 32, count), 128>>>(
-                reinterpret_cast<const uint4 *>(queries + i * 4096),
-                reinterpret_cast<const uint4 *>(keys), selected + i * WINDOW, scores);
-        else if (staged)
+        if (packed) {
+            auto *q = reinterpret_cast<const uint4 *>(queries + i * 4096);
+            auto *k = reinterpret_cast<const uint4 *>(keys);
+            dim3 grid(WINDOW / 32, count);
+            if (!cold || count % ATTN_TILE)
+                prefill_qk::packed_score<<<grid, 128>>>(q, k, selected + i * WINDOW, scores);
+            else if (end > 20480 && end <= prefill_qk::key_limit)
+                prefill_qk::packed_score<16><<<grid, 128>>>(q, k, selected + i * WINDOW, scores);
+            else
+                prefill_qk::packed_score<64><<<grid, 128>>>(q, k, selected + i * WINDOW, scores);
+        } else if (staged)
             prefill_qk::score<<<dim3(WINDOW / 32, count), 128>>>(query + i * 4096, kv,
                                                                  selected + i * WINDOW, p->scores);
         else
             sparse_qk<<<dim3(WINDOW / 32, count), 128>>>(query + i * 4096, kv,
                                                          selected + i * WINDOW, p->scores);
-        causal_softmax<<<count * 16, 256>>>(scores, probabilities, WINDOW, WINDOW);
+        if (cold)
+            causal_softmax<true><<<count * 16, 256>>>(scores, probabilities, WINDOW, WINDOW);
+        else
+            causal_softmax<<<count * 16, 256>>>(scores, probabilities, WINDOW, WINDOW);
         auto *out = p->rows.mixed + i * 4096;
         if (double_buffer)
             prefill_pv::launch(4, count, probabilities, kv, selected + i * WINDOW, out);

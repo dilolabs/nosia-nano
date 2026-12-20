@@ -1013,14 +1013,19 @@ struct Engine {
                                 save_taps<<<dim3(cols / 256, 3), 256>>>(
                                     prompt->result + j * WINDOW * cols,
                                     mid[j]->history + l.slot * TAPS + offset, cols);
-                        if (slot == 4)
-                            gdp_conv<true><<<3 * n, 256>>>(prompt->result, h, weight(w[8]), n,
-                                                           r->dt, weight(w[13]), weight(w[14]),
-                                                           prompt->coeff, prompt->gdp, prev);
-                        else if (slot == 5)
-                            gdp_conv<false><<<9 * n, 256>>>(prompt->result, h, weight(w[9]), n,
-                                                            r->beta, nullptr, nullptr,
-                                                            prompt->coeff, prompt->gdp, prev);
+                        bool cold = fast && gb10_kernels && cold_pass(n, cold_pair);
+                        if (slot == 4) {
+                            auto query = cold ? gdp_conv<true, true> : gdp_conv<true>;
+                            query<<<3 * n, 256>>>(prompt->result, h, weight(w[8]), n, r->dt,
+                                                  weight(w[13]), weight(w[14]), prompt->coeff,
+                                                  prompt->gdp, prev);
+                        } else if (slot == 5) {
+                            auto key = cold ? gdp_conv<false, true> : gdp_conv<false>;
+                            key<<<9 * n, 256>>>(prompt->result, h, weight(w[9]), n, r->beta, nullptr,
+                                                nullptr, prompt->coeff, prompt->gdp, prev);
+                        } else if (cold)
+                            cold_values<<<dim3(V / 256, n / 2), 256>>>(
+                                prompt->result, x, h, weight(w[10]), n, prev);
                         else
                             prompt_conv<<<dim3(cols / 256, n), 256>>>(
                                 prompt->result, x, h, weight(w[slot + 4]), n, cols, prev);

@@ -629,7 +629,33 @@ template <class T, class U> __global__ void cast_rows(const T *x, U *y, int coun
         y[i] = U(x[i]);
 }
 
+// A full sparse window uses exactly eight warps. Repeat the last three
+// shuffles in each warp so the block only waits once per reduction. Separate
+// max/sum scratch prevents reuse before the last warp reads the partials.
+template <bool Max> __device__ float window_reduce(float x) {
+    __shared__ float partial[8];
+    int t = threadIdx.x;
+#pragma unroll
+    for (int d = 16; d; d >>= 1) {
+        float y = __shfl_xor_sync(0xffffffff, x, d);
+        x = Max ? fmaxf(x, y) : x + y;
+    }
+    if (!(t % 32))
+        partial[t / 32] = x;
+    __syncthreads();
+    x = partial[t % 8];
+#pragma unroll
+    for (int d = 4; d; d >>= 1) {
+        float y = __shfl_xor_sync(0xffffffff, x, d);
+        x = Max ? fmaxf(x, y) : x + y;
+    }
+    return x;
+}
+
+template <bool Full = false>
 __global__ void causal_softmax(const float *scores, BF *p, int first, int width) {
+    if constexpr (Full)
+        first = width = WINDOW;
     int last = first + blockIdx.x / 16;
     scores += blockIdx.x * width;
     p += blockIdx.x * width;
@@ -642,7 +668,7 @@ __global__ void causal_softmax(const float *scores, BF *p, int first, int width)
         high = fmaxf(high, s);
         v[i / 256] = s;
     }
-    high = reduce<true>(high);
+    high = Full ? window_reduce<true>(high) : reduce<true>(high);
 #pragma unroll
     for (int i = threadIdx.x; i < WINDOW; i += 256) {
         if (i >= width)
@@ -651,7 +677,7 @@ __global__ void causal_softmax(const float *scores, BF *p, int first, int width)
         sum += s;
         v[i / 256] = s;
     }
-    sum = 1.f / reduce(sum);
+    sum = 1.f / (Full ? window_reduce<false>(sum) : reduce(sum));
 #pragma unroll
     for (int i = threadIdx.x; i < WINDOW; i += 256)
         if (i < width)

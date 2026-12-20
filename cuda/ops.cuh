@@ -260,9 +260,44 @@ __device__ inline float convolve_row(const BF *proj, int t, int c, int width, in
     return a * float(w[0]) + b * float(w[1]) + d * float(w[2]) + u * float(w[3]);
 }
 
+// Cold blocks are whole windows. Read the three preceding taps once,
+// reuse them for adjacent V rows and save the last three raw projections.
+template <int Width, int Rows, class Write>
+__device__ inline void cold_convolution(const BF *__restrict__ proj, int t, int c, int n,
+                                        const BF *__restrict__ weight, float *__restrict__ history,
+                                        const float *__restrict__ prev, Write store) {
+    static_assert(Rows == 1 || Rows == 2);
+    GdpVector w;
+    memcpy(&w, __builtin_assume_aligned(weight + 4 * c, 8), sizeof(w));
+    auto *p = proj + t * Width + c;
+    float x[Rows + 3];
+#pragma unroll
+    for (int j = 0; j < 3; j++)
+        x[j] = t + j >= 3 ? float(p[(j - 3) * Width]) : prev ? prev[(t + j) * CONV + c] : 0.f;
+#pragma unroll
+    for (int j = 0; j < Rows; j++)
+        x[j + 3] = float(p[j * Width]);
+#pragma unroll
+    for (int j = 0; j < Rows; j++) {
+        float z = x[j] * float(w.x[0]) + x[j + 1] * float(w.x[1]) +
+                  x[j + 2] * float(w.x[2]) + x[j + 3] * float(w.x[3]);
+        store(j, bf(z * sigmoid(z)));
+        if (t + j >= n - 3)
+            history[(t + j + 3 - n) * CONV + c] = x[j + 3];
+    }
+}
+
+__global__ void cold_values(const BF *__restrict__ proj, float *__restrict__ out,
+                            float *__restrict__ history, const BF *__restrict__ weight, int n,
+                            const float *__restrict__ prev) {
+    int c = blockIdx.x * 256 + threadIdx.x, t = blockIdx.y * 2;
+    cold_convolution<V, 2>(proj, t, c, n, weight, history, prev,
+                           [&](int i, float value) { out[(t + i) * V + c] = value; });
+}
+
 // Compute Q or K, the corresponding gate and the FP32 norm directly from
 // the GEMM output. No full-size FP32 convolution output is needed.
-template <bool Query>
+template <bool Query, bool Cold = false>
 __global__ void gdp_conv(const BF *proj, float *history, const BF *weight, int n, const float *gate,
                          const BF *a, const BF *bias, GdpCoefficients *out, GdpInput *packed,
                          const float *prev = nullptr) {
@@ -275,10 +310,16 @@ __global__ void gdp_conv(const BF *proj, float *history, const BF *weight, int n
     int lane = threadIdx.x & 31;
 #pragma unroll
     for (int i = 0; i < 4; i++) {
-        int idx = vec * 128 + 32 * i + lane, c = idx % width;
-        const BF *w = weight + 4 * c;
-        float f = convolve_row(proj, t, c, width, n, w, history, prev);
-        float x = bf(f * sigmoid(f));
+        float x;
+        if constexpr (Cold) {
+            int c = vec % (width / 128) * 128 + 32 * i + lane;
+            cold_convolution<width, 1>(proj, t, c, n, weight, history, prev,
+                                       [&](int, float value) { x = value; });
+        } else {
+            int idx = vec * 128 + 32 * i + lane, c = idx % width;
+            float f = convolve_row(proj, t, c, width, n, weight + 4 * c, history, prev);
+            x = bf(f * sigmoid(f));
+        }
         v.x[i] = BF(x);
         sum = fmaf(x, x, sum);
     }

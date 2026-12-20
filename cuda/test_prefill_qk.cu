@@ -81,7 +81,7 @@ void check(Gemm g, BF *kv, int *ids, int start, int phase, bool time, bool doubl
     };
     assert(equal(expected, p->rows.mixed, g.n * 4096));
     const int end = start + g.n;
-    const bool enlarged = double_buffer && end >= 20480 && end <= 65536;
+    const bool enlarged = double_buffer && end >= 20480;
     const float *last = enlarged ? p->rows.q + ATTN_TILE * 16 * WINDOW : p->scores;
     assert(equal(scores, last, ATTN_TILE * 16 * WINDOW));
     // Detect both a disabled dispatch and packing beyond the scratch limit.
@@ -89,7 +89,7 @@ void check(Gemm g, BF *kv, int *ids, int start, int phase, bool time, bool doubl
     assert(!cudaMemcpy(original, p->result, sizeof(original), cudaMemcpyDeviceToHost));
     assert(!cudaMemcpy(reordered, query, sizeof(reordered), cudaMemcpyDeviceToHost));
     for (int i = 0; i < 16; ++i) {
-        if (start + g.n <= 65536)
+        if (start + g.n <= 65536 || double_buffer)
             assert(reordered[i / 4 + 4 * (i % 4)] == original[i]);
         else
             assert(reordered[i] == ~0u);
@@ -120,6 +120,30 @@ void check(Gemm g, BF *kv, int *ids, int start, int phase, bool time, bool doubl
     assert(!cudaFree(scores));
     assert(!cudaFree(expected));
 }
+
+void check_probabilities(Prompt *p) {
+    // Include repeated maxima, very small exponentials, and a flat row.
+    constexpr int heads = 64;
+    auto *scores = allocate<float>(heads * WINDOW);
+    auto *expected = allocate<BF>(heads * WINDOW);
+    auto *bad = allocate<int>(1);
+    float data[heads * WINDOW];
+    for (int i = 0; i < heads * WINDOW; ++i) {
+        int row = i / WINDOW;
+        int x = (i * 13 + i / 3) % 317;
+        data[i] = row ? ldexpf(float(x - 100), row % 20 - 14) : 0.f;
+    }
+    assert(!cudaMemcpy(scores, data, sizeof(data), cudaMemcpyHostToDevice));
+    causal_softmax<<<heads, 256>>>(scores, expected, WINDOW, WINDOW);
+    causal_softmax<true><<<heads, 256>>>(scores, p->probabilities, WINDOW, WINDOW);
+    assert(!cudaMemset(bad, 0, sizeof(int)));
+    compare<<<128, 256>>>(reinterpret_cast<unsigned *>(expected),
+                          reinterpret_cast<unsigned *>(p->probabilities), bad, heads * WINDOW / 2);
+    int mismatch;
+    assert(!cudaMemcpy(&mismatch, bad, sizeof(int), cudaMemcpyDeviceToHost));
+    assert(!mismatch);
+    assert(!cudaFree(scores) && !cudaFree(expected) && !cudaFree(bad));
+}
 } // namespace
 
 int main() {
@@ -135,12 +159,18 @@ int main() {
     static_assert(prefill_qk::use_packed(true, CHUNK, CHUNK));
     static_assert(prefill_qk::use_packed(true, CHUNK, 65536));
     static_assert(!prefill_qk::use_packed(true, CHUNK, 65537));
+    static_assert(prefill_qk::use_packed(true, CHUNK, CONTEXT, false, true));
+    static_assert(prefill_qk::use_packed(true, PAIR_ROWS, 65537, true, true));
+    static_assert(!prefill_qk::use_packed(true, PAIR_ROWS, 65537, false, true));
+    static_assert(!prefill_qk::use_packed(false, CHUNK, 65537, false, true));
+    static_assert(!prefill_qk::use_packed(true, CHUNK, CONTEXT + 1, false, true));
     bool time = std::getenv("NANO_BENCH_QK");
     auto *p = allocate<Prompt>(1);
     auto *ids = allocate<int>(CHUNK * WINDOW);
-    auto *kv = allocate<BF>((65536 + 1) * 512);
-    for (int start : {4096, 12288, 20480, 24576, 57344}) {
-        if (!time && start != 4096 && start != 57344)
+    auto *kv = allocate<BF>(CONTEXT * 512);
+    check_probabilities(p);
+    for (int start : {4096, 12288, 20480, 24576, 57344, 61440, 118784, CONTEXT - CHUNK}) {
+        if (!time && start == 24576)
             continue;
         for (int phase : {0, 1})
             check({nullptr, p, CHUNK}, kv, ids, start, phase, time);
@@ -151,8 +181,10 @@ int main() {
     // Packed scores without double-buffered PV still use the 64-row scratch.
     for (int n : {PAIR_ROWS, CHUNK})
         check({nullptr, p, n}, kv, ids, 20480 - n, 1, false, false);
-    // The first unsupported length must still read the final cache row.
+    // Check the switch to W1 scratch, including an odd key count and fallback.
     check({nullptr, p, CHUNK}, kv, ids, 57345, 0, false);
+    check({nullptr, p, CHUNK}, kv, ids, 57345, 0, false, false);
+    check({nullptr, p, PAIR_ROWS}, kv, ids, CONTEXT - PAIR_ROWS, 1, false);
     assert(!cudaFree(kv));
     assert(!cudaFree(ids));
     assert(!cudaFree(p));

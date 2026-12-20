@@ -170,6 +170,55 @@ void check_prompt_conv(int n) {
     assert(!memcmp(history, taps, sizeof(float) * 3 * CONV));
 }
 
+__global__ void init_cold(BF *projected) {
+    int i = blockIdx.x * 256 + threadIdx.x;
+    projected[i] = BF(((i * 13 + i / K) % 79 - 39) * 0.057f);
+}
+
+void check_cold_convolution(int n) {
+    auto projected = zero<BF>(n * K), weight = zero<BF>(4 * K);
+    auto reference = zero<float>(n * V), actual = zero<float>(n * V);
+    auto history = zero<float>(TAPS), taps = zero<float>(TAPS), prior = zero<float>(TAPS);
+    auto packed = zero<GdpInput>(n * 24), other = zero<GdpInput>(n * 24);
+    auto coeff = zero<GdpCoefficients>(n * 24), gains = zero<GdpCoefficients>(n * 24);
+    auto gates = zero<float>(n * 72);
+    for (int i = 0; i < n * 72; ++i)
+        gates[i] = (i % 31 - 15) * 0.2f;
+    for (int i = 0; i < 4 * K; ++i)
+        weight[i] = BF((i % 19 - 9) * 0.173f);
+    for (int i = 0; i < TAPS; ++i)
+        prior[i] = (i % 7 - 3) * .125f;
+    init_cold<<<n * K / 256, 256>>>(projected);
+    for (bool initial : {true, false}) {
+        const float *q = initial ? nullptr : prior;
+        const float *k = initial ? nullptr : prior + Q;
+        const float *v = initial ? nullptr : prior + Q + K;
+        assert(!cudaMemset(actual, 255, n * V * sizeof(float)));
+        assert(!cudaMemset(taps, 255, TAPS * sizeof(float)));
+        assert(!cudaMemset(other, 255, n * 24 * sizeof(*other)));
+        assert(!cudaMemset(gains, 255, n * 24 * sizeof(*gains)));
+        gdp_conv<true><<<3 * n, 256>>>(projected, history, weight, n, gates, weight, weight + 24,
+                                       coeff, packed, q);
+        gdp_conv<false><<<9 * n, 256>>>(projected, history + Q, weight, n, gates, nullptr, nullptr,
+                                        coeff, packed, k);
+        prompt_conv<<<dim3(V / 256, n), 256>>>(projected, reference, history + Q + K, weight, n, V, v);
+        gdp_conv<true, true><<<3 * n, 256>>>(projected, taps, weight, n, gates, weight, weight + 24,
+                                             gains, other, q);
+        gdp_conv<false, true><<<9 * n, 256>>>(projected, taps + Q, weight, n, gates, nullptr, nullptr,
+                                              gains, other, k);
+        cold_values<<<dim3(V / 256, n / 2), 256>>>(projected, actual, taps + Q + K, weight, n, v);
+        assert(!cudaDeviceSynchronize());
+        assert(!memcmp(packed, other, n * 24 * sizeof(*packed)));
+        assert(!memcmp(coeff, gains, n * 24 * sizeof(*coeff)));
+        assert(!memcmp(reference, actual, n * V * sizeof(float)));
+        assert(!memcmp(history, taps, TAPS * sizeof(float)));
+    }
+    for (auto *x : {reference, actual, history, taps, prior, gates})
+        assert(!cudaFree(x));
+    assert(!cudaFree(packed) && !cudaFree(other) && !cudaFree(coeff) && !cudaFree(gains));
+    assert(!cudaFree(projected) && !cudaFree(weight));
+}
+
 void check_suffix() {
     auto list = zero<DraftList>(1);
     auto prefix = zero<uint32_t>(8);
@@ -234,6 +283,10 @@ void check_prompt_gate() {
 
 int main() {
     check_prompt_gate();
+    if constexpr (CHUNK > PAIR_ROWS) {
+        check_cold_convolution(PAIR_ROWS);
+        check_cold_convolution(CHUNK);
+    }
     check_streams();
     check_recurrence(1);
     check_recurrence(289);
