@@ -215,12 +215,21 @@ inline Nvfp4 fast_attend(Gemm &g, const BF *kv, const int *selected, bool double
     auto *queries = p->result + CHUNK * 4096;
     auto *keys = queries + CHUNK * 4096;
     constexpr int large = 128;
-    constexpr int probability_rows = large * 16 * WINDOW;
+    // On GB10, four groups of 48 blocks cover one full tile. Keep the
+    // original tile and score paths for partial projections and BF16 output.
+    constexpr int width = 192;
+    bool full = cold && output == AttentionOutput::Projection && end >= PAIR_ROWS &&
+                end <= CONTEXT && g.n % large == 0;
+    packed = packed || full;
+    // Below 64K the key history lives in result, leaving room before V.
+    int capacity = full && end > prefill_qk::key_limit ? width : large;
+    int probability_rows = capacity * 16 * WINDOW;
     BF *values = nullptr;
     if constexpr (CHUNK > PAIR_ROWS) {
         // W1 scratch holds the largest probability tile, then independent
         // key and value histories. The first sparse suffix also packs V.
-        static_assert(CHUNK == PAIR_ROWS || probability_rows + 2 * CONTEXT * 256 <=
+        static_assert(width * 16 * WINDOW <= large * 16 * WINDOW + CONTEXT * 256);
+        static_assert(CHUNK == PAIR_ROWS || width * 16 * WINDOW + 2 * CONTEXT * 256 <=
                       std::extent_v<decltype(Rows<CHUNK>::intermediate)>);
         static_assert((offsetof(Prompt, rows) + offsetof(Rows<CHUNK>, intermediate)) % 16 == 0);
         if (packed && end > prefill_qk::key_limit)
@@ -240,13 +249,13 @@ inline Nvfp4 fast_attend(Gemm &g, const BF *kv, const int *selected, bool double
     if (values && output == AttentionOutput::Projection)
         low = fp4_layout(p->low, g.n + offset, 4096);
     bool expand = low.values || (packed && double_buffer && end >= 20480);
-    int tile = expand ? large : ATTN_TILE;
+    int tile = full ? width : expand ? large : ATTN_TILE;
     auto *scores = expand ? p->rows.q : p->scores;
     auto *probabilities = expand ? p->rows.intermediate : p->probabilities;
     for (int i = 0; i < g.n; i += tile) {
         int count = std::min(g.n - i, tile);
         bool paired = low.values && packed && count % ATTN_TILE == 0;
-        bool fused = paired && count == large;
+        bool fused = full || (paired && count == large);
         if (packed) {
             auto *q = reinterpret_cast<const uint4 *>(queries + i * 4096);
             auto *k = reinterpret_cast<const uint4 *>(keys);

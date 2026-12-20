@@ -52,9 +52,17 @@ __global__ void compare(const unsigned *expected, const unsigned *actual, int *b
 }
 
 // Output parity alone cannot distinguish the softmax and PV paths.
-void check_kernels(cudaGraph_t graph, int rows, bool projection = false, bool fused = false) {
+void check_kernels(cudaGraph_t graph, int rows, bool projection = false) {
     int heads = rows * 16;
-    int fused_rows = fused ? rows : 0;
+    // CUDA does not promise a topological ordering for the returned nodes.
+    std::array<int, 193> fused_tiles{}, projection_tiles{};
+    if (projection) {
+        for (int i = 0; i < rows; i += 192) {
+            int tile = std::min(192, rows - i);
+            ++fused_tiles[tile];
+            ++projection_tiles[tile];
+        }
+    }
     size_t count = 0;
     assert(!cudaGraphGetNodes(graph, nullptr, &count) && count);
     std::vector<cudaGraphNode_t> nodes(count);
@@ -70,7 +78,7 @@ void check_kernels(cudaGraph_t graph, int rows, bool projection = false, bool fu
         }
         if (params.func == reinterpret_cast<void *>(prefill_pv::packed_projection)) {
             assert(projection && params.blockDim.x == 64 && params.gridDim.x == 4);
-            assert(params.gridDim.y == 128);
+            assert(params.gridDim.y <= 192 && --projection_tiles[params.gridDim.y] >= 0);
             rows -= int(params.gridDim.y);
             assert(rows >= 0);
         }
@@ -78,23 +86,23 @@ void check_kernels(cudaGraph_t graph, int rows, bool projection = false, bool fu
         assert(params.func != reinterpret_cast<void *>(prefill_qk::packed_score<64, true>));
         assert(params.func != reinterpret_cast<void *>(paired_softmax));
         if (params.func == reinterpret_cast<void *>(prefill_qk::probabilities<false>)) {
-            assert(fused && projection && params.blockDim.x == 512);
-            assert(params.gridDim.x == 128 && params.gridDim.y == 1);
-            fused_rows -= int(params.gridDim.x);
+            assert(projection && params.blockDim.x == 512 && params.gridDim.y == 1);
+            assert(params.gridDim.x <= 192 && --fused_tiles[params.gridDim.x] >= 0);
             heads -= int(params.gridDim.x) * 16;
         }
         bool warped = params.func == reinterpret_cast<void *>(sparse_softmax<true>);
         if (warped || params.func == reinterpret_cast<void *>(sparse_softmax<false>)) {
-            assert(!fused && warped == projection);
+            assert(!projection && !warped);
             assert(params.blockDim.x == 128 && params.gridDim.y == 1);
-            int count = int(params.gridDim.x);
-            if (projection)
-                assert(count == 128 * 16);
-            heads -= count;
+            heads -= int(params.gridDim.x);
             assert(heads >= 0);
         }
     }
-    assert(rows == 0 && heads == 0 && fused_rows == 0);
+    assert(rows == 0 && heads == 0);
+    for (int count : fused_tiles)
+        assert(count == 0);
+    for (int count : projection_tiles)
+        assert(count == 0);
 }
 
 void check_paired_scores(const float *expected, const float *last) {
@@ -194,35 +202,33 @@ void check(Gemm g, BF *kv, int *ids, int start, int phase, bool time, bool doubl
         assert(!cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeThreadLocal));
         project();
         assert(!cudaStreamEndCapture(cudaStreamPerThread, &graph));
-        check_kernels(graph, pack_v ? g.n : 0, pack_v, pack_v && pack_qk);
+        check_kernels(graph, pack_v ? g.n : 0, pack_v);
         assert(!cudaGraphDestroy(graph));
         assert(!cudaMemset(p->input, 255, g.n * 4096 * sizeof(BF)));
         assert(!cudaMemset(p->low, 255, size));
-        assert(!cudaMemset(p->rows.q, 255, 2 * sizeof(p->scores)));
+        assert(!cudaMemset(p->rows.q, 255, 3 * sizeof(p->scores)));
         auto low = project();
         assert(!g.status && !cudaGetLastError());
         if (pack_v) {
             assert(low.values == p->low && low.scales == p->low + g.n * 2048);
             assert(equal(packed, low.values, size / 4));
             auto *tail = p->rows.q + ATTN_TILE * 16 * WINDOW;
-            if (pack_qk) {
-                // The fused path must leave the entire FP32 score tile untouched.
-                assert(!cudaMemset(expected, 255, 2 * sizeof(p->scores)));
-                assert(equal(expected, p->rows.q, 2 * ATTN_TILE * 16 * WINDOW));
-                // Expose the last 64 rows for a bitwise check against the
-                // original QK scores and the actual projection probabilities.
-                int begin = g.n - ATTN_TILE;
-                auto *keys = end > prefill_qk::key_limit ? p->rows.intermediate + 128 * 16 * WINDOW
-                                                         : query + CHUNK * 4096;
-                prefill_qk::probabilities<true><<<ATTN_TILE, 512>>>(
-                    reinterpret_cast<const uint4 *>(query + begin * 4096),
-                    reinterpret_cast<const uint4 *>(keys), ids + begin * WINDOW, tail, p->probabilities);
-                assert(!cudaGetLastError());
-                check_paired_scores(scores, tail);
-                assert(equal(p->probabilities, p->rows.intermediate + ATTN_TILE * 16 * WINDOW,
-                             ATTN_TILE * 16 * WINDOW / 2));
-            } else
-                assert(equal(scores, tail, ATTN_TILE * 16 * WINDOW));
+            // The fused path must leave the entire FP32 score tile untouched.
+            assert(!cudaMemset(expected, 255, 3 * sizeof(p->scores)));
+            assert(equal(expected, p->rows.q, 3 * ATTN_TILE * 16 * WINDOW));
+            // Expose the last 64 rows for a bitwise check against the
+            // original QK scores and the actual projection probabilities.
+            int begin = g.n - ATTN_TILE;
+            auto *keys = end > prefill_qk::key_limit ? p->rows.intermediate + 192 * 16 * WINDOW
+                                                     : query + CHUNK * 4096;
+            prefill_qk::probabilities<true><<<ATTN_TILE, 512>>>(
+                reinterpret_cast<const uint4 *>(query + begin * 4096),
+                reinterpret_cast<const uint4 *>(keys), ids + begin * WINDOW, tail, p->probabilities);
+            assert(!cudaGetLastError());
+            check_paired_scores(scores, tail);
+            int last_rows = (g.n - 1) % 192 + 1;
+            auto *last_probabilities = p->rows.intermediate + (last_rows - ATTN_TILE) * 16 * WINDOW;
+            assert(equal(p->probabilities, last_probabilities, ATTN_TILE * 16 * WINDOW / 2));
         } else {
             assert(!low.values && !low.scales);
             assert(equal(output, p->input, g.n * 4096 / 2));
@@ -354,7 +360,7 @@ int main() {
         for (int phase : {0, 1})
             check({nullptr, p, CHUNK}, kv, ids, start, phase, time);
     }
-    // At 6,144 keys only V is packed. A resumed pair packs neither projection.
+    // At 6,144 keys the BF16 path packs only V. A resumed pair packs neither projection.
     Gemm pair{nullptr, p, PAIR_ROWS};
     pair.cold_pair = true;
     for (int start : {2048, 4096, 12288, 16384, 28672, 61440, 61441})

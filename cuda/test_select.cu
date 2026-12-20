@@ -22,6 +22,17 @@ static_assert(dsa::prefill_plan(8192, 20480, true, false, true).tile(24576) ==
 static_assert(dsa::prefill_plan(8192, 20480, true, false, true).tile(24704) ==
               (CONTEXT == 270336 ? 32 : 0));
 
+static_assert(!dsa::prefill_plan(8192, 12288, true, false, true).wide_cut(16384));
+static_assert(dsa::prefill_plan(8192, 12288, true, false, true).wide_cut(16512) ==
+              (CONTEXT == 270336));
+static_assert(dsa::prefill_plan(4096, 28672, true, true, true).wide_cut(32768) ==
+              (CONTEXT == 270336));
+static_assert(!dsa::prefill_plan(4096, 28672, true, true, false).wide_cut(32768));
+static_assert(!dsa::prefill_plan(4096, 28672, true, false, true).wide_cut(32768));
+static_assert(!dsa::prefill_plan(8192, 28672, true, false, true).wide_cut(32768));
+static_assert(!dsa::prefill_plan(8192, 20480, false, false, true).wide_cut(20608));
+static_assert(!dsa::prefill_plan(8192, 20481, true, false, true).wide_cut(20609));
+
 void check(cudaError_t status) {
     if (status != cudaSuccess) {
         fprintf(stderr, "CUDA: %s\n", cudaGetErrorString(status));
@@ -358,12 +369,14 @@ int main(int argc, char **argv) {
         t.prefill(4096, 4096, 256, true);
         t.prefill(4096, 12288, 256, true);
         t.prefill(4096, 14336, 128, true);
+        t.prefill(4096, 16384, 128, true);
         t.prefill(4096, 28672, 128, true);
         t.prefill(4096, 28673, dsa::batch, true);
         t.prefill(8192, WINDOW);
         t.prefill(8192, 4096, 256);
         t.prefill(8192, 8192, 256);
         t.prefill(8192, 12288, 128);
+        t.prefill(8192, 16384, 128);
         t.prefill(8192, 20480, 128);
         t.prefill(8192, 24576, 128);
         t.prefill(8192, 24577);

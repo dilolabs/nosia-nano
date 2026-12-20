@@ -217,10 +217,11 @@ __device__ inline void histogram(const unsigned *scores, int length, int part, i
     __syncthreads();
 }
 
+template <int Threads = threads>
 __device__ inline Cut choose(const int *hist, int shift, Cut cut) {
-    __shared__ int partial[threads / 32];
+    __shared__ int partial[Threads / 32];
     __shared__ Cut result;
-    constexpr int per = bins / threads;
+    constexpr int per = bins / Threads;
     int local[per] = {}, total = 0;
     int base = bins - 1 - int(threadIdx.x) * per;
 #pragma unroll
@@ -228,7 +229,7 @@ __device__ inline Cut choose(const int *hist, int shift, Cut cut) {
         local[j] = hist[base - j];
         total += local[j];
     }
-    int rank = cut.rank - prefix<threads>(total, partial);
+    int rank = cut.rank - prefix<Threads>(total, partial);
     if (rank > 0 && rank <= total) {
 #pragma unroll
         for (int j = 0; j < per; j++) {
@@ -320,16 +321,17 @@ __device__ inline void write_mask(Workspace *ws, int row, int i, int length, uns
 
 // Only unpruned prompt rows can take this path. Retain the exact 32-bit
 // scores across the three radix passes, including the last partial stripe.
-template <int Limit, bool Mark> __global__ void cached_cut(Workspace *ws, int start) {
-    static_assert(Limit % threads == 0 && Limit <= prune_start);
-    constexpr int stripes = Limit / threads;
+template <int Limit, bool Mark, int Threads>
+__device__ __forceinline__ void cached_row(Workspace *ws, int start) {
+    static_assert(Limit % Threads == 0 && Limit <= prune_start);
+    constexpr int stripes = Limit / Threads;
     int t = threadIdx.x, row = blockIdx.x, length = start + row + 1;
     if (length <= WINDOW)
         return;
     unsigned values[stripes];
 #pragma unroll
     for (int j = 0; j < stripes; j++) {
-        int i = t + j * threads;
+        int i = t + j * Threads;
         values[j] = i < length ? ws->scores[row][i] : 0;
     }
     __shared__ int hist[bins];
@@ -339,15 +341,15 @@ template <int Limit, bool Mark> __global__ void cached_cut(Workspace *ws, int st
     for (int digit = 0; digit < 3; digit++) {
         int shift = digit == 0 ? 21 : digit == 1 ? 10 : 0;
 #pragma unroll
-        for (int i = t; i < bins; i += threads)
+        for (int i = t; i < bins; i += Threads)
             hist[i] = 0;
         __syncthreads();
 #pragma unroll
         for (int j = 0; j < stripes; j++)
-            if (t + j * threads < length && (values[j] & mask) == cut.value)
+            if (t + j * Threads < length && (values[j] & mask) == cut.value)
                 atomicAdd(&hist[(values[j] >> shift) & (bins - 1)], 1);
         __syncthreads();
-        cut = choose(hist, shift, cut);
+        cut = choose<Threads>(hist, shift, cut);
         mask = ~0u << shift;
     }
     if (!t)
@@ -357,8 +359,18 @@ template <int Limit, bool Mark> __global__ void cached_cut(Workspace *ws, int st
         // The gather reads only masks covering the causal prefix.
 #pragma unroll
         for (int j = 0; j < stripes; ++j)
-            write_mask(ws, row, t + j * threads, length, values[j], cut.value);
+            write_mask(ws, row, t + j * Threads, length, values[j], cut.value);
     }
+}
+
+template <int Limit, bool Mark> __global__ void cached_cut(Workspace *ws, int start) {
+    cached_row<Limit, Mark, threads>(ws, start);
+}
+
+// Bound each thread to 32 live score words for the largest unpruned panels.
+template <int Threads = 1024>
+__global__ void __launch_bounds__(Threads) wide_cut(Workspace *ws, int start) {
+    cached_row<32768, true, Threads>(ws, start);
 }
 
 template <bool Mark = false>
@@ -480,6 +492,49 @@ __global__ void gather(Workspace *ws, int *output, int start, const int *positio
     }
 }
 
+// Before pruning, one thread can cover a whole mask word. There are at most
+// 32768 ties and fewer than WINDOW strictly greater scores. The low 16 bits
+// of the prefix can therefore count ties without carrying into the high half.
+template <int Threads>
+__device__ inline void emit_indices(uint2 m, int rank, int *out) {
+    int t = threadIdx.x;
+    __shared__ int partial[Threads / 32];
+    __shared__ int selected[WINDOW];
+    int offset = prefix<Threads>((__popc(m.x) << 16) + __popc(m.y), partial);
+    int before = offset & 65535;
+    int dest = (offset >> 16) + min(before, rank);
+    unsigned bits = m.x;
+    if (before + __popc(m.y) <= rank)
+        bits |= m.y;
+    else {
+        while (before < rank && m.y) {
+            bits |= m.y & -m.y;
+            m.y &= m.y - 1;
+            ++before;
+        }
+    }
+    while (bits) {
+        selected[dest++] = t * 32 + __ffs(bits) - 1;
+        bits &= bits - 1;
+    }
+    // Consecutive lanes now write consecutive indices even for clustered scores.
+    __syncthreads();
+#pragma unroll
+    for (int i = t; i < WINDOW; i += Threads)
+        out[i] = selected[i];
+}
+
+template <int Threads>
+__global__ void __launch_bounds__(Threads) cold_gather(const Workspace *ws, int *output, int start) {
+    static_assert(prune_start < 65536 && WINDOW < 32768);
+    static_assert(Threads == 512 || Threads == 1024);
+    int row = blockIdx.x, t = threadIdx.x, length = start + row + 1;
+    if (length <= WINDOW)
+        return;
+    uint2 m = t * 32 < length ? ws->masks[row][t] : uint2{};
+    emit_indices<Threads>(m, ws->cuts[row].rank, output + row * WINDOW);
+}
+
 // Bound the working set of the score matrix to 16 MiB. Keep decode,
 // partial windows, and batches crossing the pruning threshold unchanged.
 constexpr int prefill_panel(int n, int start, bool cold_pair = false) {
@@ -494,6 +549,9 @@ struct Prefill {
     int panel;
     bool fused, tiled;
 
+    constexpr bool wide_cut(int end) const {
+        return fused && tiled && end > 16384 && end <= prune_start;
+    }
     constexpr int tile(int end) const { return !tiled ? 0 : end <= 24576 ? 16 : 32; }
 };
 
@@ -553,7 +611,9 @@ inline void select_dsa(const BF *query, const BF *keys, const BF *weights, int *
                 dsa::estimate<<<rows, dsa::threads>>>(ws, first);
                 dsa::prune<<<rows, dsa::warps * 32>>>(ws, first);
             }
-            if (plan.fused)
+            if (plan.wide_cut(length))
+                dsa::wide_cut<<<rows, 1024>>>(ws, first);
+            else if (plan.fused)
                 dsa::threshold<true>(ws, rows, first, true);
             else
                 dsa::threshold(ws, rows, first, cached);
@@ -562,6 +622,13 @@ inline void select_dsa(const BF *query, const BF *keys, const BF *weights, int *
             int blocks = std::min((length + 255) / 256, prune ? dsa::shortlist / 256 : 256);
             dsa::mark<<<dim3(blocks, rows), 256>>>(ws, first, position, prune, lanes);
         }
-        dsa::gather<<<rows, 512>>>(ws, output + offset * WINDOW, first, position, prune, lanes);
+        if (plan.tiled && start + n <= dsa::prune_start) {
+            int *dst = output + offset * WINDOW;
+            if (length <= 16384)
+                dsa::cold_gather<512><<<rows, 512>>>(ws, dst, first);
+            else
+                dsa::cold_gather<1024><<<rows, 1024>>>(ws, dst, first);
+        } else
+            dsa::gather<<<rows, 512>>>(ws, output + offset * WINDOW, first, position, prune, lanes);
     }
 }
