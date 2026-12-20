@@ -8,6 +8,10 @@ Measured on one NVIDIA DGX Spark GB10 (20 ARM64 cores: 10× Cortex-X925 up to 3.
 - Correctness requirement: 100% exact token IDs on Tekken tokenization, 100% exact grammar mask bitsets, and byte-for-byte / fingerprint-exact checkpoint reads
 - Scope note: All engine and test code remains strictly Rust and CUDA (no C++ engine code). CPU-side benchmarks run with zero GPU memory allocation so they can execute without disturbing a running server.
 
+![CPU and host optimization benchmark panels](cpu-opt.svg)
+
+![Full-model GPU checks: cold serve load and decode A/B](full-model.svg)
+
 ## Summary of optimizations
 
 1. **Multi-threaded + zero-alloc exact Tekken v15 tokenizer (`src/tokenizer.rs`)**
@@ -91,11 +95,64 @@ Sweeping thread counts on the shared-`Regex` UTF-8 path showed peak throughput a
 - `TEKKEN_JSON="$MODEL_DIR/tekken.json" cargo test --release --locked --features paged-context generation::tests::tekken_grammar_masks_cuda_even_when_eos_dominates -- --exact --ignored --nocapture`: **passed** (live GB10 CUDA sampler fixture)
 - A second `bash tools/check-cpu-opt.sh --trials 11 --upload-mib 512` run on `d67877b` reproduced all exactness checks (`tokenizer`, `grammar_masks`, `read_bench` all `True`) with `ascii_code_512k` 14.17x, `utf8_code_64k` 2.00x, `utf8_code_512k` 2.66x, `utf8_prose_256k` 2.39x and `minified_json_128k` 11.32x tokenizer speedups, MaskPool 1.98-2.71x over scoped threads, and batched 2-reader reads at 30.04 GiB/s versus 18.59 GiB/s serial.
 
-## Notes & pending full-model GPU checks
+## Full-model GPU checks on idle GB10
+
+After the CPU benchmark, the live server was stopped and the Spark GPU used
+exclusively. Baseline: pre-CPU binary SHA-256
+`f118cdd3d87ffe506d865c9f3a50d1d2af17f2a06b3d8b381a29a8211e0d620d`
+(24,166,120 bytes). Optimized: d67877b binary SHA-256
+`de5a3ef7546e5b65a919bf3533d23963f37d12f934dae70a02c4fa6465de8c83`
+(24,438,352 bytes). Both used the best-decode settings block
+(`NANO_KV_CACHE=nvfp4`, sparse W2, fast decode switches), two sessions and
+1,048,576 positions.
+
+### Cold HTTP serve load
+
+`tools/bench_load.py`: one unrecorded warmup per variant, then three
+measured alternating trials each (ready trials shown in trial order). The
+only warmup difference was baseline 26.872 s ready versus optimized 19.973 s
+ready. Switches captured from `/metrics` were equal between variants.
+
+| Variant | Binary SHA-256 | Ready median s | Logged load median s | Ready trials s |
+|---|---|---:|---:|---|
+| Baseline pre-CPU | `f118cdd3d87ffe50...` | 38.844 | 38.740 | 35.894, 43.131, 38.844 |
+| Optimized d67877b | `de5a3ef7546e5b65...` | **30.384** | **30.210** | 29.848, 30.384, 31.409 |
+
+Ready-to-health speedup: **1.278x** (38.844 to 30.384 s, -8.46 s / -21.8%);
+logged load speedup: **1.282x** (38.740 to 30.210 s). Raw per-trial data,
+binary hashes, switches and warmups are in `load-1.json`; markdown summary in
+`load-1.md`.
+
+### Decode A/B (`HostStage` pinned staging)
+
+`python3 tools/cuda_diag.py ab --require-exact` over the seven full-model
+CLI workloads, 128 greedy tokens, one warmup and three measured repeats per
+workload. Both binaries loaded all 55.828 GiB tensors and prepared Q8; the
+batch load lines were baseline 24.94 s and optimized 20.45 s. Greedy token IDs
+and draft counts matched exactly on all seven workloads (`EXACT`).
+
+| Workload | Base dec | Opt dec | Dec gain | Base TTFT ms | Opt TTFT ms | TTFT gain | Base tot ms | Opt tot ms | Saved ms | IDs/Drafts |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `fp4_tide` | 80.47 | 80.57 | +0.13% | 510.7 | 512.3 | -0.31% | 2089.0 | 2089.6 | -0.6 | EXACT |
+| `fp4_code` | 88.16 | 88.30 | +0.15% | 112.2 | 111.6 | +0.49% | 1554.0 | 1550.0 | +4.0 | EXACT |
+| `fp4_prose` | 88.85 | 88.72 | -0.14% | 112.6 | 111.8 | +0.77% | 1542.0 | 1543.2 | -1.2 | EXACT |
+| `fp4_4k` | 76.63 | 76.56 | -0.08% | 973.5 | 978.8 | -0.54% | 2628.5 | 2636.6 | -8.1 | EXACT |
+| `mtp3_tide` | 76.78 | 77.16 | +0.49% | 866.1 | 868.8 | -0.31% | 2520.1 | 2515.9 | +4.3 | EXACT |
+| `mtp3_code` | 81.31 | 81.19 | -0.15% | 135.6 | 134.5 | +0.79% | 1697.6 | 1698.4 | -0.7 | EXACT |
+| `mtp3_prose` | 72.73 | 72.84 | +0.15% | 137.4 | 135.9 | +1.09% | 1883.1 | 1879.5 | +3.6 | EXACT |
+
+Decode rate change stayed between -0.15% and +0.49% (within run noise), TTFT
+between -0.54% and +1.09%, and full-request time between -8.1 ms and +4.3 ms;
+there was no regression and all token/draft outputs were exact. Machine-readable
+rows are in `decode-ab-1.json`; the formatted table is in `decode-ab-1.md`.
+
+## Notes
 
 - GB10 shares one LPDDR5X memory bus (~238 GB/s practical peak) across the 20 ARM64 cores and 48 Blackwell SMs. These optimizations target host-side bottlenecks (prompt tokenization, parallel grammar masks, checkpoint loading/DMA overlap, and pinned host staging) without competing with GPU kernels for DRAM bandwidth.
-- Full-model GPU cold-load timing (`nc_upload_*` pinned ring) and decode A/B (`HostStage` async transfers) were not yet measured on an idle GPU because a live server remained active during CPU benchmarking.
-- The tools for those checks are ready: `tools/bench_load.py` compares cold HTTP serve startup (spawn to `/health` and the logged `Loaded FP4 + MTP in ... s` line) between a baseline and optimized binary with alternating trials and switch capture, and `python3 tools/cuda_diag.py ab --base BASELINE --opt OPT --require-exact` compares the full-model CLI decode workloads with exact token/draft parity. Both tools have offline self-tests included in `scripts/check-cpu.sh`.
+- The tools for the full-model checks are `tools/bench_load.py` (cold serve
+  startup, alternating trials, hashes and switches) and
+  `python3 tools/cuda_diag.py ab --base BASELINE --opt OPT --require-exact`.
+  Both have offline self-tests included in `scripts/check-cpu.sh`.
 
 ## Reproducing
 
@@ -103,4 +160,26 @@ Sweeping thread counts on the shared-`Regex` UTF-8 path showed peak throughput a
 export MODEL_DIR=/path/to/9cd610c3f4de49ebdaed5ca745acee74757713d6
 bash tools/check-cpu-opt.sh --trials 11 --upload-mib 512
 python3 tools/bench_cpu.py --model-dir "$MODEL_DIR" --trials 11 --upload-mib 512 --json-out out.json --md-out out.md
+python3 tools/plot_cpu.py --data tools/benchmarks/gb10-cpu-opt-2026-12-20
+
+# With an idle GPU and server stopped:
+python3 tools/bench_load.py --base-bin BASELINE --opt-bin OPTIMIZED \
+  --model-dir "$MODEL_DIR" --trials 3 --warmup 1 \
+  --json-out load.json --md-out load.md
+python3 tools/cuda_diag.py ab --base BASELINE --opt OPTIMIZED \
+  --model "$MODEL_DIR" --max-tokens 128 --warmup 1 --repeats 3 \
+  --require-exact --json-out decode-ab.json
+```
+
+## Artifact hashes
+
+```text
+db9d16a25ab989d5bf5841d9a8896724dcf43d1c4933be49d66b7a47c08d7937  cpu-bench.json
+5d00e0c85f4aae79d4e963508873f3765d9adcce1acc74fdf5c480cb9b7d1013  cpu-bench.md
+b266b6666a607de24639e7d74ab1d006e6c870286b1f1bc0abc46896f81f87c6  cpu-opt.svg
+1c631ab92b6d3bc885c3cf8a52a87a9593a25de5658651ac94bb52f6d510f6d8  full-model.svg
+45e8c6b2bc9305d30f1c219aafb863261483071bbc51608afa740c27e4fec3ae  load-1.json
+f426a9dc270ef80849032977c0ff2dd90baa06ccd1e63509c555f160130e8496  load-1.md
+c4fe9d9b7764178a7da822ec81094b92d61c51631c22565adf0ab0f56b31e1a9  decode-ab-1.json
+7da8855135162ccdad0e91957b3845e415a3fab1b9f4f6eb719b2daa44cc3ec6  decode-ab-1.md
 ```

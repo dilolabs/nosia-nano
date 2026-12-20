@@ -13,6 +13,7 @@ python3 tools/plot_bench.py --self-test
 python3 tools/plot_decode.py --self-test
 python3 tools/bench_cpu.py --self-test
 python3 tools/bench_load.py --self-test
+python3 tools/plot_cpu.py --self-test
 python3 -B -m unittest tests.test_fidelity_compare
 shellcheck scripts/*.sh scripts/nosia-nano install.sh check.sh tests/*.sh tools/check-spark.sh
 bash tests/install.sh

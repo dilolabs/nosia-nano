@@ -1,0 +1,134 @@
+{
+  "available_parallelism": 20,
+  "trials": 11,
+  "threads": 8,
+  "tokenizer": [
+    {
+      "workload": "ascii_code_512k",
+      "bytes": 577200,
+      "tokens": 213200,
+      "threads": 8,
+      "serial_ms": 31.668637,
+      "parallel_ms": 1.8666170000000002,
+      "speedup": 16.96579266126902,
+      "serial_mb_s": 17.381891599240205,
+      "parallel_mb_s": 294.8975689333631,
+      "parallel_tok_s": 114217324.71096106,
+      "exact": true
+    },
+    {
+      "workload": "utf8_code_64k",
+      "bytes": 70200,
+      "tokens": 24960,
+      "threads": 8,
+      "serial_ms": 3.70949,
+      "parallel_ms": 1.774729,
+      "speedup": 2.090172640442569,
+      "serial_mb_s": 18.04774699802904,
+      "parallel_mb_s": 37.722906996909806,
+      "parallel_tok_s": 14064119.085223716,
+      "exact": true
+    },
+    {
+      "workload": "utf8_code_512k",
+      "bytes": 561600,
+      "tokens": 199680,
+      "threads": 8,
+      "serial_ms": 29.569813,
+      "parallel_ms": 11.300118,
+      "speedup": 2.6167702850536605,
+      "serial_mb_s": 18.112508729553007,
+      "parallel_mb_s": 47.396274631269335,
+      "parallel_tok_s": 17670611.9352028,
+      "exact": true
+    },
+    {
+      "workload": "utf8_prose_256k",
+      "bytes": 233320,
+      "tokens": 76760,
+      "threads": 8,
+      "serial_ms": 14.381467,
+      "parallel_ms": 5.612412,
+      "speedup": 2.562439642706202,
+      "serial_mb_s": 15.472085810432707,
+      "parallel_mb_s": 39.64628603600489,
+      "parallel_tok_s": 13676829.142265394,
+      "exact": true
+    },
+    {
+      "workload": "minified_json_128k",
+      "bytes": 122000,
+      "tokens": 47000,
+      "threads": 8,
+      "serial_ms": 7.824196000000001,
+      "parallel_ms": 0.667405,
+      "speedup": 11.723310433694683,
+      "serial_mb_s": 14.87031595342991,
+      "parallel_mb_s": 174.32933016918136,
+      "parallel_tok_s": 70422007.6265536,
+      "exact": true
+    }
+  ],
+  "grammar_masks": [
+    {
+      "masks": 1,
+      "serial_us": 120.768,
+      "scoped_threads_us": 441.07,
+      "mask_pool_us": 131.679,
+      "speedup_vs_serial": 0.917139407194769,
+      "speedup_vs_scoped": 3.3495849755845652,
+      "exact": true
+    },
+    {
+      "masks": 2,
+      "serial_us": 192.719,
+      "scoped_threads_us": 325.918,
+      "mask_pool_us": 231.279,
+      "speedup_vs_serial": 0.8332749622750012,
+      "speedup_vs_scoped": 1.4091984140367262,
+      "exact": true
+    },
+    {
+      "masks": 4,
+      "serial_us": 264.015,
+      "scoped_threads_us": 331.679,
+      "mask_pool_us": 147.77599999999998,
+      "speedup_vs_serial": 1.786589161974881,
+      "speedup_vs_scoped": 2.2444713620614984,
+      "exact": true
+    },
+    {
+      "masks": 8,
+      "serial_us": 428.62199999999996,
+      "scoped_threads_us": 375.887,
+      "mask_pool_us": 200.048,
+      "speedup_vs_serial": 2.1425957770135167,
+      "speedup_vs_scoped": 1.878984043829481,
+      "exact": true
+    }
+  ],
+  "weights": {
+    "plan_load_ms": 1176.7489580000001,
+    "total_bytes": 59944655488,
+    "total_tensors": 60585,
+    "slot_bytes": 8388608,
+    "batches": 7148,
+    "read_syscalls": 7150,
+    "dma_spans": 67604,
+    "read_bench": {
+      "sample_bytes": 536870912,
+      "serial_calls": 216,
+      "batched_calls": 64,
+      "serial_ms": 32.834121,
+      "serial_gib_s": 15.22806107707284,
+      "pipelined_1r_ms": 45.53577000000001,
+      "pipelined_1r_gib_s": 10.980378722046426,
+      "pipelined_2r_ms": 20.273142,
+      "pipelined_2r_gib_s": 24.66317258568011,
+      "pipelined_4r_ms": 18.655517,
+      "pipelined_4r_gib_s": 26.801723050612857,
+      "speedup_4r_vs_serial": 1.7600220353046234,
+      "exact": true
+    }
+  }
+}

@@ -22,6 +22,7 @@ server (`NANO_BASE_URL`, `NANO_API_KEY_FILE`, or `--base-url` and
 | `bench_cpu.py` | Benchmarks and exactness-checks CPU/host optimizations (`bench-cpu` subcommand): multi-threaded + pure-ASCII Tekken v15 tokenization, persistent `MaskPool` vs serial/scoped grammar masks, and batched multi-reader checkpoint shard reads. Runs with zero GPU allocation. Offline `--self-test`. | Python 3.10+, built engine, `MODEL_DIR` |
 | `bench_load.py` | Compares cold HTTP serve startup time (spawn to `/health` and the logged `Loaded FP4 + MTP in ... s` line) between baseline and optimized binaries on an idle GPU, alternating variant order and recording binary hashes, switches and per-trial times. Offline `--self-test` uses fake servers. | Python 3.10+, built engines, idle GB10, `MODEL_DIR` |
 | `check-cpu-opt.sh` | One-command verification runner: release build, full Rust unit suite, real-`tekken.json` tokenizer equivalence tests, checkpoint plan/upload tests, and `bench_cpu.py`. | Rust toolchain, CUDA 13 toolkit, `MODEL_DIR` |
+| `plot_cpu.py` | Validates `cpu-bench.json`, `load-1.json` and `decode-ab-1.json` in a record directory and renders `cpu-opt.svg` (tokenizer speedups, MaskPool latencies, batched shard read throughput) and `full-model.svg` (cold serve load, decode tokens/s and TTFT change per workload). Standard-library SVG. Offline `--self-test`. | Python 3.10+ |
 | `plot_decode.py` | Renders decode and first-token latency graphs from a decode CSV. Standard-library SVG; `--png` adds PNG when Pillow is installed. | Python 3.10+; Pillow only for `--png` |
 | `SPARK.md` | Reproducible runbooks for the five Spark runs, including build commands, CUDA checks, decision thresholds, profiler notes, and receipt requirements. | Read with the tools above |
 
@@ -34,7 +35,13 @@ server (`NANO_BASE_URL`, `NANO_API_KEY_FILE`, or `--base-url` and
   `minified_json_128k`, `2.05-2.63x` on UTF-8 workloads), persistent
   `MaskPool` (`1.56-2.51x` vs scoped threads, `2.28x` vs serial at 8 masks),
   and coalesced multi-reader checkpoint reads (`60,585 -> 7,150` syscalls,
-  `29.27 GiB/s` vs `18.86 GiB/s` warm serial), all verified exact.
+  `29.27 GiB/s` vs `18.86 GiB/s` warm serial), all verified exact. An
+  idle-GPU follow-up measured cold serve load at 1.278x (38.844 to 30.384 s
+  ready median) and full-model decode A/B exact with decode rates unchanged
+  (-0.15% to +0.49%) and TTFT within -0.54% to +1.09%. Artifacts: raw CSVs
+  and metadata, `cpu-bench.json/md`, `load-1.json/md`, `decode-ab-1.json/md`,
+  and the `cpu-opt.svg` and `full-model.svg` graphs rendered by
+  `tools/plot_cpu.py`.
 - `benchmarks/nvfp4-gb10-2026-12-20/` is the live HTTP service benchmark on
   the optimized Waves 1-3 binary (`2091edd`) at the same GB10 paged-context
   1M, two-session, NVFP4 profile. Summary cells are median of run means:
@@ -284,4 +291,5 @@ bash scripts/check-cpu.sh
 
 The self-tests of `bench_sweep.py`, `bench_streams.py`, `plot_bench.py`,
 `spark_decode.py`, `spark_pdl.py`, `cuda_diag.py`, `plot_decode.py`,
-`bench_cpu.py` and `bench_load.py` require no server, model or key.
+`bench_cpu.py`, `bench_load.py` and `plot_cpu.py` require no server, model or
+key.
