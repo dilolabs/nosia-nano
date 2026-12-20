@@ -65,6 +65,64 @@ impl Histogram {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReuseKind {
+    Cold,
+    Exact,
+    Partial,
+    Fork,
+}
+
+impl ReuseKind {
+    pub(crate) const ALL: [Self; 4] = [Self::Cold, Self::Exact, Self::Partial, Self::Fork];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Cold => "cold",
+            Self::Exact => "exact",
+            Self::Partial => "partial",
+            Self::Fork => "fork",
+        }
+    }
+
+    fn index(self) -> usize {
+        self as usize
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReuseMiss {
+    NoCheckpoint,
+    SaltOrClientMismatch,
+    ImageUncacheable,
+    ScoreFreshPrefill,
+    PartialFinalUnusableForContinuation,
+}
+
+impl ReuseMiss {
+    pub(crate) const ALL: [Self; 5] = [
+        Self::NoCheckpoint,
+        Self::SaltOrClientMismatch,
+        Self::ImageUncacheable,
+        Self::ScoreFreshPrefill,
+        Self::PartialFinalUnusableForContinuation,
+    ];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::NoCheckpoint => "no-checkpoint",
+            Self::SaltOrClientMismatch => "salt-or-client-mismatch",
+            Self::ImageUncacheable => "image-uncacheable",
+            Self::ScoreFreshPrefill => "score-fresh-prefill",
+            Self::PartialFinalUnusableForContinuation => "partial-final-unusable-for-continuation",
+        }
+    }
+
+    fn index(self) -> usize {
+        self as usize
+    }
+}
+
 #[derive(Clone, Default)]
 struct Snapshot {
     sessions: usize,
@@ -74,6 +132,8 @@ struct Snapshot {
     running: usize,
     kv: [usize; SLOTS],
     outcomes: [u64; 4],
+    reuse: [u64; 4],
+    miss: [u64; 5],
     quota_rejections: u64,
     computed: u64,
     prompt: u64,
@@ -313,6 +373,26 @@ impl Metrics {
         {
             writeln!(out, "nosia_requests_total{{outcome=\"{label}\"}} {n}").unwrap();
         }
+        writeln!(out, "# TYPE nosia_prefix_reuse_requests_total counter").unwrap();
+        for kind in ReuseKind::ALL {
+            writeln!(
+                out,
+                "nosia_prefix_reuse_requests_total{{kind=\"{}\"}} {}",
+                kind.label(),
+                s.reuse[kind.index()]
+            )
+            .unwrap();
+        }
+        writeln!(out, "# TYPE nosia_prefix_miss_total counter").unwrap();
+        for miss in ReuseMiss::ALL {
+            writeln!(
+                out,
+                "nosia_prefix_miss_total{{reason=\"{}\"}} {}",
+                miss.label(),
+                s.miss[miss.index()]
+            )
+            .unwrap();
+        }
         metric!(counter, "nosia_prefill_computed_tokens_total", s.computed);
         metric!(counter, "vllm:prompt_tokens_total", s.prompt);
         metric!(counter, "vllm:prompt_tokens_cached_total", s.cached);
@@ -404,12 +484,17 @@ impl Ticket {
         s.accepted += accepted as u64;
     }
 
-    pub fn admit(&mut self, slot: usize, cached: usize) {
+    pub fn admit(&mut self, slot: usize, cached: usize, reuse: ReuseKind, miss: Option<ReuseMiss>) {
+        debug_assert_eq!(reuse == ReuseKind::Cold, miss.is_some());
         self.slot = Some(slot);
         let mut s = self.metrics.counters.lock().unwrap();
         s.waiting -= 1;
         s.running += 1;
         s.kv[slot] = cached;
+        s.reuse[reuse.index()] += 1;
+        if let Some(miss) = miss {
+            s.miss[miss.index()] += 1;
+        }
     }
 
     pub fn block(&mut self, computed: usize, elapsed: Duration) {
@@ -549,12 +634,59 @@ mod tests {
     fn metrics_amortize_speculative_batch_intervals() {
         let m = Metrics::new(1);
         let mut ticket = m.enqueue();
-        ticket.admit(0, 0);
+        ticket.admit(0, 0, ReuseKind::Cold, Some(ReuseMiss::NoCheckpoint));
         ticket.emit(1, 1, 0);
         ticket.previous = Some(Instant::now() - Duration::from_millis(36));
         ticket.emit(4, 1, 0);
         let text = m.render();
         assert!(text.contains("inter_token_latency_seconds_bucket{le=\"0\"} 0\n"));
         assert!(text.contains("inter_token_latency_seconds_count 4\n"));
+    }
+
+    #[test]
+    fn reports_prefix_reuse_decisions_and_miss_reasons() {
+        let m = Metrics::new(4);
+        let cases = [
+            (ReuseKind::Cold, Some(ReuseMiss::NoCheckpoint)),
+            (ReuseKind::Cold, Some(ReuseMiss::SaltOrClientMismatch)),
+            (ReuseKind::Cold, Some(ReuseMiss::ImageUncacheable)),
+            (ReuseKind::Cold, Some(ReuseMiss::ScoreFreshPrefill)),
+            (
+                ReuseKind::Cold,
+                Some(ReuseMiss::PartialFinalUnusableForContinuation),
+            ),
+            (ReuseKind::Exact, None),
+            (ReuseKind::Partial, None),
+            (ReuseKind::Fork, None),
+        ];
+        for (reuse, miss) in cases {
+            let mut ticket = m.enqueue();
+            ticket.admit(0, 0, reuse, miss);
+        }
+        let text = m.render();
+        assert!(text.contains("# TYPE nosia_prefix_reuse_requests_total counter\n"));
+        assert!(text.contains("# TYPE nosia_prefix_miss_total counter\n"));
+        for kind in ReuseKind::ALL {
+            let label = kind.label();
+            let want = match kind {
+                ReuseKind::Cold => 5,
+                _ => 1,
+            };
+            assert!(
+                text.contains(&format!(
+                    "nosia_prefix_reuse_requests_total{{kind=\"{label}\"}} {want}\n"
+                )),
+                "{label}"
+            );
+        }
+        for reason in ReuseMiss::ALL {
+            let label = reason.label();
+            assert!(
+                text.contains(&format!(
+                    "nosia_prefix_miss_total{{reason=\"{label}\"}} 1\n"
+                )),
+                "{label}"
+            );
+        }
     }
 }

@@ -1,6 +1,19 @@
 # Nosia Nano releases
 
 ## 9.0.0 — 270K and 512K candidate
+- Classify each admitted request's prefix reuse decision at admission as
+  `cold`, `exact`, `partial` or `fork`, and each cold miss as
+  `no-checkpoint`, `salt-or-client-mismatch`, `image-uncacheable`,
+  `score-fresh-prefill` or `partial-final-unusable-for-continuation`, mirroring
+  the reference `ReuseTaken`/`ReuseMiss` contract. Export
+  `nosia_prefix_reuse_requests_total{kind}` and
+  `nosia_prefix_miss_total{reason}` on `/metrics` without prompt text or
+  client identifiers; keep existing usage fields and `vllm:` counters
+  unchanged. `tests/cache_diag.py` now asserts the label deltas for exact
+  replay, aligned continuation, partial edits, the active-source fork, the
+  fresh-salt miss, the score miss, the no-checkpoint short cold prompt and the
+  883+3 partial-final-unusable-for-continuation miss.
+
 - Add `tests/cache_diag.py`, a live prefix cache reuse and miss diagnostic
   over HTTP. It measures cold prefill, exact replay, an aligned continuation,
   descending partial edits, fresh-salt and `prompt_logprobs=0` score misses,

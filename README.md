@@ -730,6 +730,8 @@ user identifiers, salts, tool arguments or credentials appear in labels.
 |---|---|
 | `vllm:num_requests_running`, `vllm:num_requests_waiting` | Admitted jobs and jobs awaiting a slot, including the input channel. |
 | `nosia_requests_total{outcome}` | Scheduler jobs completed, cancelled, failed (`error`) or rejected at submission. HTTP validation and auth errors are excluded. |
+| `nosia_prefix_reuse_requests_total{kind}` | Admitted jobs by prefix reuse decision recorded at admission: `cold` (nothing reused), `exact` (the restored state ends at the prompt's common prefix, including identical replay and continuation), `partial` (a lower checkpoint is restored and the gap replayed) or `fork` (an active source slot was copied). Every admitted job increments exactly one kind. |
+| `nosia_prefix_miss_total{reason}` | Cold jobs by miss reason: `no-checkpoint`, `salt-or-client-mismatch`, `image-uncacheable`, `score-fresh-prefill` or `partial-final-unusable-for-continuation`. Reused jobs add no miss; every cold job adds exactly one reason. |
 | `vllm:prompt_tokens_total`, `vllm:prompt_tokens_cached_total` | Prompt length including hits, and tokens reused, recorded at first token. `prefix_cache_queries_total` and `prefix_cache_hits_total` expose the same counts for the cache ratio. |
 | `nosia_prefill_computed_tokens_total` | New tokens processed per successful prefill block, including work on later cancellations. |
 | `vllm:generation_tokens_total` | Live engine output including reasoning and control tokens, before HTTP stop-string filtering. |
@@ -864,7 +866,9 @@ checks live prefix cache reuse and misses on an idle two-session server using
 with identical text and TTFT speedup, the aligned continuation, descending
 partial edits, fresh-salt and `prompt_logprobs=0` score misses, active-source
 fork clone timing and the known 883-token short-continuation gap, while
-checking `/metrics` counter deltas against every response usage. Run
+checking `/metrics` counter deltas against every response usage and asserting
+the per-label `nosia_prefix_reuse_requests_total{kind}` and
+`nosia_prefix_miss_total{reason}` decisions for each case. Run
 `python3 tests/cache_diag.py --self-test` offline in the CPU checks.
 
 For the optional 512K profile:

@@ -4,7 +4,7 @@ use crate::{
     chat::EOS,
     engine::{Checkpoints, Decoding, Engine, SLOTS, Staged, VERIFY},
     generation::{Generation, Selection, SparseDraft},
-    metrics::{Metrics, Outcome, Ticket},
+    metrics::{Metrics, Outcome, ReuseKind, ReuseMiss, Ticket},
 };
 use anyhow::{Result, anyhow, ensure};
 use std::{
@@ -68,9 +68,9 @@ pub struct Prompt {
 }
 
 impl Prompt {
+    // Token IDs encode image geometry, not content. This also covers
+    // active source slots and raw completion IDs equal to image markers.
     fn hit(&self, next: &Request, checkpoints: &Checkpoints) -> usize {
-        // Token IDs encode image geometry, not content. This also covers
-        // active source slots and raw completion IDs equal to image markers.
         if self.images.is_some()
             || next.prompt.images.is_some()
             || next.score
@@ -79,12 +79,16 @@ impl Prompt {
         {
             return 0;
         }
-        // Check each token at most once. A partial final window is usable
-        // only for an exact replay, never for a continuation.
+        self.token_hit(&next.prompt.ids, checkpoints)
+    }
+
+    // Check each token at most once. A partial final window is usable
+    // only for an exact replay, never for a continuation.
+    fn token_hit(&self, next_ids: &[u32], checkpoints: &Checkpoints) -> usize {
         let mut matched = 0;
         for &end in checkpoints {
-            if (end % BLOCK != 0 && end != next.prompt.ids.len())
-                || next.prompt.ids.get(matched..end) != Some(&self.ids[matched..end])
+            if (end % BLOCK != 0 && end != next_ids.len())
+                || next_ids.get(matched..end) != Some(&self.ids[matched..end])
             {
                 break;
             }
@@ -721,15 +725,17 @@ impl Slot {
         }
     }
 
-    fn hit(&self, request: &Request) -> usize {
+    fn published(&self) -> Option<&Prompt> {
         // Once the first token was emitted the prompt banks are immutable,
         // even while decode is appending K/V and updating the live state.
-        self.cache
-            .as_ref()
-            .or_else(|| {
-                let active = self.active.as_ref()?;
-                active.last.map(|_| &active.job.request.prompt)
-            })
+        self.cache.as_ref().or_else(|| {
+            let active = self.active.as_ref()?;
+            active.last.map(|_| &active.job.request.prompt)
+        })
+    }
+
+    fn hit(&self, request: &Request) -> usize {
+        self.published()
             .map_or(0, |prompt| prompt.hit(request, &self.checkpoints))
     }
 
@@ -752,6 +758,8 @@ struct Choice {
     slot: usize,
     source: usize,
     cached: usize,
+    reuse: ReuseKind,
+    miss: Option<ReuseMiss>,
 }
 
 struct Scheduler {
@@ -822,11 +830,83 @@ impl Scheduler {
         } else {
             source
         };
+        let (reuse, miss) = match (cached > 0)
+            .then(|| self.slots[source].published())
+            .flatten()
+        {
+            Some(prompt) => {
+                // Mirror the reference reuse contract: fork copies an active
+                // source, exact ends at the common prefix, partial replays
+                // the gap below it.
+                let lcp = prompt
+                    .ids
+                    .iter()
+                    .zip(request.prompt.ids.iter())
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                let reuse = if source != slot {
+                    ReuseKind::Fork
+                } else if lcp == prompt.ids.len() && cached == lcp {
+                    ReuseKind::Exact
+                } else {
+                    ReuseKind::Partial
+                };
+                (reuse, None)
+            }
+            None => (ReuseKind::Cold, Some(self.miss_reason(request))),
+        };
         Some(Choice {
             slot,
             source,
             cached,
+            reuse,
+            miss,
         })
+    }
+
+    // Record why a cold request could not reuse any published state.
+    fn miss_reason(&self, request: &Request) -> ReuseMiss {
+        let next = &request.prompt;
+        let candidates: Vec<(&Prompt, &Checkpoints)> = self
+            .slots
+            .iter()
+            .filter(|slot| slot.usable())
+            .filter_map(|slot| slot.published().map(|prompt| (prompt, &slot.checkpoints)))
+            .collect();
+        if next.images.is_some() || candidates.iter().any(|(prompt, _)| prompt.images.is_some()) {
+            return ReuseMiss::ImageUncacheable;
+        }
+        if request.score {
+            return ReuseMiss::ScoreFreshPrefill;
+        }
+        // A token-reusable candidate blocked only by salt or client.
+        if candidates
+            .iter()
+            .any(|(prompt, checkpoints)| prompt.token_hit(&next.ids, checkpoints) > 0)
+        {
+            return ReuseMiss::SaltOrClientMismatch;
+        }
+        for (prompt, checkpoints) in &candidates {
+            if prompt.client != next.client || prompt.cache_salt != next.cache_salt {
+                continue;
+            }
+            let lcp = prompt
+                .ids
+                .iter()
+                .zip(next.ids.iter())
+                .take_while(|(a, b)| a == b)
+                .count();
+            if checkpoints.iter().any(|&end| {
+                end > 0
+                    && end % BLOCK != 0
+                    && end != next.ids.len()
+                    && end <= lcp
+                    && end <= prompt.ids.len()
+            }) {
+                return ReuseMiss::PartialFinalUnusableForContinuation;
+            }
+        }
+        ReuseMiss::NoCheckpoint
     }
 
     fn admit_shortest(&mut self) -> Option<usize> {
@@ -864,10 +944,12 @@ impl Scheduler {
             slot,
             source,
             cached,
+            reuse,
+            miss,
         } = choice;
         let mut job = self.pending.remove(index);
         job._permit = job.state.queued.lock().unwrap().take();
-        job.ticket.admit(slot, cached);
+        job.ticket.admit(slot, cached, reuse, miss);
         let scores = if job.request.score {
             vec![0.0; job.request.prompt.ids.len()]
         } else {
@@ -2018,6 +2100,16 @@ mod tests {
             let next = submit(client, visual, 1)?;
             s.step(&mut model, &rx);
             assert_eq!(next.rx.try_recv()??.cached_tokens, 0);
+        }
+        assert_eq!(reuse_count(&q, ReuseKind::Cold), 5);
+        assert_eq!(reuse_count(&q, ReuseKind::Exact), 0);
+        assert_eq!(reuse_count(&q, ReuseKind::Partial), 0);
+        assert_eq!(reuse_count(&q, ReuseKind::Fork), 0);
+        assert_eq!(miss_count(&q, ReuseMiss::ImageUncacheable), 5);
+        for reason in ReuseMiss::ALL {
+            if reason != ReuseMiss::ImageUncacheable {
+                assert_eq!(miss_count(&q, reason), 0, "{}", reason.label());
+            }
         }
         drop(owner);
         drop((q, a, b));
@@ -3672,5 +3764,215 @@ mod tests {
         let last = output.rx.try_recv().unwrap().unwrap();
         assert_eq!(last.ids, [EOS, EOS]);
         assert!(last.finished);
+    }
+
+    fn metric_value(queue: &Queue, name: &str) -> u64 {
+        queue
+            .metrics
+            .render()
+            .lines()
+            .find_map(|line| {
+                let (key, value) = line.rsplit_once(' ')?;
+                (key == name).then(|| value.parse::<u64>().unwrap())
+            })
+            .unwrap_or_else(|| panic!("missing metric {name}"))
+    }
+
+    fn reuse_count(queue: &Queue, kind: ReuseKind) -> u64 {
+        metric_value(
+            queue,
+            &format!(
+                "nosia_prefix_reuse_requests_total{{kind=\"{}\"}}",
+                kind.label()
+            ),
+        )
+    }
+
+    fn miss_count(queue: &Queue, reason: ReuseMiss) -> u64 {
+        metric_value(
+            queue,
+            &format!("nosia_prefix_miss_total{{reason=\"{}\"}}", reason.label()),
+        )
+    }
+
+    fn shaped_request(ids: Vec<u32>, salt: &str, score: bool, limit: usize) -> Request {
+        Request {
+            prompt: Prompt {
+                ids: ids.into(),
+                images: None,
+                cache_salt: Some(salt.into()),
+                client: None,
+            },
+            decoding: Decoding::default(),
+            generation: None,
+            limit,
+            score,
+        }
+    }
+
+    #[test]
+    fn prefix_reuse_decisions_and_miss_reasons_are_counted_at_admission() -> Result<()> {
+        let (queue, rx) = queue_for(2);
+        let (mut scheduler, mut model) = (Scheduler::new(2), Mock::default());
+        let run = |scheduler: &mut Scheduler, model: &mut Mock, req: Request| -> Result<usize> {
+            let output = queue.submit(req)?;
+            for _ in 0..60 {
+                scheduler.step(model, &rx);
+                if let Some(chunk) = output.rx.try_iter().next() {
+                    let chunk = chunk?;
+                    assert!(chunk.finished);
+                    return Ok(chunk.cached_tokens);
+                }
+            }
+            panic!("request did not finish")
+        };
+        let untouched = || {
+            assert_eq!(reuse_count(&queue, ReuseKind::Partial), 0);
+            assert_eq!(reuse_count(&queue, ReuseKind::Fork), 0);
+        };
+
+        assert_eq!(
+            run(
+                &mut scheduler,
+                &mut model,
+                shaped_request(vec![7; 4], "a", false, 1)
+            )?,
+            0
+        );
+        assert_eq!(reuse_count(&queue, ReuseKind::Cold), 1);
+        assert_eq!(miss_count(&queue, ReuseMiss::NoCheckpoint), 1);
+        assert_eq!(
+            run(
+                &mut scheduler,
+                &mut model,
+                shaped_request(vec![7; 4], "a", false, 1)
+            )?,
+            4
+        );
+        assert_eq!(reuse_count(&queue, ReuseKind::Exact), 1);
+        untouched();
+        assert_eq!(miss_count(&queue, ReuseMiss::NoCheckpoint), 1);
+
+        assert_eq!(
+            run(
+                &mut scheduler,
+                &mut model,
+                shaped_request(vec![8; BLOCK], "b", false, 1)
+            )?,
+            0
+        );
+        assert_eq!(reuse_count(&queue, ReuseKind::Cold), 2);
+        assert_eq!(miss_count(&queue, ReuseMiss::NoCheckpoint), 2);
+        assert_eq!(
+            run(
+                &mut scheduler,
+                &mut model,
+                shaped_request(vec![8; BLOCK], "b", false, 1)
+            )?,
+            BLOCK
+        );
+        assert_eq!(
+            run(
+                &mut scheduler,
+                &mut model,
+                shaped_request(vec![8; BLOCK + 3], "b", false, 1)
+            )?,
+            BLOCK
+        );
+        assert_eq!(reuse_count(&queue, ReuseKind::Exact), 3);
+
+        assert_eq!(
+            run(
+                &mut scheduler,
+                &mut model,
+                shaped_request(vec![9; 2 * BLOCK], "c", false, 1)
+            )?,
+            0
+        );
+        let mut edited = vec![9; 2 * BLOCK];
+        edited[2 * BLOCK - 1] = 10;
+        assert_eq!(
+            run(
+                &mut scheduler,
+                &mut model,
+                shaped_request(edited, "c", false, 1)
+            )?,
+            BLOCK
+        );
+        assert_eq!(reuse_count(&queue, ReuseKind::Partial), 1);
+        assert_eq!(reuse_count(&queue, ReuseKind::Exact), 3);
+
+        assert_eq!(
+            run(
+                &mut scheduler,
+                &mut model,
+                shaped_request(vec![9; 2 * BLOCK], "d", false, 1)
+            )?,
+            0
+        );
+        assert_eq!(miss_count(&queue, ReuseMiss::SaltOrClientMismatch), 1);
+        assert_eq!(
+            run(
+                &mut scheduler,
+                &mut model,
+                shaped_request(vec![9; 2 * BLOCK], "c", true, 1)
+            )?,
+            0
+        );
+        assert_eq!(miss_count(&queue, ReuseMiss::ScoreFreshPrefill), 1);
+
+        assert_eq!(
+            run(
+                &mut scheduler,
+                &mut model,
+                shaped_request(vec![11; 883], "e", false, 1)
+            )?,
+            0
+        );
+        let mut continuation = vec![11; 883];
+        continuation.extend([4, 34, 35]);
+        assert_eq!(
+            run(
+                &mut scheduler,
+                &mut model,
+                shaped_request(continuation, "e", false, 1)
+            )?,
+            0
+        );
+        assert_eq!(
+            miss_count(&queue, ReuseMiss::PartialFinalUnusableForContinuation),
+            1
+        );
+        assert_eq!(reuse_count(&queue, ReuseKind::Cold), 7);
+        assert_eq!(reuse_count(&queue, ReuseKind::Fork), 0);
+        assert_eq!(reuse_count(&queue, ReuseKind::Partial), 1);
+        assert_eq!(reuse_count(&queue, ReuseKind::Exact), 3);
+        assert_eq!(miss_count(&queue, ReuseMiss::NoCheckpoint), 4);
+        assert_eq!(miss_count(&queue, ReuseMiss::ImageUncacheable), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn fork_decision_counts_live_source_copy() -> Result<()> {
+        let (queue, rx) = queue_for(2);
+        let (mut scheduler, mut model) = (Scheduler::new(2), Mock::default());
+        let source = queue.submit(shaped_request(vec![21; BLOCK], "fork", false, 5))?;
+        scheduler.step(&mut model, &rx);
+        assert!(!source.rx.try_recv()??.finished);
+        assert_eq!(reuse_count(&queue, ReuseKind::Cold), 1);
+        assert_eq!(miss_count(&queue, ReuseMiss::NoCheckpoint), 1);
+        let fork = queue.submit(shaped_request(vec![21; BLOCK], "fork", false, 1))?;
+        scheduler.step(&mut model, &rx);
+        let chunk = fork.rx.try_recv()??;
+        assert_eq!(chunk.cached_tokens, BLOCK);
+        assert!(chunk.finished);
+        assert_eq!(reuse_count(&queue, ReuseKind::Fork), 1);
+        assert_eq!(reuse_count(&queue, ReuseKind::Cold), 1);
+        assert_eq!(reuse_count(&queue, ReuseKind::Exact), 0);
+        assert_eq!(reuse_count(&queue, ReuseKind::Partial), 0);
+        assert_eq!(model.copies.len(), 1);
+        assert_eq!(miss_count(&queue, ReuseMiss::SaltOrClientMismatch), 0);
+        assert_eq!(miss_count(&queue, ReuseMiss::ScoreFreshPrefill), 0);
+        Ok(())
     }
 }

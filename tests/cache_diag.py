@@ -7,7 +7,8 @@ Use NANO_BASE_URL and NANO_API_KEY_FILE as in nano_http.py. The report covers
 cold prefill, exact replay, an aligned continuation, descending partial edits,
 a fresh-salt miss, a prompt_logprobs=0 score miss, an active-source fork and
 the known 883-token short-continuation gap. Every request checks the /metrics
-counter deltas against its usage. The server must be idle with at least two
+counter deltas against its usage and attributes the admitted reuse decision
+kind and cold miss reason labels. The server must be idle with at least two
 sessions.
 """
 
@@ -37,6 +38,26 @@ COPY_SECONDS = "nosia_prefix_copy_seconds_sum"
 RUNNING = "vllm:num_requests_running"
 WAITING = "vllm:num_requests_waiting"
 SESSIONS = "nosia_sessions"
+REUSE = "nosia_prefix_reuse_requests_total"
+MISS = "nosia_prefix_miss_total"
+REUSE_KINDS = ("cold", "exact", "partial", "fork")
+MISS_REASONS = (
+    "no-checkpoint",
+    "salt-or-client-mismatch",
+    "image-uncacheable",
+    "score-fresh-prefill",
+    "partial-final-unusable-for-continuation",
+)
+
+
+def reuse_series(kind):
+    return f'{REUSE}{{kind="{kind}"}}'
+
+
+def miss_series(reason):
+    return f'{MISS}{{reason="{reason}"}}'
+
+
 REQUIRED_METRICS = (
     QUERIES,
     HITS,
@@ -48,6 +69,8 @@ REQUIRED_METRICS = (
     RUNNING,
     WAITING,
     SESSIONS,
+    *(reuse_series(kind) for kind in REUSE_KINDS),
+    *(miss_series(reason) for reason in MISS_REASONS),
 )
 
 
@@ -94,7 +117,7 @@ def check_idle(samples):
     require(samples[SESSIONS] >= 2, "active-source fork needs at least two sessions")
 
 
-def check_window(before, after, rows, *, forks=0):
+def check_window(before, after, rows, *, forks=0, kinds=None, misses=None):
     prompt = sum(row["prompt_tokens"] for row in rows)
     cached = sum(row["cached"] for row in rows)
     computed = sum(row["computed"] for row in rows)
@@ -115,6 +138,49 @@ def check_window(before, after, rows, *, forks=0):
         require(seconds > 0, "prefix copy counter did not advance")
     else:
         require(seconds == 0, "unexpected prefix copy during a non-fork request")
+    reuse_delta = {}
+    for kind in REUSE_KINDS:
+        name = reuse_series(kind)
+        delta = after[name] - before[name]
+        require(delta >= 0, f"negative reuse decision delta for {kind}")
+        reuse_delta[kind] = delta
+    miss_delta = {}
+    for reason in MISS_REASONS:
+        name = miss_series(reason)
+        delta = after[name] - before[name]
+        require(delta >= 0, f"negative miss decision delta for {reason}")
+        miss_delta[reason] = delta
+    total_reuse = sum(reuse_delta.values())
+    require(
+        total_reuse == len(rows),
+        f"reuse decisions {total_reuse} != {len(rows)} admitted requests",
+    )
+    require(
+        sum(miss_delta.values()) == reuse_delta["cold"],
+        "cold reuse decisions must each record exactly one miss reason",
+    )
+    if kinds is not None:
+        require(
+            set(kinds) <= set(REUSE_KINDS),
+            f"unknown reuse kind in expectation: {sorted(set(kinds) - set(REUSE_KINDS))}",
+        )
+        for kind in REUSE_KINDS:
+            want = kinds.get(kind, 0)
+            require(
+                reuse_delta[kind] == want,
+                f"reuse kind {kind}: delta {reuse_delta[kind]} != {want}",
+            )
+    if misses is not None:
+        require(
+            set(misses) <= set(MISS_REASONS),
+            f"unknown miss reason in expectation: {sorted(set(misses) - set(MISS_REASONS))}",
+        )
+        for reason in MISS_REASONS:
+            want = misses.get(reason, 0)
+            require(
+                miss_delta[reason] == want,
+                f"miss reason {reason}: delta {miss_delta[reason]} != {want}",
+            )
 
 
 def tokenize(http, text):
@@ -303,29 +369,44 @@ def run(http, *, prompt_tokens=8192, output_tokens=16, verbose=False):
         if verbose:
             print(f"cache_diag: {message}", file=sys.stderr)
 
-    def stream(name, ids, salt, max_tokens, on_first=None):
+    def stream(
+        name,
+        ids,
+        salt,
+        max_tokens,
+        on_first=None,
+        kinds=None,
+        misses=None,
+    ):
         log(name)
         before = snapshot(http)
         row = measure_stream(
             http, ids, salt, max_tokens=max_tokens, on_first=on_first
         )
         after = snapshot(http)
-        check_window(before, after, [row])
+        check_window(before, after, [row], kinds=kinds, misses=misses)
         return row
 
-    def score(name, ids, salt):
+    def score(name, ids, salt, kinds=None, misses=None):
         log(name)
         before = snapshot(http)
         row = measure_score(http, ids, salt)
         after = snapshot(http)
-        check_window(before, after, [row])
+        check_window(before, after, [row], kinds=kinds, misses=misses)
         return row
 
     salt = secrets.token_hex(16)
-    cold = stream("cold", base, salt, output_tokens)
+    cold = stream("cold", base, salt, output_tokens, kinds={"cold": 1})
     require(cold["cached"] == 0, "cold prompt unexpectedly reused the cache")
 
-    warm = stream("exact replay", base, salt, output_tokens)
+    warm = stream(
+        "exact replay",
+        base,
+        salt,
+        output_tokens,
+        kinds={"exact": 1},
+        misses={},
+    )
     require(
         warm["cached"] == prompt_tokens,
         f"exact replay cached {warm['cached']} of {prompt_tokens}",
@@ -339,7 +420,14 @@ def run(http, *, prompt_tokens=8192, output_tokens=16, verbose=False):
     measured_speedup = speedup(cold, warm)
 
     continuation_ids = base + [4, 34, 35]
-    continuation = stream("continuation", continuation_ids, salt, output_tokens)
+    continuation = stream(
+        "continuation",
+        continuation_ids,
+        salt,
+        output_tokens,
+        kinds={"exact": 1},
+        misses={},
+    )
     aligned = prompt_tokens // BLOCK * BLOCK
     require(
         continuation["cached"] == aligned,
@@ -351,16 +439,36 @@ def run(http, *, prompt_tokens=8192, output_tokens=16, verbose=False):
     )
 
     salt_miss = secrets.token_hex(16)
-    salt_miss_row = stream("fresh-salt miss", base, salt_miss, output_tokens)
+    salt_miss_row = stream(
+        "fresh-salt miss",
+        base,
+        salt_miss,
+        output_tokens,
+        kinds={"cold": 1},
+        misses={"salt-or-client-mismatch": 1},
+    )
     require(salt_miss_row["cached"] == 0, "fresh salt reused cached tokens")
     require(salt_miss_row["text"] == cold["text"], "fresh-salt miss changed text")
 
-    score_row = score("score miss", base, salt)
+    score_row = score(
+        "score miss",
+        base,
+        salt,
+        kinds={"cold": 1},
+        misses={"score-fresh-prefill": 1},
+    )
     require(score_row["cached"] == 0, "prompt_logprobs=0 request reused cached tokens")
     require(score_row["computed"] == prompt_tokens, "score computed wrong token count")
 
     salt_partial = secrets.token_hex(16)
-    partial_base = stream("partial base", base, salt_partial, output_tokens)
+    partial_base = stream(
+        "partial base",
+        base,
+        salt_partial,
+        output_tokens,
+        kinds={"cold": 1},
+        misses={"salt-or-client-mismatch": 1},
+    )
     require(partial_base["cached"] == 0, "partial edit base was not cold")
     positions = edit_positions(prompt_tokens)
     require(
@@ -373,7 +481,28 @@ def run(http, *, prompt_tokens=8192, output_tokens=16, verbose=False):
     for position in positions:
         edited = base.copy()
         edited[position] = next(token for token in filler if token != base[position])
-        row = stream(f"partial edit at {position}", edited, salt_partial, output_tokens)
+        log(f"partial edit at {position}")
+        before = snapshot(http)
+        row = measure_stream(
+            http, edited, salt_partial, max_tokens=output_tokens
+        )
+        after = snapshot(http)
+        if row["cached"] > 0:
+            check_window(
+                before,
+                after,
+                [row],
+                kinds={"partial": 1},
+                misses={},
+            )
+        else:
+            check_window(
+                before,
+                after,
+                [row],
+                kinds={"cold": 1},
+                misses={"no-checkpoint": 1},
+            )
         require(
             row["cached"] % BLOCK == 0,
             f"partial edit at {position}: cached {row['cached']} is not aligned",
@@ -393,16 +522,37 @@ def run(http, *, prompt_tokens=8192, output_tokens=16, verbose=False):
 
     short_base = build_prompt(SHORT_TOKENS, filler, task)
     salt_short = secrets.token_hex(16)
-    short_cold = stream("short cold", short_base, salt_short, output_tokens)
+    short_cold = stream(
+        "short cold",
+        short_base,
+        salt_short,
+        output_tokens,
+        kinds={"cold": 1},
+        misses={"no-checkpoint": 1},
+    )
     require(short_cold["cached"] == 0, "short prompt was not cold")
-    short_exact = stream("short exact replay", short_base, salt_short, output_tokens)
+    short_exact = stream(
+        "short exact replay",
+        short_base,
+        salt_short,
+        output_tokens,
+        kinds={"exact": 1},
+        misses={},
+    )
     require(
         short_exact["cached"] == SHORT_TOKENS,
         f"short exact replay cached {short_exact['cached']}",
     )
     require(short_exact["text"] == short_cold["text"], "short replay changed text")
     short_ids = short_base + [4, 34, 35]
-    short_cont = stream("short continuation", short_ids, salt_short, output_tokens)
+    short_cont = stream(
+        "short continuation",
+        short_ids,
+        salt_short,
+        output_tokens,
+        kinds={"cold": 1},
+        misses={"partial-final-unusable-for-continuation": 1},
+    )
     require(
         short_cont["cached"] == 0,
         "short 883+3 continuation is no longer 0; update cache_diag after prompt-end reuse",
@@ -427,7 +577,13 @@ def run(http, *, prompt_tokens=8192, output_tokens=16, verbose=False):
         fork_row = measure_stream(http, base, salt_fork, max_tokens=output_tokens)
         source_row = future.result()
     after = snapshot(http)
-    check_window(before, after, [source_row, fork_row], forks=1)
+    check_window(
+        before,
+        after,
+        [source_row, fork_row],
+        forks=1,
+        kinds={"cold": 1, "fork": 1},
+    )
     require(source_row["cached"] == 0, "fork source was not cold")
     require(
         fork_row["cached"] == prompt_tokens,
@@ -528,8 +684,15 @@ def self_test():
             WAITING: 0,
             SESSIONS: 2,
         }
+        for kind in REUSE_KINDS:
+            values[reuse_series(kind)] = 0
+        for reason in MISS_REASONS:
+            values[miss_series(reason)] = 0
         values.update(overrides)
         return values
+
+    for name in REQUIRED_METRICS:
+        test.assertIn(name, metrics())
 
     check_idle(metrics())
     with test.assertRaises(ValueError):
@@ -555,15 +718,36 @@ def self_test():
             PROMPT_COUNTER: 100,
             CACHED_COUNTER: 60,
             COMPUTED_COUNTER: 40,
+            reuse_series("exact"): 1,
         }
     )
-    check_window(before, after, [row])
+    check_window(
+        before, after, [row], kinds={"exact": 1}, misses={}
+    )
     drifted = dict(after)
     drifted[COMPUTED_COUNTER] += 1
     with test.assertRaises(ValueError):
-        check_window(before, drifted, [row])
+        check_window(before, drifted, [row], kinds={"exact": 1})
     with test.assertRaises(ValueError):
         check_window(before, after, [row], forks=1)
+    missing_decision = metrics(
+        **{
+            QUERIES: 100,
+            HITS: 60,
+            PROMPT_COUNTER: 100,
+            CACHED_COUNTER: 60,
+            COMPUTED_COUNTER: 40,
+        }
+    )
+    with test.assertRaises(ValueError):
+        check_window(before, missing_decision, [row])
+    wrong_kind = dict(after)
+    wrong_kind[reuse_series("exact")] = 0
+    wrong_kind[reuse_series("partial")] = 1
+    with test.assertRaises(ValueError):
+        check_window(before, wrong_kind, [row], kinds={"exact": 1})
+    with test.assertRaises(ValueError):
+        check_window(before, after, [row], kinds={"bogus": 1})
 
     cold_row = {**row, "cached": 0, "computed": 100}
     fork_row = {**row, "cached": 100, "computed": 0}
@@ -577,13 +761,60 @@ def self_test():
             COMPUTED_COUNTER: 100,
             COPY_COUNT: 1,
             COPY_SECONDS: 0.25,
+            reuse_series("cold"): 1,
+            reuse_series("fork"): 1,
+            miss_series("no-checkpoint"): 1,
         }
     )
-    check_window(fork_before, fork_after, [cold_row, fork_row], forks=1)
+    check_window(
+        fork_before,
+        fork_after,
+        [cold_row, fork_row],
+        forks=1,
+        kinds={"cold": 1, "fork": 1},
+        misses={"no-checkpoint": 1},
+    )
     no_copy = dict(fork_after)
     no_copy[COPY_COUNT] = fork_before[COPY_COUNT]
     with test.assertRaises(ValueError):
-        check_window(fork_before, no_copy, [cold_row, fork_row], forks=1)
+        check_window(
+            fork_before,
+            no_copy,
+            [cold_row, fork_row],
+            forks=1,
+            kinds={"cold": 1, "fork": 1},
+        )
+    no_miss = dict(fork_after)
+    no_miss[miss_series("no-checkpoint")] = 0
+    with test.assertRaises(ValueError):
+        check_window(
+            fork_before,
+            no_miss,
+            [cold_row, fork_row],
+            forks=1,
+            kinds={"cold": 1, "fork": 1},
+        )
+    cold_before = metrics()
+    cold_after = metrics(
+        **{
+            QUERIES: 100,
+            HITS: 0,
+            PROMPT_COUNTER: 100,
+            CACHED_COUNTER: 0,
+            COMPUTED_COUNTER: 100,
+            reuse_series("cold"): 1,
+            miss_series("score-fresh-prefill"): 1,
+        }
+    )
+    check_window(
+        cold_before,
+        cold_after,
+        [cold_row],
+        kinds={"cold": 1},
+        misses={"score-fresh-prefill": 1},
+    )
+    with test.assertRaises(ValueError):
+        check_window(cold_before, cold_after, [cold_row], misses={"bogus": 1})
 
     report = row_report(row)
     test.assertEqual(
