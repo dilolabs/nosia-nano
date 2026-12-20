@@ -40,7 +40,13 @@ __global__ void save_taps(const BF *proj, float *history, int width) {
 
 inline cudaError_t prefill_recurrence(const GdpInput *input, const float *v,
                                       const GdpCoefficients *coeff, float *state, float *out, int n,
-                                      Midpoints<float> mid, cudaStream_t stream) {
+                                      Midpoints<float> mid, cudaStream_t stream,
+                                      bool prefetch = false) {
+    if (prefetch && cold_pass(n, true)) {
+        prompt_recurrent<true, true><<<dim3(4, 24), 128, 0, stream>>>(
+            input, v, coeff, state, out, n, mid[0], mid[1], mid[2]);
+        return cudaGetLastError();
+    }
     int start = 0;
     auto run = [&](int end) {
         prompt_recurrent<<<dim3(8, 24), 64, 0, stream>>>(input + start * 24, v + start * V,
@@ -85,10 +91,11 @@ struct GdpStream {
     }
     cudaError_t enqueue(const GdpInput *input, const float *v, const GdpCoefficients *coeff,
                         float *state, float *out, int n, Midpoints<float> mid,
-                        bool cold_pair = false) {
+                        bool cold_pair = false, bool prefetch = false) {
         // Keep the recurrence resident while the expert projections run.
-        // The standalone path is faster with separate checkpoint copies.
         if (cold_pass(n, cold_pair)) {
+            if (prefetch)
+                return prefill_recurrence(input, v, coeff, state, out, n, mid, stream, true);
             if (mid[0] || mid[1] || mid[2])
                 prompt_recurrent<true><<<dim3(4, 24), 128, 0, stream>>>(
                     input, v, coeff, state, out, n, mid[0], mid[1], mid[2]);
@@ -100,12 +107,12 @@ struct GdpStream {
     }
     cudaError_t start(const GdpInput *input, const float *v, const GdpCoefficients *coeff,
                       float *state, float *out, int n, Midpoints<float> mid = {},
-                      bool cold_pair = false) {
+                      bool cold_pair = false, bool prefetch = false) {
         if (auto rc = cudaEventRecord(ready, cudaStreamPerThread))
             return rc;
         if (auto rc = cudaStreamWaitEvent(stream, ready))
             return rc;
-        if (auto rc = enqueue(input, v, coeff, state, out, n, mid, cold_pair))
+        if (auto rc = enqueue(input, v, coeff, state, out, n, mid, cold_pair, prefetch))
             return rc;
         return cudaEventRecord(done, stream);
     }
@@ -415,7 +422,14 @@ __device__ inline uint4 expert_fragment(const uint8_t *ptr) {
     return p;
 }
 
-template <bool Second, bool Fixed = false, int width = 16, bool Linear = false, bool Vector = false>
+// In the cold path each group owns 32 stripes of 128 features. W2 reads
+// all 16 assignments and their scales together for each pair of MMAs.
+constexpr int expert_stripe = 16 * (64 + 4);
+constexpr int expert_panel = 32 * expert_stripe;
+static_assert(expert_panel == 16 * expert_pitch(4096));
+
+template <bool Second, bool Fixed = false, int width = 16, bool Linear = false, bool Vector = false,
+          bool Panel = false>
 __global__ void grouped_fp4(const uint8_t *w, const uint8_t *scales, const uint8_t *x,
                             const Groups *groups, std::conditional_t<Second, BF, uint8_t> *out,
                             int rows, int cols) {
@@ -428,7 +442,9 @@ __global__ void grouped_fp4(const uint8_t *w, const uint8_t *scales, const uint8
     Group g = groups->tiles[blockIdx.y];
     int lane = threadIdx.x % 32, sub = lane % 4, r = lane / 4;
     int tile = blockIdx.z * gridDim.x + blockIdx.x;
-    int row = tile * 64 + (threadIdx.x / 32) * 16 + r;
+    constexpr int span = Panel && !Second ? 128 : 64;
+    static_assert(!Panel || (Fixed && Linear && width == 16 && (Vector || !Second)));
+    int row = tile * span + (threadIdx.x / 32) * 16 + r;
     int index = g.expert * rows + row;
     static_assert(width == 16 || width == 32);
     const uint8_t *inputs[width / 8];
@@ -438,7 +454,10 @@ __global__ void grouped_fp4(const uint8_t *w, const uint8_t *scales, const uint8
         // streams consecutive rows; only its final output needs scattering.
         int offset = g.begin + r + 8 * j;
         int slot = r + 8 * j < g.count ? (Second && Linear ? offset : groups->slots[offset]) : 0;
-        inputs[j] = x + (Second ? slot : slot / 10) * expert_pitch(cols);
+        if constexpr (Panel && Second)
+            inputs[j] = x + blockIdx.y * expert_panel;
+        else
+            inputs[j] = x + (Second ? slot : slot / 10) * expert_pitch(cols);
     }
     w += size_t(index - r) * (cols / 2) + r * 64;
     scales += (index - r) * (cols / 32) + r * 4;
@@ -460,11 +479,18 @@ __global__ void grouped_fp4(const uint8_t *w, const uint8_t *scales, const uint8
             uint4 u;
             unsigned sb;
             const uint8_t *in = inputs[j];
-            memcpy(&u, __builtin_assume_aligned(in + i / 2 + sub * 16, 16), 16);
-            if constexpr (Fixed)
-                memcpy(&sb, __builtin_assume_aligned(in + cols / 2 + i / 32, 4), 4);
-            else
-                memcpy(&sb, in + cols / 2 + i / 32, 4);
+            if constexpr (Panel && Second) {
+                int assignment = r + 8 * j;
+                in += (i / 128) * expert_stripe;
+                u = expert_fragment(in + assignment * 64 + sub * 16);
+                memcpy(&sb, __builtin_assume_aligned(in + 1024 + assignment * 4, 4), 4);
+            } else {
+                u = expert_fragment(in + i / 2 + sub * 16);
+                if constexpr (Fixed)
+                    memcpy(&sb, __builtin_assume_aligned(in + cols / 2 + i / 32, 4), 4);
+                else
+                    memcpy(&sb, in + cols / 2 + i / 32, 4);
+            }
             asm("mma.sync.aligned.m16n8k64.row.col.kind::mxf4.block_scale.scale_vec::2X.f32.e2m1."
                 "e2m1.f32.ue8m0 "
                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {0,0}, {%11}, {0,0};"
@@ -480,14 +506,14 @@ __global__ void grouped_fp4(const uint8_t *w, const uint8_t *scales, const uint8
     if constexpr (!Second || Vector) {
         // Transpose the fragments in shared memory for either W1 packing
         // or contiguous 16-byte writes to the original W2 routing slots.
-        __shared__ __align__(16) BF temp[width][72];
+        __shared__ __align__(16) BF temp[width][span + 8];
 #pragma unroll
         for (int j = 0; j < width / 8; j++) {
 #pragma unroll
             for (int k = 0; k < 2; k++) {
                 int assignment = 8 * j + 2 * sub + k;
-                temp[assignment][row % 64] = expert_output<Second>(v[j][k]);
-                temp[assignment][row % 64 + 8] = expert_output<Second>(v[j][k + 2]);
+                temp[assignment][row % span] = expert_output<Second>(v[j][k]);
+                temp[assignment][row % span + 8] = expert_output<Second>(v[j][k + 2]);
             }
         }
         __syncthreads();
@@ -503,10 +529,12 @@ __global__ void grouped_fp4(const uint8_t *w, const uint8_t *scales, const uint8
             }
         } else {
 #pragma unroll
-            for (int assign = threadIdx.x / 8; assign < width; assign += 16) {
-                if (assign >= g.count)
+            for (int assign = threadIdx.x / (span / 8); assign < width; assign += 16) {
+                // Fill the last panel completely. The W2 scatter above
+                // writes only the assignments that actually exist.
+                if (!Panel && assign >= g.count)
                     return;
-                int l = threadIdx.x % 8;
+                int l = threadIdx.x % (span / 8);
                 float data[8], peak = 0;
 #pragma unroll
                 for (int i = 0; i < 8; i++) {
@@ -524,12 +552,20 @@ __global__ void grouped_fp4(const uint8_t *w, const uint8_t *scales, const uint8
                     auto pair = make_float2(data[2 * i] * inv, data[2 * i + 1] * inv);
                     bits |= unsigned(__nv_fp4x2_e2m1(pair).__x) << (i * 8);
                 }
-                int slot = Linear ? g.begin + assign : groups->slots[g.begin + assign];
-                uint8_t *base = out + slot * expert_pitch(rows);
-                if (!(l % 4))
-                    base[rows / 2 + tile * 2 + l / 4] = e;
-                int dst = tile / 2 * 64 + (l % 4) * 16 + (tile % 2) * 8 + (l / 4) * 4;
-                memcpy(__builtin_assume_aligned(base + dst, 4), &bits, 4);
+                if constexpr (Panel) {
+                    auto *base = out + blockIdx.y * expert_panel + tile * expert_stripe;
+                    if (!(l % 4))
+                        base[1024 + assign * 4 + l / 4] = e;
+                    int dst = assign * 64 + (l % 4) * 16 + (l / 4) * 4;
+                    memcpy(__builtin_assume_aligned(base + dst, 4), &bits, 4);
+                } else {
+                    int slot = Linear ? g.begin + assign : groups->slots[g.begin + assign];
+                    uint8_t *base = out + slot * expert_pitch(rows);
+                    if (!(l % 4))
+                        base[rows / 2 + tile * 2 + l / 4] = e;
+                    int dst = tile / 2 * 64 + (l % 4) * 16 + (tile % 2) * 8 + (l / 4) * 4;
+                    memcpy(__builtin_assume_aligned(base + dst, 4), &bits, 4);
+                }
             }
         }
     } else {
@@ -555,6 +591,15 @@ constexpr int grid[] = {4, 8, 16, 8, 16, 32, 64, 16, 16, 16};
 constexpr int width(int v) { return v == 3 || v == 4 ? 32 : 16; }
 constexpr bool linear(int v) { return v == 7 || v == 9; }
 constexpr bool vector(int v) { return v == 8 || v == 9; }
+
+inline void panels(int n, const uint8_t *w1, const uint8_t *s1, const uint8_t *w2,
+                   const uint8_t *s2, const uint8_t *x, const Groups *groups, uint8_t *mid, BF *y) {
+    int tiles = group_limit(n);
+    grouped_fp4<false, true, 16, true, false, true>
+        <<<dim3(8, tiles, 4), 256>>>(w1, s1, x, groups, mid, 4096, 768);
+    grouped_fp4<true, true, 16, true, true, true>
+        <<<dim3(12, tiles), 128>>>(w2, s2, mid, groups, y, 768, 4096);
+}
 
 inline void project(int v, int n, const uint8_t *w1, const uint8_t *s1, const uint8_t *w2,
                     const uint8_t *s2, const uint8_t *x, const Groups *groups, uint8_t *mid,
@@ -606,6 +651,7 @@ template <int N> struct alignas(16) Rows {
     Route route[N];
 };
 static_assert(sizeof(Rows<CHUNK>::intermediate) >= CHUNK * 10 * expert_pitch(4096));
+static_assert(sizeof(Rows<CHUNK>::intermediate) >= group_limit(CHUNK) * expert_panel);
 constexpr int ATTN_TILE = 64;
 struct Prompt {
     uint32_t ids[CONTEXT];

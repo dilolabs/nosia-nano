@@ -108,6 +108,43 @@ void check_recurrence(Prompt *p) {
             }
         }
     }
+    if constexpr (CHUNK > PAIR_ROWS) {
+        for (int n : {PAIR_ROWS, CHUNK}) {
+            const float *end = n == CHUNK ? final : mid + GDP_SIZE;
+            for (int mask = 0; mask < (1 << (n / WINDOW - 1)); ++mask) {
+                Midpoints<float> points{};
+                for (int j = 0; j < cuts; ++j)
+                    if (mask & (1 << j))
+                        points[j] = saved + j * GDP_SIZE;
+                for (bool overlap : {false, true}) {
+                    for (int i = 0; i < GDP_SIZE; ++i)
+                        state[i] = ((i * 11) % 29 - 14) / 128.f;
+                    assert(!cudaMemset(saved, 255, cuts * GDP_SIZE * sizeof(float)));
+                    assert(!cudaMemset(p->rows.mixed, 255, n * 1536 * sizeof(float)));
+                    if (overlap) {
+                        assert(!gdp.start(p->gdp, p->rows.v, p->coeff, state, p->rows.mixed, n,
+                                          points, n == PAIR_ROWS, true));
+                        assert(!gdp.join());
+                    } else {
+                        assert(!prefill_recurrence(p->gdp, p->rows.v, p->coeff, state,
+                                                   p->rows.mixed, n, points, cudaStreamPerThread,
+                                                   true));
+                    }
+                    assert(!cudaDeviceSynchronize());
+                    assert(!memcmp(expected, p->rows.mixed, n * 1536 * sizeof(float)));
+                    assert(!memcmp(state, end, GDP_SIZE * sizeof(float)));
+                    for (int j = 0; j < cuts; ++j) {
+                        auto *bytes = reinterpret_cast<unsigned char *>(saved + j * GDP_SIZE);
+                        if (points[j])
+                            assert(!memcmp(bytes, mid + j * GDP_SIZE, GDP_SIZE * sizeof(float)));
+                        else
+                            assert(std::all_of(bytes, bytes + GDP_SIZE * sizeof(float),
+                                               [](unsigned char b) { return b == 255; }));
+                    }
+                }
+            }
+        }
+    }
     for (float *x : {state, mid, final, expected, saved})
         assert(!cudaFree(x));
 

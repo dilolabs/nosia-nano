@@ -855,17 +855,22 @@ struct Engine {
             group_routes<<<1, 512>>>(r->route, g, n);
         if (fast)
             quant_expert<768><<<n * 3, 128>>>(prompt->result, prompt->low);
+        const bool panels = grouping && gb10_kernels && cold_pass(n, gemm.cold_pair);
         if (state && gdp.start(prompt->gdp, r->v, prompt->coeff, state, r->mixed, n, mid,
-                               gemm.cold_pair)) {
+                               gemm.cold_pair, panels)) {
             gemm.status = CUBLAS_STATUS_EXECUTION_FAILED;
             return;
         }
         if (fast) {
             auto *bytes = reinterpret_cast<uint8_t *>(r->intermediate);
-            // Keep W1 in expert order and scatter vectorized W2 only.
-            int grid = cold_pass(n, gemm.cold_pair) && grouping ? 9 : group_trial;
-            prefill_trial::project(grid, n, base + w[15], base + w[16], base + w[17],
-                                   base + w[18], prompt->low, g, bytes, prompt->result);
+            if (panels)
+                prefill_trial::panels(n, base + w[15], base + w[16], base + w[17], base + w[18],
+                                      prompt->low, g, bytes, prompt->result);
+            else {
+                int grid = cold_pass(n, gemm.cold_pair) && grouping ? 9 : group_trial;
+                prefill_trial::project(grid, n, base + w[15], base + w[16], base + w[17],
+                                       base + w[18], prompt->low, g, bytes, prompt->result);
+            }
         } else {
             // Visit all groups of the same expert before advancing 64 rows.
             grouped_mv<false><<<dim3(1, group_limit(n), 64), 128>>>(
@@ -998,6 +1003,7 @@ struct Engine {
                                         r->shortcut);
             }
             if (l.kind == 'M') {
+                const bool cold = fast && gb10_kernels && cold_pass(n, cold_pair);
                 auto convolve = [&](float *x, int offset, int cols, int slot) {
                     float *h = s->history + l.slot * TAPS + offset;
                     if constexpr (block) {
@@ -1013,7 +1019,6 @@ struct Engine {
                                 save_taps<<<dim3(cols / 256, 3), 256>>>(
                                     prompt->result + j * WINDOW * cols,
                                     mid[j]->history + l.slot * TAPS + offset, cols);
-                        bool cold = fast && gb10_kernels && cold_pass(n, cold_pair);
                         if (slot == 4) {
                             auto query = cold ? gdp_conv<true, true> : gdp_conv<true>;
                             query<<<3 * n, 256>>>(prompt->result, h, weight(w[8]), n, r->dt,
@@ -1071,7 +1076,7 @@ struct Engine {
                         if (gemm.status != CUBLAS_STATUS_SUCCESS)
                             return gemm.status;
                     } else if (prefill_recurrence(prompt->gdp, r->v, prompt->coeff, state, r->mixed,
-                                                  n, saved, cudaStreamPerThread))
+                                                  n, saved, cudaStreamPerThread, cold))
                         return CUBLAS_STATUS_EXECUTION_FAILED;
                     int packing = fast && gb10_fusion ? gate_packing::mode(n) : 0;
                     if (packing)

@@ -6,6 +6,7 @@
 #include <cuda_fp4.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
+#include <type_traits>
 
 using BF = __nv_bfloat16;
 constexpr int D = 3072, VOCAB = 262144, WINDOW = 2048;
@@ -337,7 +338,7 @@ __global__ void gdp_conv(const BF *proj, float *history, const BF *weight, int n
     }
 }
 
-template <bool Save = false>
+template <bool Save = false, bool Pair = false>
 __global__ void prompt_recurrent(const GdpInput *__restrict__ packed, const float *__restrict__ v,
                                  const GdpCoefficients *__restrict__ coeff,
                                  float *__restrict__ state, float *__restrict__ out, int n,
@@ -359,7 +360,7 @@ __global__ void prompt_recurrent(const GdpInput *__restrict__ packed, const floa
                 dst[row * 128 + lane + 8 * r + 32 * i] = x[r][i];
     };
     struct Step {
-        GdpVector vec[4][4];
+        std::conditional_t<Pair, uint2, GdpVector> vec[4][4];
         GdpCoefficients c;
         float value[3];
     };
@@ -370,19 +371,23 @@ __global__ void prompt_recurrent(const GdpInput *__restrict__ packed, const floa
 #pragma unroll
         for (int z = 0; z < 4; z++) {
 #pragma unroll
-            for (int r = 0; r < 4; ++r)
-                step.vec[r][z] = packed[idx].vectors[z][lane + 8 * r];
+            for (int r = 0; r < 4; ++r) {
+                const auto *src = &packed[idx].vectors[z][lane + 8 * r];
+                if constexpr (Pair) {
+                    // Keep the 64-bit loads ahead of both dependent updates.
+                    // The convolution has finished on the producing stream.
+                    auto &bits = step.vec[r][z];
+                    asm volatile("ld.global.nc.v2.u32 {%0,%1}, [%2];"
+                                 : "=r"(bits.x), "=r"(bits.y) : "l"(src));
+                } else
+                    step.vec[r][z] = *src;
+            }
             if (z < 3)
                 step.value[z] = v[(idx * 3 + z) * 64 + j];
         }
         return step;
     };
-    // Load the next step while the current recurrent update is in flight.
-    Step next = load(0);
-#pragma unroll 1
-    for (int t = 0; t < n; t++) {
-        Step step = next;
-        next = load(min(t + 1, n - 1));
+    auto advance = [&](const Step &step, int t) {
         auto c = step.c;
 #pragma unroll
         for (int r = 0; r < 4; ++r)
@@ -393,12 +398,23 @@ __global__ void prompt_recurrent(const GdpInput *__restrict__ packed, const floa
         for (int z = 0; z < 4; z++) {
             float key[4][4], dots[4] = {};
 #pragma unroll
-            for (int r = 0; r < 4; ++r)
+            for (int r = 0; r < 4; ++r) {
+                if constexpr (Pair) {
+                    // Expand directly from the two packed registers. A BF16
+                    // is the high half of the corresponding FP32 value.
+                    uint2 u = step.vec[r][z];
+                    key[r][0] = __uint_as_float(u.x << 16);
+                    key[r][1] = __uint_as_float(u.x & 0xffff0000u);
+                    key[r][2] = __uint_as_float(u.y << 16);
+                    key[r][3] = __uint_as_float(u.y & 0xffff0000u);
+                }
 #pragma unroll
                 for (int i = 0; i < 4; i++) {
-                    key[r][i] = float(step.vec[r][z].x[i]);
+                    if constexpr (!Pair)
+                        key[r][i] = float(step.vec[r][z].x[i]);
                     dots[r] = fmaf(x[r][i], key[r][i], dots[r]);
                 }
+            }
             // Four original lanes per thread: perform XOR 16 and XOR 8 in
             // registers, then finish the same tree within each eight lanes.
             float pred = (dots[0] + dots[2]) + (dots[1] + dots[3]);
@@ -418,6 +434,8 @@ __global__ void prompt_recurrent(const GdpInput *__restrict__ packed, const floa
                         x[r][i] = fmaf(delta * inv, key[r][i], x[r][i]);
             }
         }
+    };
+    auto checkpoint = [&](int t) {
         if constexpr (Save) {
             // Each lane owns its slice of the state at every time step.
             // Save it before the next decay without rereading global memory.
@@ -426,6 +444,32 @@ __global__ void prompt_recurrent(const GdpInput *__restrict__ packed, const floa
                 if (dst)
                     store(dst);
             }
+        }
+    };
+    Step next = load(0);
+    if constexpr (Pair) {
+        // Only whole cold windows use this path. All retained boundaries
+        // follow an even number of rows. The last lookahead stays in bounds.
+        static_assert(WINDOW % 2 == 0 && Save);
+        Step second_step = load(1);
+#pragma unroll 1
+        for (int t = 0; t < n; t += 2) {
+            int ahead = t + 2 < n ? t + 2 : 0;
+            Step a = next;
+            next = load(ahead);
+            advance(a, t);
+            Step b = second_step;
+            second_step = load(ahead + 1);
+            advance(b, t + 1);
+            checkpoint(t + 1);
+        }
+    } else {
+#pragma unroll 1
+        for (int t = 0; t < n; t++) {
+            Step step = next;
+            next = load(min(t + 1, n - 1));
+            advance(step, t);
+            checkpoint(t);
         }
     }
     store(state);

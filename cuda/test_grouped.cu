@@ -47,6 +47,20 @@ __global__ void mismatch(const unsigned *a, const unsigned *b, int size, int *ba
     }
 }
 
+// Restore the ordinary expert-major intermediate, including the 128 UE8M0
+// bytes per assignment. A partial tile contributes only its live assignments.
+__global__ void unpack_panels(const Groups *groups, const unsigned *src, unsigned *dst) {
+    if (blockIdx.x >= groups->size)
+        return;
+    Group g = groups->tiles[blockIdx.x];
+    for (int i = threadIdx.x; i < g.count * 544; i += blockDim.x) {
+        int slot = i / 544, word = i % 544;
+        int stripe = word < 512 ? word / 16 : word - 512;
+        int offset = word < 512 ? slot * 16 + word % 16 : 256 + slot;
+        dst[(g.begin + slot) * 544 + word] = src[(blockIdx.x * 32 + stripe) * 272 + offset];
+    }
+}
+
 struct Test {
     size_t bytes;
     uint8_t *w, *s;
@@ -89,6 +103,30 @@ struct Test {
     void split(uint8_t *y, int v) {
         for (int offset = 0; offset < CHUNK; offset += PAIR_ROWS)
             launch(PAIR_ROWS, y, v, true, offset, CHUNK);
+    }
+
+    void compare_panels(int n) {
+        int size = n * (up + down);
+        size_t capacity = size_t(group_limit(n)) * 16 * expert_pitch(4096);
+        auto *panel = allocate<uint8_t>(capacity);
+        route_tiles::launch(2, n, routes, groups, reinterpret_cast<int *>(dst));
+        assert(!cudaMemset(ref, 0, size));
+        assert(!cudaMemset(dst, 255, size));
+        assert(!cudaMemset(panel, 255, capacity));
+        prefill_trial::project(9, n, w, s, w + bytes, s + bytes / 16, x, groups, ref,
+                               reinterpret_cast<BF *>(ref + n * up));
+        prefill_trial::panels(n, w, s, w + bytes, s + bytes / 16, x, groups, panel,
+                              reinterpret_cast<BF *>(dst + n * up));
+        unpack_panels<<<group_limit(n), 256>>>(groups, reinterpret_cast<unsigned *>(panel),
+                                                reinterpret_cast<unsigned *>(dst));
+        assert(!cudaMemset(bad, 0, sizeof(int)));
+        mismatch<<<1024, 256>>>(reinterpret_cast<unsigned *>(ref),
+                                reinterpret_cast<unsigned *>(dst), size / 4, bad, nullptr, 0);
+        int result;
+        assert(!cudaGetLastError());
+        assert(!cudaMemcpy(&result, bad, sizeof(result), cudaMemcpyDeviceToHost));
+        assert(!result);
+        assert(!cudaFree(panel));
     }
 
     void compare(int n) {
@@ -171,6 +209,8 @@ int main() {
     bool wide = std::getenv("NANO_BENCH_WIDE");
     Test t(bench || wide ? 512 : 32);
     if (CHUNK > PAIR_ROWS) {
+        for (int n : {17, 257, PAIR_ROWS, CHUNK})
+            t.compare_panels(n);
         t.compare(CHUNK);
         if (wide) {
             t.compare(PAIR_ROWS);
