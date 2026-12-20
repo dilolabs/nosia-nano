@@ -18,6 +18,35 @@ template <class T> T *allocate(size_t count) {
     return p;
 }
 
+// W1 rounds the accumulator before the activation. Exercise the entire
+// resulting BF16 domain, including the boundary of each UE8M0 bin.
+__global__ void check_rounding(uint8_t *flags) {
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    float x = __uint_as_float(i << 16);
+    bool same = __bfloat16_as_ushort(cold_experts::activate(x)) ==
+                __bfloat16_as_ushort(expert_output<false>(x));
+    bool scale = i < 0x7f80 &&
+                 cold_experts::exponent(x) == ((__float_as_uint(x / 6.f) + 0x7fffffU) >> 23);
+    flags[i] = unsigned(same) + 2 * unsigned(scale);
+}
+
+void compare_rounding() {
+    uint8_t flags[65536];
+    auto *device = allocate<uint8_t>(sizeof(flags));
+    assert(!cudaMemset(device, 0, sizeof(flags)));
+    check_rounding<<<256, 256>>>(device);
+    assert(!cudaGetLastError());
+    assert(!cudaMemcpy(flags, device, sizeof(flags), cudaMemcpyDeviceToHost));
+    assert(!cudaFree(device));
+    for (unsigned i = 0; i < sizeof(flags); ++i) {
+        if (flags[i] != (i < 0x7f80 ? 3 : 1)) {
+            std::fprintf(stderr, "MXFP4 rounding mismatch at BF16 0x%04x\n", i);
+            std::abort();
+        }
+    }
+    puts("Cold MXFP4: exact activation=65536 scales=32640");
+}
+
 __global__ void init(uint8_t *weights, uint8_t *scales, int count, uint8_t *input, Route *routes,
                      int n, int experts) {
     for (int i = blockDim.x * blockIdx.x + threadIdx.x; i < count; i += blockDim.x * gridDim.x) {
@@ -39,6 +68,14 @@ __global__ void limit_routes(Route *routes) {
     int i = blockIdx.x * 512 + threadIdx.x;
     int first = (int(blockIdx.x) - 1) * 32;
     routes[i / 10].id[i % 10] = i < 512 ? i : (first + i % 32) % 512;
+}
+
+// With 16 rows, split one expert into two for an odd total of 11 tiles.
+// With 33 rows, each expert starts on the opposite parity from its predecessor.
+__global__ void fixed_routes(Route *routes, int n) {
+    int i = blockIdx.x * 256 + threadIdx.x;
+    if (i < n * 10)
+        routes[i / 10].id[i % 10] = i % 10 + (n == 16 && i > 0);
 }
 
 __global__ void untouched(const uint8_t *data, int bytes, int *bad) {
@@ -120,7 +157,7 @@ struct Test {
             launch(PAIR_ROWS, y, v, true, offset, CHUNK);
     }
 
-    void compare_panels(int n, bool limit = false) {
+    void compare_panels(int n, bool limit = false, bool fixed = false) {
         int size = n * (up + down);
         int capacity = group_limit(n) * expert_panel;
         assert(capacity <= span);
@@ -130,10 +167,26 @@ struct Test {
             assert((10 * n) % 512 == 0 && bytes == size_t(512) * 4096 * 768 / 2);
             limit_routes<<<10 * n / 512, 512>>>(routes);
         }
+        if (fixed)
+            fixed_routes<<<(10 * n + 255) / 256, 256>>>(routes, n);
         route_tiles::launch(2, n, routes, groups, reinterpret_cast<int *>(dst));
         int tiles;
         assert(!cudaMemcpy(&tiles, &groups->size, sizeof(int), cudaMemcpyDeviceToHost));
         assert(tiles > 0 && tiles <= group_limit(n));
+        if (fixed && n == 16) {
+            // The final even tile is full. A stale descriptor for the same
+            // expert must not cause W2 to write into the trailing guard.
+            assert(tiles == 11);
+            int slot = n * 10;
+            Group last, extra{10, slot, 1};
+            assert(!cudaMemcpy(&last, groups->tiles + tiles - 1, sizeof(last),
+                               cudaMemcpyDeviceToHost));
+            assert(last.expert == extra.expert && last.begin == slot - 16 && last.count == 16);
+            assert(!cudaMemcpy(groups->tiles + tiles, &extra, sizeof(extra),
+                               cudaMemcpyHostToDevice));
+            assert(!cudaMemcpy(groups->slots + slot, &slot, sizeof(slot), cudaMemcpyHostToDevice));
+        } else if (fixed)
+            assert(tiles == 10 * ((n + 15) / 16));
         if (limit) {
             Group last;
             assert(tiles == group_limit(n));
@@ -164,10 +217,14 @@ struct Test {
             assert(!cudaGraphKernelNodeGetParams(node, &params));
             assert(params.blockDim.x == 128 && params.gridDim.y == group_limit(n));
             assert(params.blockDim.y == 1 && params.blockDim.z == 1 && !params.sharedMemBytes);
-            if (params.gridDim.x == 1 && params.gridDim.z == 32)
+            if (params.gridDim.x == 1 && params.gridDim.z == 32) {
+                assert(params.func == reinterpret_cast<void *>(cold_experts::up));
                 projections |= 1;
-            if (params.gridDim.x == 6 && params.gridDim.z == 1)
+            }
+            if (params.gridDim.x == 6 && params.gridDim.z == 1) {
+                assert(params.func == reinterpret_cast<void *>(cold_experts::down));
                 projections |= 2;
+            }
         }
         cudaGraphExec_t exec;
         assert(projections == 3 && !cudaGraphInstantiate(&exec, graph, 0));
@@ -285,6 +342,16 @@ int main(int argc, char **argv) {
     bool bench = std::getenv("NANO_BENCH_GROUPS");
     bool wide = std::getenv("NANO_BENCH_WIDE");
     bool limit = argc == 2 && !std::strcmp(argv[1], "--limit");
+    bool sample = argc == 2 && !std::strcmp(argv[1], "--sample");
+    if (!bench && !wide) {
+        compare_rounding();
+        if (!limit && (sample || CHUNK > PAIR_ROWS)) {
+            Test fixed(11);
+            for (int n : {16, 17, 32, 33})
+                fixed.compare_panels(n, false, true);
+            puts("Cold MXFP4: exact groups of 16, 17, 32 and 33 assignments");
+        }
+    }
     Test t(bench || wide || limit ? 512 : 32);
     if (limit) {
         t.compare_panels(PAIR_ROWS, true);
@@ -292,7 +359,7 @@ int main(int argc, char **argv) {
             t.compare_panels(CHUNK, true);
         return 0;
     }
-    if (argc == 2 && !std::strcmp(argv[1], "--sample")) {
+    if (sample) {
         t.compare_panels(17);
         t.compare_panels(257);
         puts("MXFP4 sample OK");
