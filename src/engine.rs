@@ -1,6 +1,6 @@
 use crate::{
     generation::SparseDraft,
-    weights::{Layer, Plan},
+    weights::{Layer, Plan, UploadSpan},
 };
 use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -148,6 +148,20 @@ unsafe extern "C" {
     ) -> *const c_char;
     #[cfg(feature = "paged-context")]
     fn nc_reclaim(handle: *mut c_void, slot: usize, cached: bool) -> *const c_char;
+    fn nc_upload_begin(
+        handle: *mut c_void,
+        slots: usize,
+        slot_bytes: usize,
+        ptrs: *mut *mut c_void,
+    ) -> *const c_char;
+    fn nc_upload_submit(
+        handle: *mut c_void,
+        slot: usize,
+        spans: *const UploadSpan,
+        count: usize,
+    ) -> *const c_char;
+    fn nc_upload_wait(handle: *mut c_void, slot: usize) -> *const c_char;
+    fn nc_upload_end(handle: *mut c_void) -> *const c_char;
     fn nc_copy(handle: *mut c_void, offset: u64, data: *const u8, bytes: usize) -> *const c_char;
     fn nc_prepare(handle: *mut c_void) -> *const c_char;
     #[cfg(test)]
@@ -551,9 +565,36 @@ impl Engine {
                 crate::tuning().expert_rows,
                 crate::tuning().sparse_w2,
             ))?;
-            plan.upload(|offset, bytes| {
-                check(nc_copy(engine.0, offset, bytes.as_ptr(), bytes.len()))
-            })?;
+            const UPLOAD_SLOTS: usize = 8;
+            const UPLOAD_SLOT_BYTES: usize = 8 << 20;
+            let mut raw_ptrs = [ptr::null_mut::<c_void>(); UPLOAD_SLOTS];
+            let readers = std::thread::available_parallelism()
+                .map_or(4, usize::from)
+                .clamp(1, 4);
+            if check(nc_upload_begin(
+                engine.0,
+                UPLOAD_SLOTS,
+                UPLOAD_SLOT_BYTES,
+                raw_ptrs.as_mut_ptr(),
+            ))
+            .is_ok()
+            {
+                let slots: Vec<*mut u8> = raw_ptrs.into_iter().map(|p| p.cast::<u8>()).collect();
+                let upload_res = plan.upload_pipelined(
+                    &slots,
+                    UPLOAD_SLOT_BYTES,
+                    readers,
+                    |slot, spans| check(nc_upload_submit(engine.0, slot, spans.as_ptr(), spans.len())),
+                    |slot| check(nc_upload_wait(engine.0, slot)),
+                );
+                let end_res = check(nc_upload_end(engine.0));
+                upload_res?;
+                end_res?;
+            } else {
+                plan.upload(|offset, bytes| {
+                    check(nc_copy(engine.0, offset, bytes.as_ptr(), bytes.len()))
+                })?;
+            }
             check(nc_prepare(engine.0))?;
         }
         Ok(engine)

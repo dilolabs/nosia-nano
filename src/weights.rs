@@ -2,7 +2,19 @@
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::Value;
-use std::{collections::HashMap, fs::File, io::Read, os::unix::fs::FileExt, path::Path};
+use std::{
+    collections::{HashMap, VecDeque},
+    fs::File,
+    io::Read,
+    os::unix::fs::FileExt,
+    path::Path,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc,
+    },
+    thread,
+};
 
 const PATTERN: &str = "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-";
 
@@ -48,6 +60,32 @@ struct CopyRange {
     dst: u64,
     size: u64,
 }
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UploadSpan {
+    pub dst: u64,
+    pub buf_offset: u32,
+    pub size: u32,
+}
+const _: () = assert!(size_of::<UploadSpan>() == 16);
+
+struct ReadSpan {
+    src: u64,
+    buf_offset: usize,
+    size: usize,
+}
+
+struct UploadBatch {
+    shard: usize,
+    reads: Vec<ReadSpan>,
+    copies: Vec<UploadSpan>,
+}
+
+struct SlotBuf(*mut u8);
+// Safety: each slot index in the upload ring is owned exclusively by at most
+// one producer thread or by the GPU consumer thread at any instant.
+unsafe impl Send for SlotBuf {}
 
 // Host-side ABI shared with cuda/engine.cu. All addresses are byte offsets
 // in one allocation. There is no pointer into the checkpoint after loading.
@@ -140,33 +178,55 @@ impl Plan {
             },
             tensors: HashMap::new(),
         };
-        for i in 0..4 {
-            let name = format!("consolidated-{:05}-of-00004.safetensors", i + 1);
-            let mut file = File::open(dir.join(&name)).with_context(|| name.clone())?;
-            let mut raw = [0; 8];
-            file.read_exact(&mut raw)?;
-            let n = u64::from_le_bytes(raw);
-            let length = file.metadata()?.len();
-            ensure!(
-                (2..=100_000_000).contains(&n) && n + 8 < length,
-                "bad header: {name}"
-            );
-            let mut buf = vec![0; n as usize];
-            file.read_exact(&mut buf)?;
-            let mut header: HashMap<String, Value> = serde_json::from_slice(&buf)?;
-            header.remove("__metadata__");
-            for (key, value) in header {
-                ensure!(
-                    index.weight_map.get(&key) == Some(&name),
-                    "shard index mismatch: {key}"
-                );
-                b.tensors.insert(key, (i, serde_json::from_value(value)?));
+        let weight_map = &index.weight_map;
+        let parsed: Vec<Result<(Shard, Vec<(String, Tensor)>)>> = thread::scope(|scope| {
+            let handles: Vec<_> = (0..4)
+                .map(|i| {
+                    scope.spawn(move || -> Result<(Shard, Vec<(String, Tensor)>)> {
+                        let name = format!("consolidated-{:05}-of-00004.safetensors", i + 1);
+                        let mut file = File::open(dir.join(&name)).with_context(|| name.clone())?;
+                        let mut raw = [0; 8];
+                        file.read_exact(&mut raw)?;
+                        let n = u64::from_le_bytes(raw);
+                        let length = file.metadata()?.len();
+                        ensure!(
+                            (2..=100_000_000).contains(&n) && n + 8 < length,
+                            "bad header: {name}"
+                        );
+                        let mut buf = vec![0; n as usize];
+                        file.read_exact(&mut buf)?;
+                        let mut header: HashMap<String, Value> = serde_json::from_slice(&buf)?;
+                        header.remove("__metadata__");
+                        let mut entries = Vec::with_capacity(header.len());
+                        for (key, value) in header {
+                            ensure!(
+                                weight_map.get(&key) == Some(&name),
+                                "shard index mismatch: {key}"
+                            );
+                            entries.push((key, serde_json::from_value(value)?));
+                        }
+                        Ok((
+                            Shard {
+                                file,
+                                header: n + 8,
+                                length: length - n - 8,
+                            },
+                            entries,
+                        ))
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("shard header parser panicked"))
+                .collect()
+        });
+        for (i, item) in parsed.into_iter().enumerate() {
+            let (shard, entries) = item?;
+            for (key, tensor) in entries {
+                b.tensors.insert(key, (i, tensor));
             }
-            b.plan.shards.push(Shard {
-                file,
-                header: n + 8,
-                length: length - n - 8,
-            });
+            b.plan.shards.push(shard);
         }
         Ok(b)
     }
@@ -285,6 +345,432 @@ impl Plan {
             }
         }
         Ok(())
+    }
+
+    pub fn copy_count(&self) -> usize {
+        self.copies.len()
+    }
+
+    fn build_batches(&self, slot_bytes: usize) -> Vec<UploadBatch> {
+        let mut batches = Vec::new();
+        let mut cur_shard = usize::MAX;
+        let mut cur_used = 0usize;
+        let mut reads: Vec<ReadSpan> = Vec::new();
+        let mut copies: Vec<UploadSpan> = Vec::new();
+        let flush = |batches: &mut Vec<UploadBatch>,
+                     shard: usize,
+                     reads: &mut Vec<ReadSpan>,
+                     copies: &mut Vec<UploadSpan>,
+                     used: &mut usize| {
+            if !copies.is_empty() {
+                batches.push(UploadBatch {
+                    shard,
+                    reads: std::mem::take(reads),
+                    copies: std::mem::take(copies),
+                });
+                *used = 0;
+            }
+        };
+        for r in &self.copies {
+            let mut done = 0u64;
+            while done < r.size {
+                if cur_shard != r.shard || cur_used == slot_bytes {
+                    flush(&mut batches, cur_shard, &mut reads, &mut copies, &mut cur_used);
+                    cur_shard = r.shard;
+                }
+                let avail = slot_bytes - cur_used;
+                let n = (r.size - done).min(avail as u64) as usize;
+                let src = r.src + done;
+                let dst = r.dst + done;
+                let buf_offset = cur_used;
+                if let Some(last) = reads.last_mut()
+                    && last.src + last.size as u64 == src
+                    && last.buf_offset + last.size == buf_offset
+                {
+                    last.size += n;
+                } else {
+                    reads.push(ReadSpan {
+                        src,
+                        buf_offset,
+                        size: n,
+                    });
+                }
+                if let Some(last) = copies.last_mut()
+                    && last.dst + last.size as u64 == dst
+                    && last.buf_offset as usize + last.size as usize == buf_offset
+                    && (last.size as usize).checked_add(n).is_some_and(|s| s <= u32::MAX as usize)
+                {
+                    last.size += n as u32;
+                } else {
+                    copies.push(UploadSpan {
+                        dst,
+                        buf_offset: buf_offset as u32,
+                        size: n as u32,
+                    });
+                }
+                cur_used += n;
+                done += n as u64;
+            }
+        }
+        flush(&mut batches, cur_shard, &mut reads, &mut copies, &mut cur_used);
+        batches
+    }
+
+    pub fn batch_stats(&self, slot_bytes: usize) -> (usize, usize, usize) {
+        let batches = self.build_batches(slot_bytes);
+        let read_calls: usize = batches.iter().map(|b| b.reads.len()).sum();
+        let copy_calls: usize = batches.iter().map(|b| b.copies.len()).sum();
+        (batches.len(), read_calls, copy_calls)
+    }
+
+    /// Benchmark serial per-tensor reads vs batched multi-reader pipelined reads
+    /// over a prefix of the checkpoint, returning `(bytes, read_calls, elapsed_s, hash)`.
+    pub fn bench_reads(
+        &self,
+        max_bytes: u64,
+        slot_bytes: usize,
+        readers: usize,
+        batched: bool,
+    ) -> Result<(u64, usize, f64, u64)> {
+        let mut sub_copies = Vec::new();
+        let mut total = 0u64;
+        for r in &self.copies {
+            if total >= max_bytes {
+                break;
+            }
+            let take = r.size.min(max_bytes - total);
+            sub_copies.push(CopyRange {
+                shard: r.shard,
+                src: r.src,
+                dst: r.dst,
+                size: take,
+            });
+            total += take;
+        }
+        let hash_chunk = |dst: u64, bytes: &[u8]| -> u64 {
+            // Chunk-boundary-independent XOR fingerprint over every 64-byte-aligned dst byte.
+            let mut h = 0u64;
+            let rem = (dst % 64) as usize;
+            let mut off = if rem == 0 { 0 } else { 64 - rem };
+            while off < bytes.len() {
+                let addr = dst + off as u64;
+                let mix = addr
+                    .wrapping_mul(0x9e3779b97f4a7c15)
+                    ^ (bytes[off] as u64).wrapping_mul(0x517cc1b727220a95);
+                h ^= mix.rotate_left((addr & 63) as u32);
+                off += 64;
+            }
+            h
+        };
+        if !batched {
+            let start = std::time::Instant::now();
+            let mut buf = vec![0u8; slot_bytes];
+            let mut calls = 0usize;
+            let mut acc = 0u64;
+            for r in &sub_copies {
+                let mut done = 0u64;
+                while done < r.size {
+                    let n = (r.size - done).min(buf.len() as u64) as usize;
+                    self.shards[r.shard]
+                        .file
+                        .read_exact_at(&mut buf[..n], r.src + done)?;
+                    acc ^= hash_chunk(r.dst + done, &buf[..n]);
+                    calls += 1;
+                    done += n as u64;
+                }
+            }
+            return Ok((total, calls, start.elapsed().as_secs_f64(), acc));
+        }
+
+        // Build batches only over sub_copies using the same shard files.
+        let mut batches = Vec::new();
+        let mut cur_shard = usize::MAX;
+        let mut cur_used = 0usize;
+        let mut reads: Vec<ReadSpan> = Vec::new();
+        let mut copies: Vec<UploadSpan> = Vec::new();
+        let flush = |batches: &mut Vec<UploadBatch>,
+                     shard: usize,
+                     reads: &mut Vec<ReadSpan>,
+                     copies: &mut Vec<UploadSpan>,
+                     used: &mut usize| {
+            if !copies.is_empty() {
+                batches.push(UploadBatch {
+                    shard,
+                    reads: std::mem::take(reads),
+                    copies: std::mem::take(copies),
+                });
+                *used = 0;
+            }
+        };
+        for r in &sub_copies {
+            let mut done = 0u64;
+            while done < r.size {
+                if cur_shard != r.shard || cur_used == slot_bytes {
+                    flush(&mut batches, cur_shard, &mut reads, &mut copies, &mut cur_used);
+                    cur_shard = r.shard;
+                }
+                let avail = slot_bytes - cur_used;
+                let n = (r.size - done).min(avail as u64) as usize;
+                let src = r.src + done;
+                let dst = r.dst + done;
+                let buf_offset = cur_used;
+                if let Some(last) = reads.last_mut()
+                    && last.src + last.size as u64 == src
+                    && last.buf_offset + last.size == buf_offset
+                {
+                    last.size += n;
+                } else {
+                    reads.push(ReadSpan {
+                        src,
+                        buf_offset,
+                        size: n,
+                    });
+                }
+                copies.push(UploadSpan {
+                    dst,
+                    buf_offset: buf_offset as u32,
+                    size: n as u32,
+                });
+                cur_used += n;
+                done += n as u64;
+            }
+        }
+        flush(&mut batches, cur_shard, &mut reads, &mut copies, &mut cur_used);
+
+        let read_calls: usize = batches.iter().map(|b| b.reads.len()).sum();
+        let slot_count = 8usize.min(batches.len().max(1));
+        let mut buffers: Vec<Vec<u8>> = (0..slot_count).map(|_| vec![0u8; slot_bytes]).collect();
+        let ptrs: Vec<*mut u8> = buffers.iter_mut().map(|b| b.as_mut_ptr()).collect();
+        let workers = readers.max(1).min(batches.len().max(1)).min(slot_count).min(8);
+
+        let start = std::time::Instant::now();
+        let (free_tx, free_rx) = mpsc::sync_channel::<(usize, SlotBuf)>(slot_count);
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<(usize, usize, Result<()>)>(slot_count);
+        for (i, &ptr) in ptrs.iter().enumerate() {
+            free_tx.send((i, SlotBuf(ptr))).expect("ring channel closed");
+        }
+        let mut free_tx = Some(free_tx);
+        let free_rx = Mutex::new(free_rx);
+        let next_batch = AtomicUsize::new(0);
+        let failed = AtomicBool::new(false);
+        let mut acc = 0u64;
+
+        thread::scope(|scope| -> Result<()> {
+            let mut handles = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                let free_rx = &free_rx;
+                let ready_tx = ready_tx.clone();
+                let next_batch = &next_batch;
+                let failed = &failed;
+                let batches = &batches;
+                handles.push(scope.spawn(move || {
+                    loop {
+                        if failed.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let batch_idx = next_batch.fetch_add(1, Ordering::AcqRel);
+                        if batch_idx >= batches.len() {
+                            break;
+                        }
+                        let Ok((slot_id, slot_buf)) = free_rx.lock().unwrap().recv() else {
+                            break;
+                        };
+                        let batch = &batches[batch_idx];
+                        let shard_file = &self.shards[batch.shard].file;
+                        let mut status = Ok(());
+                        for span in &batch.reads {
+                            let slice = unsafe {
+                                std::slice::from_raw_parts_mut(
+                                    slot_buf.0.add(span.buf_offset),
+                                    span.size,
+                                )
+                            };
+                            if let Err(err) = shard_file.read_exact_at(slice, span.src) {
+                                status = Err(err.into());
+                                break;
+                            }
+                        }
+                        if status.is_err() {
+                            failed.store(true, Ordering::Release);
+                        }
+                        let _ = ready_tx.send((slot_id, batch_idx, status));
+                    }
+                }));
+            }
+            drop(ready_tx);
+            let mut first_err = None;
+            while let Ok((slot_id, batch_idx, status)) = ready_rx.recv() {
+                if let Err(err) = status {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                    free_tx.take();
+                    continue;
+                }
+                let buf = unsafe { std::slice::from_raw_parts(ptrs[slot_id], slot_bytes) };
+                for sp in &batches[batch_idx].copies {
+                    let s = sp.buf_offset as usize;
+                    let n = sp.size as usize;
+                    acc ^= hash_chunk(sp.dst, &buf[s..s + n]);
+                }
+                if let Some(tx) = &free_tx {
+                    let _ = tx.send((slot_id, SlotBuf(ptrs[slot_id])));
+                }
+            }
+            free_tx.take();
+            for h in handles {
+                let _ = h.join();
+            }
+            match first_err {
+                Some(err) => Err(err),
+                None => Ok(()),
+            }
+        })?;
+        Ok((total, read_calls, start.elapsed().as_secs_f64(), acc))
+    }
+
+    /// Parallel multi-threaded shard reader overlapping disk/page-cache I/O
+    /// with asynchronous DMA submission into caller-owned staging slots.
+    ///
+    /// # Safety
+    /// Each pointer in `slots` must be valid for writes of `slot_bytes` bytes
+    /// for the entire duration of this call, and `wait(slot)` must guarantee
+    /// the consumer has finished reading `slots[slot]` before returning.
+    pub unsafe fn upload_pipelined(
+        &self,
+        slots: &[*mut u8],
+        slot_bytes: usize,
+        readers: usize,
+        mut submit: impl FnMut(usize, &[UploadSpan]) -> Result<()>,
+        mut wait: impl FnMut(usize) -> Result<()>,
+    ) -> Result<()> {
+        ensure!(!slots.is_empty() && slot_bytes > 0 && slot_bytes <= u32::MAX as usize,
+            "invalid upload staging ring");
+        let batches = self.build_batches(slot_bytes);
+        if batches.is_empty() {
+            return Ok(());
+        }
+        let workers = readers
+            .max(1)
+            .min(batches.len())
+            .min(slots.len())
+            .min(8);
+        let (free_tx, free_rx) = mpsc::sync_channel::<(usize, SlotBuf)>(slots.len());
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<(usize, usize, Result<()>)>(slots.len());
+        for (i, &ptr) in slots.iter().enumerate() {
+            free_tx.send((i, SlotBuf(ptr))).expect("ring channel closed");
+        }
+        let mut free_tx = Some(free_tx);
+        let free_rx = Mutex::new(free_rx);
+        let next_batch = AtomicUsize::new(0);
+        let failed = AtomicBool::new(false);
+
+        let result: Result<()> = thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                let free_rx = &free_rx;
+                let ready_tx = ready_tx.clone();
+                let next_batch = &next_batch;
+                let failed = &failed;
+                let batches = &batches;
+                handles.push(scope.spawn(move || {
+                    loop {
+                        if failed.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let batch_idx = next_batch.fetch_add(1, Ordering::AcqRel);
+                        if batch_idx >= batches.len() {
+                            break;
+                        }
+                        let Ok((slot_id, slot_buf)) = free_rx.lock().unwrap().recv() else {
+                            break;
+                        };
+                        if failed.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let batch = &batches[batch_idx];
+                        let shard_file = &self.shards[batch.shard].file;
+                        let mut status = Ok(());
+                        for span in &batch.reads {
+                            let slice = unsafe {
+                                std::slice::from_raw_parts_mut(
+                                    slot_buf.0.add(span.buf_offset),
+                                    span.size,
+                                )
+                            };
+                            if let Err(err) = shard_file.read_exact_at(slice, span.src) {
+                                status = Err(err.into());
+                                break;
+                            }
+                        }
+                        if status.is_err() {
+                            failed.store(true, Ordering::Release);
+                        }
+                        if ready_tx.send((slot_id, batch_idx, status)).is_err() {
+                            break;
+                        }
+                    }
+                }));
+            }
+            drop(ready_tx);
+
+            let mut in_flight: VecDeque<usize> = VecDeque::with_capacity(slots.len());
+            let mut first_err: Option<anyhow::Error> = None;
+            let max_in_flight = (slots.len() / 2).max(1);
+
+            while let Ok((slot_id, batch_idx, status)) = ready_rx.recv() {
+                if let Err(err) = status {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                    failed.store(true, Ordering::Release);
+                    free_tx.take();
+                    continue;
+                }
+                if first_err.is_some() {
+                    continue;
+                }
+                if let Err(err) = submit(slot_id, &batches[batch_idx].copies) {
+                    first_err = Some(err);
+                    failed.store(true, Ordering::Release);
+                    free_tx.take();
+                    continue;
+                }
+                in_flight.push_back(slot_id);
+                if in_flight.len() >= max_in_flight
+                    && let Some(done_slot) = in_flight.pop_front()
+                {
+                    if let Err(err) = wait(done_slot) {
+                        first_err = Some(err);
+                        failed.store(true, Ordering::Release);
+                        free_tx.take();
+                        continue;
+                    }
+                    if let Some(tx) = &free_tx {
+                        let _ = tx.send((done_slot, SlotBuf(slots[done_slot])));
+                    }
+                }
+            }
+            // Close free channel so any blocked reader exits promptly.
+            free_tx.take();
+            while let Some(done_slot) = in_flight.pop_front() {
+                if let Err(err) = wait(done_slot)
+                    && first_err.is_none()
+                {
+                    first_err = Some(err);
+                }
+            }
+            for h in handles {
+                if h.join().is_err() && first_err.is_none() {
+                    first_err = Some(anyhow::anyhow!("weight reader thread panicked"));
+                }
+            }
+            match first_err {
+                Some(err) => Err(err),
+                None => Ok(()),
+            }
+        });
+        result
     }
 }
 
@@ -476,6 +962,107 @@ mod tests {
             28
         );
         assert!(plan.bytes > 50_000_000_000 && plan.bytes < 63_300_000_000);
+        Ok(())
+    }
+
+    #[test]
+    fn pipelined_upload_matches_serial_byte_for_byte() -> anyhow::Result<()> {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("nosia-weights-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+
+        let mut plan = Plan::default();
+        let mut dst_cursor = 0u64;
+        for shard_idx in 0..3usize {
+            let path = dir.join(format!("shard-{shard_idx}.bin"));
+            let mut data = vec![0u8; 200_000];
+            for (i, b) in data.iter_mut().enumerate() {
+                *b = ((i * 31 + shard_idx * 97 + 13) & 0xFF) as u8;
+            }
+            let mut f = File::create(&path)?;
+            f.write_all(&data)?;
+            drop(f);
+            let file = File::open(&path)?;
+            plan.shards.push(Shard {
+                file,
+                header: 0,
+                length: data.len() as u64,
+            });
+            // Mix contiguous, gapped, small, and multi-slot ranges.
+            let ranges = [
+                (0u64, 1024u64),
+                (1024, 2048),    // contiguous in src & dst
+                (4096, 50_000),  // gapped in src, larger than slot_bytes
+                (54096, 70_000), // contiguous in src, crosses slots
+                (150_000, 3333), // unaligned tail
+            ];
+            for (src, size) in ranges {
+                let dst = dst_cursor.next_multiple_of(128);
+                plan.copies.push(CopyRange {
+                    shard: shard_idx,
+                    src,
+                    dst,
+                    size,
+                });
+                dst_cursor = dst + size;
+            }
+        }
+        plan.bytes = dst_cursor;
+
+        let mut expected = vec![0xAAu8; plan.bytes as usize];
+        plan.upload(|offset, bytes| {
+            expected[offset as usize..offset as usize + bytes.len()].copy_from_slice(bytes);
+            Ok(())
+        })?;
+
+        for (slot_count, slot_bytes, readers) in [(1, 16384, 1), (4, 16384, 3), (8, 32768, 4)] {
+            let mut actual = vec![0xAAu8; plan.bytes as usize];
+            let mut buffers: Vec<Vec<u8>> = (0..slot_count).map(|_| vec![0u8; slot_bytes]).collect();
+            let ptrs: Vec<*mut u8> = buffers.iter_mut().map(|b| b.as_mut_ptr()).collect();
+            unsafe {
+                plan.upload_pipelined(
+                    &ptrs,
+                    slot_bytes,
+                    readers,
+                    |slot_id, spans| {
+                        let buf = std::slice::from_raw_parts(ptrs[slot_id], slot_bytes);
+                        for sp in spans {
+                            let s = sp.buf_offset as usize;
+                            let n = sp.size as usize;
+                            let d = sp.dst as usize;
+                            actual[d..d + n].copy_from_slice(&buf[s..s + n]);
+                        }
+                        Ok(())
+                    },
+                    |_slot_id| Ok(()),
+                )?;
+            }
+            assert_eq!(actual, expected, "mismatch for slots={slot_count} bytes={slot_bytes}");
+        }
+
+        // Verify error propagation never deadlocks even when submit fails mid-stream.
+        let mut buffers: Vec<Vec<u8>> = (0..4).map(|_| vec![0u8; 16384]).collect();
+        let ptrs: Vec<*mut u8> = buffers.iter_mut().map(|b| b.as_mut_ptr()).collect();
+        let mut calls = 0usize;
+        let err = unsafe {
+            plan.upload_pipelined(
+                &ptrs,
+                16384,
+                4,
+                |_, _| {
+                    calls += 1;
+                    if calls == 2 {
+                        anyhow::bail!("simulated DMA failure");
+                    }
+                    Ok(())
+                },
+                |_| Ok(()),
+            )
+        };
+        assert!(err.is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
 }

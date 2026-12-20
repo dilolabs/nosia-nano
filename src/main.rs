@@ -1,5 +1,6 @@
 mod access;
 mod chat;
+mod cpu_bench;
 mod drain;
 mod engine;
 mod generation;
@@ -38,7 +39,7 @@ pub const CONTEXT: usize = if cfg!(feature = "paged-context") {
 } else {
     270_336
 };
-const HELP: &str = "nosia-nano MODEL_DIR inspect | budget [--gib] | encode PROMPT | generate PROMPT [MAX_TOKENS] | batch | serve PORT";
+const HELP: &str = "nosia-nano MODEL_DIR inspect | budget [--gib] | encode PROMPT | bench-cpu [--trials N] [--threads T] [--upload-mib M] | generate PROMPT [MAX_TOKENS] | batch | serve PORT";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum PrefixPolicy {
@@ -467,6 +468,10 @@ fn main() -> Result<()> {
         let ids = tok.chat(&args.next().context(HELP)?)?;
         println!("{}", json!(ids));
         return Ok(());
+    }
+    if cmd == "bench-cpu" {
+        let rest: Vec<String> = args.collect();
+        return cpu_bench::run(&dir, &tok, &rest);
     }
     if cmd == "serve" {
         let port: u16 = args.next().context(HELP)?.parse()?;

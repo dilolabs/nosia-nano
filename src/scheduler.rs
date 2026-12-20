@@ -771,6 +771,7 @@ struct Choice {
 
 struct Scheduler {
     tuning: crate::Tuning,
+    mask_pool: Option<crate::grammar::MaskPool>,
     #[cfg(test)]
     mixed_pair: bool,
     #[cfg(test)]
@@ -801,6 +802,7 @@ impl Scheduler {
         assert!((1..=SLOTS).contains(&sessions));
         Self {
             tuning: crate::tuning(),
+            mask_pool: None,
             #[cfg(test)]
             mixed_pair: false,
             #[cfg(test)]
@@ -1098,44 +1100,32 @@ impl Scheduler {
         if !self.tuning.parallel {
             return;
         }
-        let states: Vec<_> = self
-            .slots
-            .iter_mut()
-            .enumerate()
-            .filter_map(|(i, s)| {
-                let a = s.active.as_mut()?;
-                a.last?;
-                Some((i, a.job.request.generation.as_mut()?.grammar_mut()?))
-            })
-            .collect();
-        if states.len() < 2 {
+        let max_workers = self.slots.len().saturating_sub(1);
+        let mut slot_ids = Vec::with_capacity(self.slots.len());
+        let mut grammars = Vec::with_capacity(self.slots.len());
+        for (i, s) in self.slots.iter_mut().enumerate() {
+            if let Some(a) = s.active.as_mut()
+                && a.last.is_some()
+                && let Some(g) = a.job.request.generation.as_mut().and_then(|g| g.grammar_mut())
+            {
+                slot_ids.push(i);
+                grammars.push(g);
+            }
+        }
+        if grammars.len() < 2 {
             return;
         }
-        // The GPU stays on this thread. An unavailable worker leaves the
-        // request on the normal lazy mask path.
-        let failures = std::thread::scope(|scope| {
-            let workers: Vec<_> = states
-                .into_iter()
-                .filter_map(|(i, g)| {
-                    std::thread::Builder::new()
-                        .spawn_scoped(scope, move || g.prepare_mask())
-                        .ok()
-                        .map(|worker| (i, worker))
-                })
-                .collect();
-            workers
-                .into_iter()
-                .filter_map(|(i, worker)| {
-                    worker
-                        .join()
-                        .unwrap_or_else(|_| Err(anyhow!("mask worker failed")))
-                        .err()
-                        .map(|e| (i, e))
-                })
-                .collect::<Vec<_>>()
-        });
-        for (i, e) in failures {
-            self.fail(i, &e);
+        // Reuse persistent CPU workers to avoid per-step thread creation overhead.
+        // The GPU stays on this thread.
+        let pool = self
+            .mask_pool
+            .get_or_insert_with(|| crate::grammar::MaskPool::new(max_workers));
+        let results = pool.prepare_batch(&mut grammars);
+        drop(grammars);
+        for (slot, res) in slot_ids.into_iter().zip(results) {
+            if let Err(e) = res {
+                self.fail(slot, &e);
+            }
         }
     }
 

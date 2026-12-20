@@ -4,7 +4,7 @@ use crate::{
     chat::{ARGS, Chat, END_THINK, EOS, THINK, TOOL_CALL},
     tokenizer::{SPECIAL, Tekken, VOCAB},
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use jsonschema::{PatternOptions, Validator};
 use llguidance::{Matcher, api::TopLevelGrammar, toktrie::SimpleVob};
 use serde::Deserialize;
@@ -13,8 +13,8 @@ use std::{
     collections::VecDeque,
     fmt::Write,
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering::Relaxed},
+        Arc, Condvar, Mutex,
+        atomic::{AtomicU64, AtomicUsize, Ordering, Ordering::Relaxed},
     },
     time::Instant,
 };
@@ -738,6 +738,187 @@ impl Grammar {
     }
 }
 
+struct TaskPtr(*mut Grammar);
+// Safety: MaskPool::prepare_batch distributes disjoint raw pointers from
+// `&mut [&mut Grammar]` and waits for all workers to finish before returning.
+unsafe impl Send for TaskPtr {}
+
+struct PoolState {
+    generation: u64,
+    shutdown: bool,
+    limit_workers: usize,
+    claimed_workers: usize,
+    active_workers: usize,
+    tasks: Vec<TaskPtr>,
+    results: Vec<Option<Result<()>>>,
+}
+
+struct PoolShared {
+    state: Mutex<PoolState>,
+    work_cv: Condvar,
+    done_cv: Condvar,
+    next: AtomicUsize,
+}
+
+/// Persistent CPU worker pool for parallel grammar mask computation.
+/// Eliminates per-step OS thread creation overhead in `NANO_PARALLEL_MASKS`.
+pub struct MaskPool {
+    shared: Arc<PoolShared>,
+    workers: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl MaskPool {
+    pub fn new(max_workers: usize) -> Self {
+        let count = max_workers.min(
+            std::thread::available_parallelism()
+                .map_or(1, usize::from)
+                .saturating_sub(1),
+        );
+        let shared = Arc::new(PoolShared {
+            state: Mutex::new(PoolState {
+                generation: 0,
+                shutdown: false,
+                limit_workers: 0,
+                claimed_workers: 0,
+                active_workers: 0,
+                tasks: Vec::new(),
+                results: Vec::new(),
+            }),
+            work_cv: Condvar::new(),
+            done_cv: Condvar::new(),
+            next: AtomicUsize::new(0),
+        });
+        let mut workers = Vec::with_capacity(count);
+        for id in 0..count {
+            let shared = shared.clone();
+            let Ok(handle) = std::thread::Builder::new()
+                .name(format!("nosia-mask-{id}"))
+                .spawn(move || {
+                    let mut seen = 0u64;
+                    loop {
+                        let (task_ptr_base, task_len, epoch) = {
+                            let mut state = shared.state.lock().unwrap();
+                            while !state.shutdown
+                                && (state.generation == seen
+                                    || state.claimed_workers >= state.limit_workers)
+                            {
+                                if state.generation != seen
+                                    && state.claimed_workers >= state.limit_workers
+                                {
+                                    seen = state.generation;
+                                }
+                                state = shared.work_cv.wait(state).unwrap();
+                            }
+                            if state.shutdown {
+                                break;
+                            }
+                            state.claimed_workers += 1;
+                            seen = state.generation;
+                            (state.tasks.as_ptr(), state.tasks.len(), seen)
+                        };
+                        let mut local = Vec::new();
+                        loop {
+                            let idx = shared.next.fetch_add(1, Ordering::AcqRel);
+                            if idx >= task_len {
+                                break;
+                            }
+                            let ptr = unsafe { (*task_ptr_base.add(idx)).0 };
+                            let res =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+                                    (*ptr).prepare_mask()
+                                }))
+                                .unwrap_or_else(|_| Err(anyhow!("mask worker panicked")));
+                            local.push((idx, res));
+                        }
+                        let mut state = shared.state.lock().unwrap();
+                        debug_assert_eq!(state.generation, epoch);
+                        for (idx, res) in local {
+                            state.results[idx] = Some(res);
+                        }
+                        state.active_workers -= 1;
+                        if state.active_workers == 0 {
+                            shared.done_cv.notify_one();
+                        }
+                    }
+                })
+            else {
+                break;
+            };
+            workers.push(handle);
+        }
+        Self { shared, workers }
+    }
+
+    pub fn prepare_batch(&self, grammars: &mut [&mut Grammar]) -> Vec<Result<()>> {
+        let n = grammars.len();
+        if n == 0 {
+            return Vec::new();
+        }
+        if n == 1 || self.workers.is_empty() {
+            return grammars.iter_mut().map(|g| g.prepare_mask()).collect();
+        }
+        let worker_count = (n - 1).min(self.workers.len());
+        let task_ptr_base = {
+            let mut state = self.shared.state.lock().unwrap();
+            state.tasks.clear();
+            state.tasks.reserve(n);
+            for g in grammars.iter_mut() {
+                state.tasks.push(TaskPtr(*g as *mut Grammar));
+            }
+            state.results.clear();
+            state.results.resize_with(n, || None);
+            state.limit_workers = worker_count;
+            state.claimed_workers = 0;
+            state.active_workers = worker_count;
+            self.shared.next.store(1, Ordering::Release);
+            state.generation += 1;
+            self.shared.work_cv.notify_all();
+            state.tasks.as_ptr()
+        };
+
+        let mut local = Vec::with_capacity(n);
+        let first_ptr = unsafe { (*task_ptr_base).0 };
+        local.push((0usize, unsafe { (*first_ptr).prepare_mask() }));
+        if n > worker_count + 1 {
+            loop {
+                let idx = self.shared.next.fetch_add(1, Ordering::AcqRel);
+                if idx >= n {
+                    break;
+                }
+                let ptr = unsafe { (*task_ptr_base.add(idx)).0 };
+                local.push((idx, unsafe { (*ptr).prepare_mask() }));
+            }
+        }
+
+        let mut state = self.shared.state.lock().unwrap();
+        for (idx, res) in local {
+            state.results[idx] = Some(res);
+        }
+        while state.active_workers > 0 {
+            state = self.shared.done_cv.wait(state).unwrap();
+        }
+        state.tasks.clear();
+        state
+            .results
+            .drain(..)
+            .map(|r| r.unwrap_or_else(|| Err(anyhow!("missing mask result"))))
+            .collect()
+    }
+}
+
+impl Drop for MaskPool {
+    fn drop(&mut self) {
+        {
+            let mut state = self.shared.state.lock().unwrap();
+            state.shutdown = true;
+            self.shared.work_cv.notify_all();
+        }
+        for handle in self.workers.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1291,41 +1472,63 @@ mod tests {
             r#"{"message":"ok","items":["#,
             r#"{"message":"ok","items":[{"k":""#,
             r#"{"message":"ok","items":[true,"#,
+            r#"{"message":"hello","items":[1,2,"#,
+            r#"{"message":"a","items":["x","#,
+            r#"{"message":"b","items":[false,null,"#,
+            r#"{"message":"c","items":[{"nested":1},"#,
         ] {
             let mut g = compile(&tok)?;
             feed(&mut g, prefix)?;
             assert!(g.allowed.is_none());
             seeds.push(g);
         }
-        for n in [1, 2, 4] {
-            let (mut serial, mut parallel, mut total) = (Vec::new(), Vec::new(), Vec::new());
+        let pool = MaskPool::new(7);
+        for n in [1, 2, 4, 8] {
+            let (mut serial, mut parallel, mut total, mut pooled) =
+                (Vec::new(), Vec::new(), Vec::new(), Vec::new());
             for trial in 0..TRIALS {
                 // Fresh independent snapshots; exclude cloning and mask copies.
                 let mut a = seeds[..n].to_vec();
                 let mut b = seeds[..n].to_vec();
+                let mut c = seeds[..n].to_vec();
                 let mut run_serial = || -> Result<_> {
                     let start = Instant::now();
                     a.iter_mut().try_for_each(Grammar::prepare_mask)?;
                     serial.push(start.elapsed());
                     Ok(())
                 };
+                let mut run_pool = || -> Result<_> {
+                    let start = Instant::now();
+                    let mut refs: Vec<&mut Grammar> = c.iter_mut().collect();
+                    let res = pool.prepare_batch(&mut refs);
+                    pooled.push(start.elapsed());
+                    for r in res {
+                        r?;
+                    }
+                    Ok(())
+                };
                 let (span, wall) = if trial % 2 == 0 {
                     run_serial()?;
+                    run_pool()?;
                     parallel_masks(&mut b)?
                 } else {
                     let times = parallel_masks(&mut b)?;
+                    run_pool()?;
                     run_serial()?;
                     times
                 };
                 parallel.push(span);
                 total.push(wall);
-                for (left, right) in a.iter_mut().zip(&mut b) {
-                    assert_eq!(left.mask()?, right.mask()?);
+                for i in 0..n {
+                    let expected = a[i].mask()?;
+                    assert_eq!(expected, b[i].mask()?);
+                    assert_eq!(expected, c[i].mask()?);
                 }
             }
             eprintln!(
-                "masks={n} median us/batch ({TRIALS} trials): serial={:.1} parallel={:.1} with_threads={:.1}",
+                "masks={n} median us/batch ({TRIALS} trials): serial={:.1} pool={:.1} parallel={:.1} with_threads={:.1}",
                 median_us(serial),
+                median_us(pooled),
                 median_us(parallel),
                 median_us(total)
             );

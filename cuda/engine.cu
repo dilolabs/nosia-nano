@@ -322,9 +322,34 @@ struct Packed {
     BF *peaks = nullptr;
 };
 
+constexpr size_t UPLOAD_MAX_SLOTS = 8;
+
+struct UploadSpan {
+    uint64_t dst;
+    uint32_t buf_offset;
+    uint32_t size;
+};
+static_assert(sizeof(UploadSpan) == 16);
+
+struct HostStage {
+    Workspace::Step step;
+    Workspace::Step pair_step[SLOTS];
+    SparseDraft pair_draft[SLOTS];
+    Workspace::Result result;
+    int counts[SLOTS];
+    int token;
+    float prob;
+};
+
 struct Engine {
     uint8_t *base = nullptr;
     Workspace *s = nullptr;
+    HostStage *host = nullptr;
+    cudaStream_t upload_stream = nullptr;
+    uint8_t *upload_bufs[UPLOAD_MAX_SLOTS]{};
+    cudaEvent_t upload_events[UPLOAD_MAX_SLOTS]{};
+    size_t upload_slots = 0;
+    size_t upload_slot_bytes = 0;
     Prompt *prompt = nullptr;
     IndexBuffers *dsa = nullptr;
     BF *cache = nullptr;
@@ -1418,12 +1443,85 @@ extern "C" const char *nc_open(Engine **handle, size_t bytes, const Layer *layer
     TRY(cudaMalloc(&e->scratch, SCRATCH_BYTES));
     TRY(cudaMalloc(&e->quantized, extra));
     TRY(cudaMalloc(&e->low, fp4));
+    TRY(cudaHostAlloc(&e->host, sizeof(HostStage), cudaHostAllocDefault));
     TRY(e->gdp.open());
     if (cublasCreate(&e->handle) != CUBLAS_STATUS_SUCCESS ||
         cublasLtCreate(&e->lt) != CUBLAS_STATUS_SUCCESS ||
         cublasSetStream(e->handle, cudaStreamPerThread) != CUBLAS_STATUS_SUCCESS)
         return "cuBLAS initialization failed";
     return nullptr;
+}
+static const char *release_upload_ring(Engine *e, bool sync) {
+    cudaError_t first = cudaSuccess;
+    if (sync && e->upload_stream)
+        first = cudaStreamSynchronize(e->upload_stream);
+    for (size_t i = 0; i < UPLOAD_MAX_SLOTS; ++i) {
+        if (e->upload_events[i]) {
+            cudaEventDestroy(e->upload_events[i]);
+            e->upload_events[i] = nullptr;
+        }
+        if (e->upload_bufs[i]) {
+            cudaFreeHost(e->upload_bufs[i]);
+            e->upload_bufs[i] = nullptr;
+        }
+    }
+    if (e->upload_stream) {
+        cudaStreamDestroy(e->upload_stream);
+        e->upload_stream = nullptr;
+    }
+    e->upload_slots = 0;
+    e->upload_slot_bytes = 0;
+    return first ? cudaGetErrorString(first) : nullptr;
+}
+extern "C" const char *nc_upload_begin(Engine *e, size_t slots, size_t slot_bytes, void **ptrs) {
+    if (!e || !ptrs || !slots || slots > UPLOAD_MAX_SLOTS || !slot_bytes)
+        return "invalid upload ring configuration";
+    release_upload_ring(e, false);
+    if (auto rc = cudaStreamCreateWithFlags(&e->upload_stream, cudaStreamNonBlocking)) {
+        release_upload_ring(e, false);
+        return cudaGetErrorString(rc);
+    }
+    e->upload_slots = slots;
+    e->upload_slot_bytes = slot_bytes;
+    for (size_t i = 0; i < slots; ++i) {
+        if (auto rc = cudaHostAlloc(&e->upload_bufs[i], slot_bytes, cudaHostAllocDefault)) {
+            release_upload_ring(e, false);
+            return cudaGetErrorString(rc);
+        }
+        if (auto rc = cudaEventCreateWithFlags(&e->upload_events[i], cudaEventDisableTiming)) {
+            release_upload_ring(e, false);
+            return cudaGetErrorString(rc);
+        }
+        ptrs[i] = e->upload_bufs[i];
+    }
+    return nullptr;
+}
+extern "C" const char *nc_upload_submit(Engine *e, size_t slot, const UploadSpan *spans,
+                                        size_t count) {
+    if (!e || !e->upload_stream || slot >= e->upload_slots || (count && !spans))
+        return "invalid upload submission";
+    uint8_t *buf = e->upload_bufs[slot];
+    for (size_t i = 0; i < count; ++i) {
+        const auto &sp = spans[i];
+        if (sp.dst > e->bytes || sp.size > e->bytes - sp.dst ||
+            uint64_t(sp.buf_offset) + sp.size > e->upload_slot_bytes)
+            return "invalid upload range";
+        TRY(cudaMemcpyAsync(e->base + sp.dst, buf + sp.buf_offset, sp.size, cudaMemcpyHostToDevice,
+                            e->upload_stream));
+    }
+    TRY(cudaEventRecord(e->upload_events[slot], e->upload_stream));
+    return nullptr;
+}
+extern "C" const char *nc_upload_wait(Engine *e, size_t slot) {
+    if (!e || slot >= e->upload_slots || !e->upload_events[slot])
+        return "invalid upload wait slot";
+    TRY(cudaEventSynchronize(e->upload_events[slot]));
+    return nullptr;
+}
+extern "C" const char *nc_upload_end(Engine *e) {
+    if (!e)
+        return nullptr;
+    return release_upload_ring(e, true);
 }
 extern "C" const char *nc_copy(Engine *e, size_t offset, const void *data, size_t bytes) {
     if (offset > e->bytes || bytes > e->bytes - offset)
@@ -1747,7 +1845,14 @@ static const char *batch_graph(Engine *e, int batch) {
 }
 static const char *prediction(Engine *e, int *result) {
     TRY(cudaGetLastError());
-    TRY(cudaMemcpy(result, e->s->result.token, sizeof(int), cudaMemcpyDeviceToHost));
+    if (e->host) {
+        TRY(cudaMemcpyAsync(&e->host->token, e->s->result.token, sizeof(int),
+                            cudaMemcpyDeviceToHost, cudaStreamPerThread));
+        TRY(cudaStreamSynchronize(cudaStreamPerThread));
+        *result = e->host->token;
+    } else {
+        TRY(cudaMemcpy(result, e->s->result.token, sizeof(int), cudaMemcpyDeviceToHost));
+    }
     if (*result == -2)
         return "invalid expert routing scores";
     if (*result < 0 || *result >= VOCAB)
@@ -1774,7 +1879,13 @@ extern "C" const char *nc_step(Engine *e, uint32_t token, int *result) {
         return err;
 #endif
     Workspace::Step step{{token}, e->position++, {}};
-    TRY(cudaMemcpy(&e->s->step, &step, sizeof(step), cudaMemcpyHostToDevice));
+    if (result && e->host) {
+        e->host->step = step;
+        TRY(cudaMemcpyAsync(&e->s->step, &e->host->step, sizeof(step), cudaMemcpyHostToDevice,
+                            cudaStreamPerThread));
+    } else {
+        TRY(cudaMemcpy(&e->s->step, &step, sizeof(step), cudaMemcpyHostToDevice));
+    }
     if (e->mode == Reference || e->mode == Eager) {
         auto rc = e->forward(&e->s->row, 1, e->s->step.ids, false, result != nullptr);
         if (rc != CUBLAS_STATUS_SUCCESS)
@@ -1801,7 +1912,13 @@ extern "C" const char *nc_verify(Engine *e, uint32_t token, int batch, uint32_t 
     for (int i = 0; i < batch - 1; ++i)
         step.draft_position[i] = pos - 1 + i;
     auto *s = e->s;
-    TRY(cudaMemcpy(&s->step, &step, sizeof(step), cudaMemcpyHostToDevice));
+    if (e->host) {
+        e->host->step = step;
+        TRY(cudaMemcpyAsync(&s->step, &e->host->step, sizeof(step), cudaMemcpyHostToDevice,
+                            cudaStreamPerThread));
+    } else {
+        TRY(cudaMemcpy(&s->step, &step, sizeof(step), cudaMemcpyHostToDevice));
+    }
     // Discarded verifier rows and the draft have independent error flags.
     // Only the accepted prefix is examined, and none leak into the next round.
     TRY(cudaMemsetAsync(&s->errors, 0, sizeof(s->errors), cudaStreamPerThread));
@@ -1810,7 +1927,14 @@ extern "C" const char *nc_verify(Engine *e, uint32_t token, int batch, uint32_t 
         TRY(cudaGraphLaunch(e->graph[DRAFT_GRAPH + i], cudaStreamPerThread));
         if (e->mode == Mtp) {
             float p;
-            TRY(cudaMemcpy(&p, &s->list.probability, sizeof(float), cudaMemcpyDeviceToHost));
+            if (e->host) {
+                TRY(cudaMemcpyAsync(&e->host->prob, &s->list.probability, sizeof(float),
+                                    cudaMemcpyDeviceToHost, cudaStreamPerThread));
+                TRY(cudaStreamSynchronize(cudaStreamPerThread));
+                p = e->host->prob;
+            } else {
+                TRY(cudaMemcpy(&p, &s->list.probability, sizeof(float), cudaMemcpyDeviceToHost));
+            }
             // An uncertain draft still primes K/V for the current input.
             // Avoid an extra target row, or stop extending a marginal draft.
             if (!(p >= (i < 3 ? 0.40f : 0.65f)))
@@ -1838,7 +1962,14 @@ extern "C" const char *nc_verify(Engine *e, uint32_t token, int batch, uint32_t 
     }
     TRY(cudaGraphLaunch(e->graph[batch], cudaStreamPerThread));
     Workspace::Result verified;
-    TRY(cudaMemcpy(&verified, &s->result, sizeof(verified), cudaMemcpyDeviceToHost));
+    if (e->host) {
+        TRY(cudaMemcpyAsync(&e->host->result, &s->result, sizeof(verified), cudaMemcpyDeviceToHost,
+                            cudaStreamPerThread));
+        TRY(cudaStreamSynchronize(cudaStreamPerThread));
+        verified = e->host->result;
+    } else {
+        TRY(cudaMemcpy(&verified, &s->result, sizeof(verified), cudaMemcpyDeviceToHost));
+    }
     int n = verified.committed;
     if (n < 1 || n > batch)
         return "invalid accepted prefix";
@@ -2418,7 +2549,13 @@ extern "C" const char *nc_commit_pairs(Engine *e, size_t n, const size_t *slots,
             return "invalid staged verifier result";
     e->pending = 0;
     auto *s = e->s;
-    TRY(cudaMemcpy(s->result.lengths, counts, n * sizeof(int), cudaMemcpyHostToDevice));
+    if (e->host) {
+        std::copy_n(counts, n, e->host->counts);
+        TRY(cudaMemcpyAsync(s->result.lengths, e->host->counts, n * sizeof(int),
+                            cudaMemcpyHostToDevice, cudaStreamPerThread));
+    } else {
+        TRY(cudaMemcpy(s->result.lengths, counts, n * sizeof(int), cudaMemcpyHostToDevice));
+    }
     commit_pairs<true><<<1, n>>>(s);
     update_lanes<true><<<dim3(BUCKETS, n), 256>>>(s);
     TRY(cudaGetLastError());
@@ -2514,12 +2651,27 @@ extern "C" const char *nc_decode(Engine *e, size_t n, const size_t *slots, const
             if (!e->graph[graph])
                 if (auto *err = solo_graphs(e, graph))
                     return err;
-            if (sparse)
-                TRY(cudaMemcpy(&seq.ws->sparse, drafts + i, sizeof(SparseDraft),
-                               cudaMemcpyHostToDevice));
+            if (sparse) {
+                if (e->host) {
+                    e->host->pair_draft[i] = drafts[i];
+                    TRY(cudaMemcpyAsync(&seq.ws->sparse, &e->host->pair_draft[i],
+                                        sizeof(SparseDraft), cudaMemcpyHostToDevice,
+                                        cudaStreamPerThread));
+                } else {
+                    TRY(cudaMemcpy(&seq.ws->sparse, drafts + i, sizeof(SparseDraft),
+                                   cudaMemcpyHostToDevice));
+                }
+            }
             Workspace::Step first{{tokens[i]}, seq.pos, {seq.pos - 1}};
-            TRY(cudaMemcpy(&seq.ws->step, &first, offsetof(Workspace::Step, lanes),
-                           cudaMemcpyHostToDevice));
+            if (e->host) {
+                e->host->pair_step[i] = first;
+                TRY(cudaMemcpyAsync(&seq.ws->step, &e->host->pair_step[i],
+                                    offsetof(Workspace::Step, lanes), cudaMemcpyHostToDevice,
+                                    cudaStreamPerThread));
+            } else {
+                TRY(cudaMemcpy(&seq.ws->step, &first, offsetof(Workspace::Step, lanes),
+                               cudaMemcpyHostToDevice));
+            }
             TRY(cudaMemsetAsync(&seq.ws->errors, 0, sizeof(seq.ws->errors), cudaStreamPerThread));
             TRY(cudaGraphLaunch(e->graph[graph], cudaStreamPerThread));
             if (staged)
@@ -2535,11 +2687,24 @@ extern "C" const char *nc_decode(Engine *e, size_t n, const size_t *slots, const
     if (auto *err = batch_graph(e, key))
         return err;
     auto *s = e->s;
-    TRY(cudaMemcpy(&s->step, &step, sizeof(step), cudaMemcpyHostToDevice));
+    if (e->host) {
+        e->host->step = step;
+        TRY(cudaMemcpyAsync(&s->step, &e->host->step, sizeof(step), cudaMemcpyHostToDevice,
+                            cudaStreamPerThread));
+    } else {
+        TRY(cudaMemcpy(&s->step, &step, sizeof(step), cudaMemcpyHostToDevice));
+    }
     TRY(cudaMemsetAsync(&s->errors, 0, sizeof(s->errors), cudaStreamPerThread));
     TRY(cudaGraphLaunch(e->multi[e->graph_set()][key], cudaStreamPerThread));
     Workspace::Result result;
-    TRY(cudaMemcpy(&result, &s->result, sizeof(result), cudaMemcpyDeviceToHost));
+    if (e->host) {
+        TRY(cudaMemcpyAsync(&e->host->result, &s->result, sizeof(result), cudaMemcpyDeviceToHost,
+                            cudaStreamPerThread));
+        TRY(cudaStreamSynchronize(cudaStreamPerThread));
+        result = e->host->result;
+    } else {
+        TRY(cudaMemcpy(&result, &s->result, sizeof(result), cudaMemcpyDeviceToHost));
+    }
     if (staged) {
         for (size_t i = 0; i < n; ++i) {
             staged[i].proposal = result.proposals[i];
@@ -2609,6 +2774,7 @@ extern "C" const char *nc_select(Engine *e, size_t row, advanced::Options option
 extern "C" void nc_close(Engine *e) {
     if (!e)
         return;
+    release_upload_ring(e, false);
 #ifdef NANO_PAGED_CONTEXT
     cudaStreamSynchronize(cudaStreamPerThread);
 #endif
@@ -2628,6 +2794,8 @@ extern "C" void nc_close(Engine *e) {
         cublasDestroy(e->handle);
     if (e->lt)
         cublasLtDestroy(e->lt);
+    if (e->host)
+        cudaFreeHost(e->host);
     cudaFree(e->low);
     cudaFree(e->scratch);
     cudaFree(e->dsa);
