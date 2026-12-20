@@ -428,6 +428,120 @@ constexpr int expert_stripe = 16 * (64 + 4);
 constexpr int expert_panel = 32 * expert_stripe;
 static_assert(expert_panel == 16 * expert_pitch(4096));
 
+__device__ __forceinline__ unsigned expert_scales(const uint8_t *p) {
+    unsigned bits;
+    memcpy(&bits, __builtin_assume_aligned(p, 4), 4);
+    return bits;
+}
+
+// Two consecutive K=64 products use the low then high pair of UE8M0 scales.
+__device__ __forceinline__ void expert_mma(float (&v)[4], uint4 a, uint4 b, uint4 u, unsigned sa,
+                                          unsigned sb) {
+    asm("mma.sync.aligned.m16n8k64.row.col.kind::mxf4.block_scale.scale_vec::2X.f32.e2m1."
+        "e2m1.f32.ue8m0 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {0,0}, {%11}, {0,0};"
+        : "+f"(v[0]), "+f"(v[1]), "+f"(v[2]), "+f"(v[3])
+        : "r"(a.x), "r"(b.x), "r"(a.y), "r"(b.y), "r"(u.x), "r"(u.y), "r"(sa), "r"(sb));
+    asm("mma.sync.aligned.m16n8k64.row.col.kind::mxf4.block_scale.scale_vec::2X.f32.e2m1."
+        "e2m1.f32.ue8m0 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {2,0}, {%11}, {2,0};"
+        : "+f"(v[0]), "+f"(v[1]), "+f"(v[2]), "+f"(v[3])
+        : "r"(a.z), "r"(b.z), "r"(a.w), "r"(b.w), "r"(u.z), "r"(u.w), "r"(sa), "r"(sb));
+}
+
+// Each lane has one byte from each of four MMAs. Transpose the 4x4 bytes
+// within a quad so that lane j stores the entire word from MMA j.
+__device__ __forceinline__ unsigned expert_word(unsigned a, int sub) {
+    unsigned b = __shfl_xor_sync(0xffffffff, a, 1);
+    unsigned c = __byte_perm(a, b, sub & 1 ? 0x3715 : 0x6240);
+    unsigned d = __shfl_xor_sync(0xffffffff, c, 2);
+    return __byte_perm(c, d, sub & 2 ? 0x3276 : 0x5410);
+}
+
+// A warp owns 16 assignments (operand A) by 32 features (operand B).
+// Each quad can quantize one complete MX group without a block transpose.
+template <bool Second>
+__global__ void cold_expert(const uint8_t *__restrict__ w, const uint8_t *__restrict__ scales,
+                            const uint8_t *__restrict__ x, const Groups *__restrict__ groups,
+                            std::conditional_t<Second, BF, uint8_t> *__restrict__ out) {
+    int tile = blockIdx.y;
+    if (tile >= groups->size)
+        return;
+    constexpr int cols = Second ? 4096 : 768, rows = Second ? 768 : 4096;
+    int warp = threadIdx.x / 32, r = threadIdx.x % 32 / 4, sub = threadIdx.x % 4;
+    Group g = groups->tiles[tile];
+    int stripe = blockIdx.z * gridDim.x + blockIdx.x;
+    int first = stripe * 128 + warp * 32;
+    int row = g.expert * rows + first;
+    w += size_t(row) * (cols / 2) + r * 64 + sub * 16;
+    scales += row * (cols / 32) + r * 4;
+    const uint8_t *p, *q, *s;
+    if constexpr (Second) {
+        p = x + tile * expert_panel + r * 64 + sub * 16;
+        q = p + 8 * 64;
+        s = x + tile * expert_panel + 1024 + (r + 8 * (sub % 2)) * 4;
+    } else {
+        // Fill short panels from token zero. Only live slots scatter in W2.
+        int i = r < g.count ? groups->slots[g.begin + r] : 0;
+        int j = r + 8 < g.count ? groups->slots[g.begin + r + 8] : 0;
+        p = x + i / 10 * expert_pitch(cols);
+        q = x + j / 10 * expert_pitch(cols);
+        s = (sub % 2 ? q : p) + cols / 2;
+        p += sub * 16;
+        q += sub * 16;
+    }
+    float v[4][4] = {};
+#pragma unroll 2
+    for (int k = 0; k < cols / 128; k++) {
+        uint4 a = expert_fragment(p + k * (Second ? expert_stripe : 64));
+        uint4 b = expert_fragment(q + k * (Second ? expert_stripe : 64));
+        unsigned sa = expert_scales(s + k * (Second ? expert_stripe : 4));
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            uint4 u = expert_fragment(w + j * 4 * cols + k * 512);
+            unsigned sb = expert_scales(scales + j * (cols / 4) + k * 32);
+            expert_mma(v[j], a, b, u, sa, sb);
+        }
+    }
+#pragma unroll
+    for (int h = 0; h < 2; h++) {
+        int assign = r + 8 * h;
+        if constexpr (Second) {
+            if (assign >= g.count)
+                continue;
+            int index = groups->slots[g.begin + assign] * rows + first + 2 * sub;
+#pragma unroll
+            for (int j = 0; j < 4; j++) {
+                BF pair[2] = {expert_output<true>(v[j][2 * h]), expert_output<true>(v[j][2 * h + 1])};
+                memcpy(__builtin_assume_aligned(out + index + 8 * j, 4), pair, 4);
+            }
+        } else {
+            float peak = 0, data[8];
+#pragma unroll
+            for (int j = 0; j < 8; j++) {
+                data[j] = float(expert_output<false>(v[j / 2][2 * h + j % 2]));
+                peak = fmaxf(peak, data[j]);
+            }
+            peak = fmaxf(peak, __shfl_xor_sync(0xffffffff, peak, 2));
+            peak = fmaxf(peak, __shfl_xor_sync(0xffffffff, peak, 1));
+            unsigned e = (__float_as_uint(peak / 6.f) + 0x7fffffU) >> 23;
+            float inv = e ? __uint_as_float((254u - e) << 23) : 0.f;
+            auto *base = out + tile * expert_panel + stripe * expert_stripe;
+            if (!sub)
+                base[1024 + 4 * assign + warp] = e;
+            unsigned value = 0;
+#pragma unroll
+            for (int j = 0; j < 4; j++) {
+                auto pair = make_float2(data[2 * j] * inv, data[2 * j + 1] * inv);
+                value |= unsigned(__nv_fp4x2_e2m1(pair).__x) << (j * 8);
+            }
+            value = expert_word(value, sub);
+            int dst = assign * 64 + 16 * sub + 4 * warp;
+            memcpy(__builtin_assume_aligned(base + dst, 4), &value, 4);
+        }
+    }
+}
+
 template <bool Second, bool Fixed = false, int width = 16, bool Linear = false, bool Vector = false,
           bool Panel = false>
 __global__ void grouped_fp4(const uint8_t *w, const uint8_t *scales, const uint8_t *x,
@@ -491,16 +605,7 @@ __global__ void grouped_fp4(const uint8_t *w, const uint8_t *scales, const uint8
                 else
                     memcpy(&sb, in + cols / 2 + i / 32, 4);
             }
-            asm("mma.sync.aligned.m16n8k64.row.col.kind::mxf4.block_scale.scale_vec::2X.f32.e2m1."
-                "e2m1.f32.ue8m0 "
-                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {0,0}, {%11}, {0,0};"
-                : "+f"(v[j][0]), "+f"(v[j][1]), "+f"(v[j][2]), "+f"(v[j][3])
-                : "r"(a.x), "r"(b.x), "r"(a.y), "r"(b.y), "r"(u.x), "r"(u.y), "r"(sa), "r"(sb));
-            asm("mma.sync.aligned.m16n8k64.row.col.kind::mxf4.block_scale.scale_vec::2X.f32.e2m1."
-                "e2m1.f32.ue8m0 "
-                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {2,0}, {%11}, {2,0};"
-                : "+f"(v[j][0]), "+f"(v[j][1]), "+f"(v[j][2]), "+f"(v[j][3])
-                : "r"(a.z), "r"(b.z), "r"(a.w), "r"(b.w), "r"(u.z), "r"(u.w), "r"(sa), "r"(sb));
+            expert_mma(v[j], a, b, u, sa, sb);
         }
     }
     if constexpr (!Second || Vector) {
@@ -595,10 +700,10 @@ constexpr bool vector(int v) { return v == 8 || v == 9; }
 inline void panels(int n, const uint8_t *w1, const uint8_t *s1, const uint8_t *w2,
                    const uint8_t *s2, const uint8_t *x, const Groups *groups, uint8_t *mid, BF *y) {
     int tiles = group_limit(n);
-    grouped_fp4<false, true, 16, true, false, true>
-        <<<dim3(8, tiles, 4), 256>>>(w1, s1, x, groups, mid, 4096, 768);
-    grouped_fp4<true, true, 16, true, true, true>
-        <<<dim3(12, tiles), 128>>>(w2, s2, mid, groups, y, 768, 4096);
+    // Visit adjacent groups for each W1 stripe. W2 reads each panel across
+    // all six output stripes before moving to the next group.
+    cold_expert<false><<<dim3(1, tiles, 32), 128>>>(w1, s1, x, groups, mid);
+    cold_expert<true><<<dim3(6, tiles), 128>>>(w2, s2, mid, groups, y);
 }
 
 inline void project(int v, int n, const uint8_t *w1, const uint8_t *s1, const uint8_t *w2,

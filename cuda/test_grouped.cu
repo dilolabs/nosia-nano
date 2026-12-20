@@ -5,6 +5,7 @@
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 #ifdef NDEBUG
 #error "compile this test with assertions enabled"
@@ -30,6 +31,20 @@ __global__ void init(uint8_t *weights, uint8_t *scales, int count, uint8_t *inpu
         if (i < n * 10)
             routes[i / 10].id[i % 10] = (i % 10 * 11 + i / 10 * 13 + i / 170) % experts;
     }
+}
+
+// Give each expert one assignment, then add 16 at a time to 32 experts.
+// Each token still routes to ten distinct experts. Every last tile has one row.
+__global__ void limit_routes(Route *routes) {
+    int i = blockIdx.x * 512 + threadIdx.x;
+    int first = (int(blockIdx.x) - 1) * 32;
+    routes[i / 10].id[i % 10] = i < 512 ? i : (first + i % 32) % 512;
+}
+
+__global__ void untouched(const uint8_t *data, int bytes, int *bad) {
+    for (int i = blockDim.x * blockIdx.x + threadIdx.x; i < bytes; i += blockDim.x * gridDim.x)
+        if (data[i] != 255)
+            atomicExch(bad, 1);
 }
 
 __global__ void mismatch(const unsigned *a, const unsigned *b, int size, int *bad,
@@ -70,7 +85,7 @@ struct Test {
     static constexpr int up = 10 * expert_pitch(4096);
     static constexpr int down = 10 * 768 * sizeof(BF);
     static constexpr int span = CHUNK * (up + down);
-    uint8_t *ref = allocate<uint8_t>(span), *dst = allocate<uint8_t>(span);
+    uint8_t *ref = allocate<uint8_t>(span), *dst = allocate<uint8_t>(span + down);
     int *bad = allocate<int>(1);
 
     Test(int experts)
@@ -105,28 +120,90 @@ struct Test {
             launch(PAIR_ROWS, y, v, true, offset, CHUNK);
     }
 
-    void compare_panels(int n) {
+    void compare_panels(int n, bool limit = false) {
         int size = n * (up + down);
-        size_t capacity = size_t(group_limit(n)) * 16 * expert_pitch(4096);
-        auto *panel = allocate<uint8_t>(capacity);
+        int capacity = group_limit(n) * expert_panel;
+        assert(capacity <= span);
+        auto *storage = allocate<uint8_t>(capacity + 2 * expert_panel);
+        auto *panel = storage + expert_panel;
+        if (limit) {
+            assert((10 * n) % 512 == 0 && bytes == size_t(512) * 4096 * 768 / 2);
+            limit_routes<<<10 * n / 512, 512>>>(routes);
+        }
         route_tiles::launch(2, n, routes, groups, reinterpret_cast<int *>(dst));
-        assert(!cudaMemset(ref, 0, size));
-        assert(!cudaMemset(dst, 255, size));
-        assert(!cudaMemset(panel, 255, capacity));
-        prefill_trial::project(9, n, w, s, w + bytes, s + bytes / 16, x, groups, ref,
-                               reinterpret_cast<BF *>(ref + n * up));
+        int tiles;
+        assert(!cudaMemcpy(&tiles, &groups->size, sizeof(int), cudaMemcpyDeviceToHost));
+        assert(tiles > 0 && tiles <= group_limit(n));
+        if (limit) {
+            Group last;
+            assert(tiles == group_limit(n));
+            assert(!cudaMemcpy(&last, groups->tiles + tiles - 1, sizeof(last),
+                               cudaMemcpyDeviceToHost));
+            assert(last.expert == 511 && last.count == 1 && last.begin == 10 * n - 1);
+        }
+        assert(!cudaMemset(ref, 0, capacity));
+        assert(!cudaMemset(dst, 255, size + down));
+        assert(!cudaMemset(storage, 255, capacity + 2 * expert_panel));
+        assert(!cudaMemset(bad, 0, sizeof(int)));
+        // Compare the entire panel against the shared-memory transpose, including
+        // the unused assignments. Keep the same atomic routing ranks throughout.
+        grouped_fp4<false, true, 16, true, false, true>
+            <<<dim3(8, group_limit(n), 4), 256>>>(w, s, x, groups, ref, 4096, 768);
+        cudaGraph_t graph;
+        assert(!cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeThreadLocal));
         prefill_trial::panels(n, w, s, w + bytes, s + bytes / 16, x, groups, panel,
                               reinterpret_cast<BF *>(dst + n * up));
+        assert(!cudaStreamEndCapture(cudaStreamPerThread, &graph));
+        size_t count = 0;
+        assert(!cudaGraphGetNodes(graph, nullptr, &count) && count == 2);
+        cudaGraphNode_t nodes[2];
+        assert(!cudaGraphGetNodes(graph, nodes, &count));
+        int projections = 0;
+        for (auto node : nodes) {
+            cudaKernelNodeParams params{};
+            assert(!cudaGraphKernelNodeGetParams(node, &params));
+            assert(params.blockDim.x == 128 && params.gridDim.y == group_limit(n));
+            assert(params.blockDim.y == 1 && params.blockDim.z == 1 && !params.sharedMemBytes);
+            if (params.gridDim.x == 1 && params.gridDim.z == 32)
+                projections |= 1;
+            if (params.gridDim.x == 6 && params.gridDim.z == 1)
+                projections |= 2;
+        }
+        cudaGraphExec_t exec;
+        assert(projections == 3 && !cudaGraphInstantiate(&exec, graph, 0));
+        assert(!cudaGraphLaunch(exec, cudaStreamPerThread));
+        // Check both sides of each output before unpacking W1 into the W2 prefix.
+        int used = tiles * expert_panel;
+        untouched<<<1024, 256>>>(storage, expert_panel, bad);
+        untouched<<<1024, 256>>>(panel + used, capacity - used + expert_panel, bad);
+        untouched<<<1024, 256>>>(dst, n * up, bad);
+        untouched<<<1024, 256>>>(dst + size, down, bad);
+        mismatch<<<1024, 256>>>(reinterpret_cast<unsigned *>(ref),
+                                reinterpret_cast<unsigned *>(panel), used / 4, bad, nullptr, 0);
+        // Isolate W2 using exactly the same panel, then check the whole pair
+        // against the ordinary expert-major layout.
+        assert(!cudaMemset(ref, 0, size));
+        grouped_fp4<true, true, 16, true, true, true><<<dim3(12, group_limit(n)), 128>>>(
+            w + bytes, s + bytes / 16, panel, groups, reinterpret_cast<BF *>(ref + n * up), 768,
+            4096);
+        mismatch<<<1024, 256>>>(reinterpret_cast<unsigned *>(ref + n * up),
+                                reinterpret_cast<unsigned *>(dst + n * up), n * down / 4, bad,
+                                nullptr, 0);
+        assert(!cudaMemset(ref, 0, size));
+        prefill_trial::project(9, n, w, s, w + bytes, s + bytes / 16, x, groups, ref,
+                                reinterpret_cast<BF *>(ref + n * up));
         unpack_panels<<<group_limit(n), 256>>>(groups, reinterpret_cast<unsigned *>(panel),
                                                 reinterpret_cast<unsigned *>(dst));
-        assert(!cudaMemset(bad, 0, sizeof(int)));
         mismatch<<<1024, 256>>>(reinterpret_cast<unsigned *>(ref),
                                 reinterpret_cast<unsigned *>(dst), size / 4, bad, nullptr, 0);
         int result;
         assert(!cudaGetLastError());
         assert(!cudaMemcpy(&result, bad, sizeof(result), cudaMemcpyDeviceToHost));
         assert(!result);
-        assert(!cudaFree(panel));
+        assert(!cudaGraphExecDestroy(exec) && !cudaGraphDestroy(graph));
+        assert(!cudaFree(storage));
+        if (limit)
+            printf("%d: %d panels, last expert 511\n", n, tiles);
     }
 
     void compare(int n) {
@@ -204,10 +281,24 @@ struct Test {
 };
 } // namespace
 
-int main() {
+int main(int argc, char **argv) {
     bool bench = std::getenv("NANO_BENCH_GROUPS");
     bool wide = std::getenv("NANO_BENCH_WIDE");
-    Test t(bench || wide ? 512 : 32);
+    bool limit = argc == 2 && !std::strcmp(argv[1], "--limit");
+    Test t(bench || wide || limit ? 512 : 32);
+    if (limit) {
+        t.compare_panels(PAIR_ROWS, true);
+        if (CHUNK > PAIR_ROWS)
+            t.compare_panels(CHUNK, true);
+        return 0;
+    }
+    if (argc == 2 && !std::strcmp(argv[1], "--sample")) {
+        t.compare_panels(17);
+        t.compare_panels(257);
+        puts("MXFP4 sample OK");
+        return 0;
+    }
+    assert(argc == 1);
     if (CHUNK > PAIR_ROWS) {
         for (int n : {17, 257, PAIR_ROWS, CHUNK})
             t.compare_panels(n);
