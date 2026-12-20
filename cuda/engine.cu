@@ -833,6 +833,16 @@ struct Engine {
         }
     }
 
+    int expert_grouping(int n) const {
+        return gb10_fusion && !group_trial ? route_tiles::mode(n) : 0;
+    }
+
+    // A standalone cold mixer always preloads two steps. The side stream
+    // does so only with the cold expert panels; other grids consume FP32 rows.
+    GdpValues gdp_values(int n, bool cold, bool with_experts) const {
+        return cold && (!with_experts || expert_grouping(n)) ? GdpValues::Pairs : GdpValues::Rows;
+    }
+
     // Both the router and the down projection read the same pre-mixer
     // shortcut. Save the combined latent until the shared FFN has run.
     void prompt_experts(Gemm &gemm, const uint64_t *w, bool fast, float *state = nullptr,
@@ -848,7 +858,7 @@ struct Engine {
         gemm.project(weight(w[12]), nullptr, 768, D, false, nullptr, prompt->shortcut);
         if (gemm.status != CUBLAS_STATUS_SUCCESS)
             return;
-        int grouping = fast && gb10_fusion && !group_trial ? route_tiles::mode(n) : 0;
+        int grouping = fast ? expert_grouping(n) : 0;
         if (grouping)
             // The input to W1 is packed into low only after the scatter has finished.
             route_tiles::launch(grouping, n, r->route, g, reinterpret_cast<int *>(prompt->low));
@@ -856,9 +866,10 @@ struct Engine {
             group_routes<<<1, 512>>>(r->route, g, n);
         if (fast)
             quant_expert<768><<<n * 3, 128>>>(prompt->result, prompt->low);
-        const bool panels = grouping && gb10_kernels && cold_pass(n, gemm.cold_pair);
+        const bool cold = fast && gb10_kernels && cold_pass(n, gemm.cold_pair);
+        const bool panels = grouping && cold;
         if (state && gdp.start(prompt->gdp, r->v, prompt->coeff, state, r->mixed, n, mid,
-                               gemm.cold_pair, panels)) {
+                               gemm.cold_pair, gdp_values(n, cold, true))) {
             gemm.status = CUBLAS_STATUS_EXECUTION_FAILED;
             return;
         }
@@ -1005,6 +1016,7 @@ struct Engine {
             }
             if (l.kind == 'M') {
                 const bool cold = fast && gb10_kernels && cold_pass(n, cold_pair);
+                const auto values = gdp_values(n, cold, shortcut != nullptr);
                 auto convolve = [&](float *x, int offset, int cols, int slot) {
                     float *h = s->history + l.slot * TAPS + offset;
                     if constexpr (block) {
@@ -1029,10 +1041,11 @@ struct Engine {
                             auto key = cold ? gdp_conv<false, true> : gdp_conv<false>;
                             key<<<9 * n, 256>>>(prompt->result, h, weight(w[9]), n, r->beta, nullptr,
                                                 nullptr, prompt->coeff, prompt->gdp, prev);
-                        } else if (cold)
-                            cold_values<<<dim3(V / 256, n / 2), 256>>>(
-                                prompt->result, x, h, weight(w[10]), n, prev);
-                        else
+                        } else if (cold) {
+                            auto kernel = values == GdpValues::Pairs ? cold_value_pairs : cold_values;
+                            kernel<<<dim3(V / 256, n / 2), 256>>>(prompt->result, x, h,
+                                                                  weight(w[10]), n, prev);
+                        } else
                             prompt_conv<<<dim3(cols / 256, n), 256>>>(
                                 prompt->result, x, h, weight(w[slot + 4]), n, cols, prev);
                     } else {
@@ -1077,7 +1090,7 @@ struct Engine {
                         if (gemm.status != CUBLAS_STATUS_SUCCESS)
                             return gemm.status;
                     } else if (prefill_recurrence(prompt->gdp, r->v, prompt->coeff, state, r->mixed,
-                                                  n, saved, cudaStreamPerThread, cold))
+                                                  n, saved, cudaStreamPerThread, values))
                         return CUBLAS_STATUS_EXECUTION_FAILED;
                     int packing = fast && gb10_fusion ? gate_packing::mode(n) : 0;
                     if (packing)

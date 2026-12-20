@@ -296,6 +296,21 @@ __global__ void cold_values(const BF *__restrict__ proj, float *__restrict__ out
                            [&](int i, float value) { out[(t + i) * V + c] = value; });
 }
 
+// The convolution already rounded V to BF16. Store two consecutive steps
+// of each channel in one word of the existing V buffer, earlier step first.
+__global__ void cold_value_pairs(const BF *__restrict__ proj, float *__restrict__ out,
+                                 float *__restrict__ history, const BF *__restrict__ weight, int n,
+                                 const float *__restrict__ prev) {
+    int c = blockIdx.x * 256 + threadIdx.x, t = blockIdx.y * 2;
+    float row[2];
+    cold_convolution<V, 2>(proj, t, c, n, weight, history, prev,
+                           [&](int i, float value) { row[i] = value; });
+    auto pair = __floats2bfloat162_rn(row[0], row[1]);
+    static_assert(sizeof(pair) == sizeof(float));
+    auto *dst = out + (t * (V / 2) + c);
+    memcpy(__builtin_assume_aligned(dst, 4), &pair, sizeof(pair));
+}
+
 // Compute Q or K, the corresponding gate and the FP32 norm directly from
 // the GEMM output. No full-size FP32 convolution output is needed.
 template <bool Query, bool Cold = false>
@@ -364,6 +379,7 @@ __global__ void prompt_recurrent(const GdpInput *__restrict__ packed, const floa
         GdpCoefficients c;
         float value[3];
     };
+    unsigned values[3];
     auto load = [&](int t) {
         int idx = t * 24 + h;
         Step step;
@@ -382,8 +398,19 @@ __global__ void prompt_recurrent(const GdpInput *__restrict__ packed, const floa
                 } else
                     step.vec[r][z] = *src;
             }
-            if (z < 3)
-                step.value[z] = v[(idx * 3 + z) * 64 + j];
+            if (z < 3) {
+                if constexpr (Pair) {
+                    // load(even) always precedes load(odd), including the wrap to zero.
+                    if (!(t & 1)) {
+                        int channel = (h * 3 + z) * 64 + j;
+                        auto *word = v + ((t & ~1) * (V / 2) + channel);
+                        memcpy(&values[z], __builtin_assume_aligned(word, 4), sizeof(unsigned));
+                    }
+                    step.value[z] =
+                        __uint_as_float(t & 1 ? values[z] & 0xffff0000u : values[z] << 16);
+                } else
+                    step.value[z] = v[(idx * 3 + z) * 64 + j];
+            }
         }
         return step;
     };

@@ -71,8 +71,8 @@ void check_recurrence(Prompt *p) {
             if (mask & (1 << j))
                 points[j] = saved + j * GDP_SIZE;
         if constexpr (CHUNK > PAIR_ROWS) {
-            // A standalone recurrence keeps the fast split path. Only the
-            // one overlapping expert projections benefits from a single launch.
+            // Ordinary rows split at snapshots. The side stream can also
+            // save its own intermediate states in one launch.
             cudaGraph_t graph;
             assert(!cudaStreamBeginCapture(gdp.stream, cudaStreamCaptureModeThreadLocal));
             assert(!prefill_recurrence(p->gdp, p->rows.v, p->coeff, state, p->rows.mixed, CHUNK,
@@ -108,7 +108,19 @@ void check_recurrence(Prompt *p) {
             }
         }
     }
+    // Paired storage is valid only on an explicitly cold two- or four-window pass.
+    assert(gdp.enqueue(p->gdp, p->rows.v, p->coeff, state, p->rows.mixed, PAIR_ROWS, {}, false,
+                       GdpValues::Pairs) == cudaErrorInvalidValue);
+    assert(prefill_recurrence(p->gdp, p->rows.v, p->coeff, state, p->rows.mixed, WINDOW, {},
+                              cudaStreamPerThread, GdpValues::Pairs) == cudaErrorInvalidValue);
     if constexpr (CHUNK > PAIR_ROWS) {
+        // Pack independently of cold_value_pairs. Every input is exactly BF16.
+        for (int t = 0; t < CHUNK; t += 2) {
+            for (int c = 0; c < V; ++c) {
+                BF pair[] = {BF(p->rows.v[t * V + c]), BF(p->rows.v[(t + 1) * V + c])};
+                memcpy(p->rows.v + t / 2 * V + c, pair, sizeof(pair));
+            }
+        }
         for (int n : {PAIR_ROWS, CHUNK}) {
             const float *end = n == CHUNK ? final : mid + GDP_SIZE;
             for (int mask = 0; mask < (1 << (n / WINDOW - 1)); ++mask) {
@@ -123,12 +135,12 @@ void check_recurrence(Prompt *p) {
                     assert(!cudaMemset(p->rows.mixed, 255, n * 1536 * sizeof(float)));
                     if (overlap) {
                         assert(!gdp.start(p->gdp, p->rows.v, p->coeff, state, p->rows.mixed, n,
-                                          points, n == PAIR_ROWS, true));
+                                          points, n == PAIR_ROWS, GdpValues::Pairs));
                         assert(!gdp.join());
                     } else {
                         assert(!prefill_recurrence(p->gdp, p->rows.v, p->coeff, state,
                                                    p->rows.mixed, n, points, cudaStreamPerThread,
-                                                   true));
+                                                   GdpValues::Pairs));
                     }
                     assert(!cudaDeviceSynchronize());
                     assert(!memcmp(expected, p->rows.mixed, n * 1536 * sizeof(float)));

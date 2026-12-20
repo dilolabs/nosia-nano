@@ -38,11 +38,15 @@ __global__ void save_taps(const BF *proj, float *history, int width) {
     history[blockIdx.y * CONV + channel] = float(proj[(WINDOW - 3 + blockIdx.y) * width + channel]);
 }
 
+enum class GdpValues { Rows, Pairs };
+
 inline cudaError_t prefill_recurrence(const GdpInput *input, const float *v,
                                       const GdpCoefficients *coeff, float *state, float *out, int n,
                                       Midpoints<float> mid, cudaStream_t stream,
-                                      bool prefetch = false) {
-    if (prefetch && cold_pass(n, true)) {
+                                      GdpValues values = GdpValues::Rows) {
+    if (values == GdpValues::Pairs) {
+        if (!cold_pass(n, true))
+            return cudaErrorInvalidValue;
         prompt_recurrent<true, true><<<dim3(4, 24), 128, 0, stream>>>(
             input, v, coeff, state, out, n, mid[0], mid[1], mid[2]);
         return cudaGetLastError();
@@ -91,11 +95,13 @@ struct GdpStream {
     }
     cudaError_t enqueue(const GdpInput *input, const float *v, const GdpCoefficients *coeff,
                         float *state, float *out, int n, Midpoints<float> mid,
-                        bool cold_pair = false, bool prefetch = false) {
+                        bool cold_pair = false, GdpValues values = GdpValues::Rows) {
         // Keep the recurrence resident while the expert projections run.
+        if (values == GdpValues::Pairs && !cold_pass(n, cold_pair))
+            return cudaErrorInvalidValue;
         if (cold_pass(n, cold_pair)) {
-            if (prefetch)
-                return prefill_recurrence(input, v, coeff, state, out, n, mid, stream, true);
+            if (values == GdpValues::Pairs)
+                return prefill_recurrence(input, v, coeff, state, out, n, mid, stream, values);
             if (mid[0] || mid[1] || mid[2])
                 prompt_recurrent<true><<<dim3(4, 24), 128, 0, stream>>>(
                     input, v, coeff, state, out, n, mid[0], mid[1], mid[2]);
@@ -107,12 +113,12 @@ struct GdpStream {
     }
     cudaError_t start(const GdpInput *input, const float *v, const GdpCoefficients *coeff,
                       float *state, float *out, int n, Midpoints<float> mid = {},
-                      bool cold_pair = false, bool prefetch = false) {
+                      bool cold_pair = false, GdpValues values = GdpValues::Rows) {
         if (auto rc = cudaEventRecord(ready, cudaStreamPerThread))
             return rc;
         if (auto rc = cudaStreamWaitEvent(stream, ready))
             return rc;
-        if (auto rc = enqueue(input, v, coeff, state, out, n, mid, cold_pair, prefetch))
+        if (auto rc = enqueue(input, v, coeff, state, out, n, mid, cold_pair, values))
             return rc;
         return cudaEventRecord(done, stream);
     }

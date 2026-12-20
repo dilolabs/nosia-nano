@@ -212,6 +212,26 @@ void check_cold_convolution(int n) {
         assert(!memcmp(coeff, gains, n * 24 * sizeof(*coeff)));
         assert(!memcmp(reference, actual, n * V * sizeof(float)));
         assert(!memcmp(history, taps, TAPS * sizeof(float)));
+
+        assert(!cudaMemset(actual, 0xa5, n * V * sizeof(float)));
+        for (int j = 0; j < 3; ++j)
+            assert(!cudaMemset(taps + j * CONV + Q + K, 255, V * sizeof(float)));
+        cold_value_pairs<<<dim3(V / 256, n / 2), 256>>>(projected, actual, taps + Q + K, weight,
+                                                        n, v);
+        assert(!cudaDeviceSynchronize());
+        assert(!memcmp(history, taps, TAPS * sizeof(float)));
+        for (int t = 0; t < n; t += 2) {
+            for (int c = 0; c < V; ++c) {
+                unsigned bits;
+                memcpy(&bits, actual + t / 2 * V + c, sizeof(bits));
+                unsigned lo = bits << 16, hi = bits & 0xffff0000u;
+                assert(!memcmp(&lo, reference + t * V + c, sizeof(lo)));
+                assert(!memcmp(&hi, reference + (t + 1) * V + c, sizeof(hi)));
+            }
+        }
+        auto *tail = reinterpret_cast<unsigned char *>(actual + n / 2 * V);
+        assert(std::all_of(tail, tail + n / 2 * V * sizeof(float),
+                           [](unsigned char b) { return b == 0xa5; }));
     }
     for (auto *x : {reference, actual, history, taps, prior, gates})
         assert(!cudaFree(x));
