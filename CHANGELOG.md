@@ -1,6 +1,17 @@
 # Nosia Nano releases
 
 ## 9.0.0 — 270K and 512K candidate
+- Record the December 20 GB10 live service benchmark on commit `2091edd`
+  (Waves 1-3 CUDA optimizations) at the paged 1M NVFP4 two-session profile:
+  best decode measured 4,919.4 prefill tok/s, 114.22 decode tok/s and 7.002 s
+  TTFT; max prefill (sparse W2 off) measured 5,166.1, 106.67 and 6.662 s.
+  Against the December 19 record this is +1.42% prefill, +10.24% decode and
+  -1.33% TTFT for best decode and +4.37%, +10.56% and -4.13% for max prefill.
+  Extend `tools/plot_bench.py` to include `first_token_sec` (TTFT) in
+  `summary.json`, `tables.md` and a third graph panel; add raw CSVs, metadata,
+  summary, tables, SVG and PNG under `tools/benchmarks/nvfp4-gb10-2026-12-20/`
+  and reference them from `BENCHMARK.md`, `README.md` and `tools/README.md`.
+
 - Fix fast-block attention for resumed unaligned prefixes within and crossing
   `WINDOW` (2048 tokens). `Gemm::attend` in `cuda/prefill.cuh` now takes a
   dense `prefix` offset so resumed suffixes ending within `WINDOW` attend over

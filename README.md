@@ -898,7 +898,8 @@ median timings with identical model, profile and libraries. This small
 HTTP comparison is independent of SparkIndex. For the cache sweep and
 throughput graphs, use `tools/bench_sweep.py` and `tools/plot_bench.py` as
 described in [tools/README.md](tools/README.md); the measured GB10 records are
-in [the live NVFP4 service benchmark](tools/benchmarks/nvfp4-gb10-2026-12-19/README.md),
+in [the Dec 20 NVFP4 service benchmark after Waves 1-3](tools/benchmarks/nvfp4-gb10-2026-12-20/README.md),
+[the Dec 19 live NVFP4 service benchmark](tools/benchmarks/nvfp4-gb10-2026-12-19/README.md),
 [the GB10 decode benchmark](tools/benchmarks/gb10-decode-2026-12-19/README.md) and
 [the two-stream coding benchmark](tools/benchmarks/gb10-two-stream-2026-12-19/README.md).
 

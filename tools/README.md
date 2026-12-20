@@ -13,7 +13,7 @@ server (`NANO_BASE_URL`, `NANO_API_KEY_FILE`, or `--base-url` and
 |---|---|---|
 | `bench_sweep.py` | Full-prefill context sweep against a running HTTP server: one greedy request per frontier (2,048 to 65,536 tokens by default), fresh cache salt, zero cached prompt tokens, scheduler timers for prefill and decode rates. Writes CSV and a metadata sidecar without credentials or local paths. | Python 3.10+, idle authenticated server |
 | `bench_streams.py` | Runs 1 and 2 concurrent streaming coding requests against an idle server; validates usage, zero cached tokens, server counter deltas and output parity. Writes per-request CSV, summary JSON and a two-panel SVG graph. | Python 3.10+, idle authenticated server with at least two sessions |
-| `plot_bench.py` | Validates a campaign directory and renders prefill/decode panels with median curves and min-max bands; writes `summary.json`, `tables.md`, `throughput.svg`; `--png` adds PNG when matplotlib is installed; `--single` plots one sweep with dual axes. | Python 3.10+; matplotlib only for `--png` |
+| `plot_bench.py` | Validates a campaign directory and renders prefill, decode and TTFT panels with median curves and min-max bands; writes `summary.json` (including `first_token_sec`), `tables.md`, `throughput.svg`; `--png` adds PNG when matplotlib is installed; `--single` plots one sweep with dual axes. | Python 3.10+; matplotlib only for `--png` |
 | `spark_decode.py` | Offline CLI comparison for stock/native/projections/fast/reuse, `--expert-rows` (fast vs rows), or `--sparse-w2` (NVFP4 fast vs prior-sparse vs sparse-w2). Uses `mtp3` fixed depth 3 for the NVFP4-row comparisons and adaptive MTP for the five-profile comparison. Validates greedy IDs, draft counts, timings, mode, and budgets. `--trace` collects Nsight Systems kernel tables; `--w2-counters` profiles the first four-row verifier with 28 W2 launches under Nsight Compute. | Built engine and test binaries, checkpoint, idle GB10; `nsys`/`ncu` for profiler modes |
 | `spark_pdl.py` | Compares `NANO_PDL=0` and `1` in off-on-on-off order with one target-only and one adaptive-MTP tide-log case, checks rewrites and greedy parity, writes `report.md`. | Built engine and checkpoint, idle GB10 |
 | `check-spark.sh` | Runs a full Spark runbook: host/library/checkpoint checks, CUDA test binaries, mode-specific decode comparison, optional telemetry (`gpu.csv`), Nsight Systems trace, and Nsight Compute counters under `receipts/spark-<UTC>/`. Modes: default PDL, `--decode`, `--expert-rows`, `--sparse-w2`. | Extracted experiment or checkout with `target/spark/` binaries and `MODEL_DIR` |
@@ -24,6 +24,15 @@ server (`NANO_BASE_URL`, `NANO_API_KEY_FILE`, or `--base-url` and
 
 ## Measured records
 
+- `benchmarks/nvfp4-gb10-2026-12-20/` is the live HTTP service benchmark on
+  the optimized Waves 1-3 binary (`2091edd`) at the same GB10 paged-context
+  1M, two-session, NVFP4 profile. Summary cells are median of run means:
+  best decode (sparse W2) 4,919.4 prefill / 114.22 decode tok/s / 7.002 s
+  TTFT; max prefill (sparse W2 off) 5,166.1 / 106.67 / 6.662 s. Versus the
+  December 19 record, best decode gains +1.42% prefill, +10.24% decode and
+  -1.33% TTFT; max prefill gains +4.37%, +10.56% and -4.13%. Raw CSV,
+  metadata, summary including TTFT, tables, SVG and PNG are retained at the
+  directory root.
 - `benchmarks/nvfp4-gb10-2026-12-19/` is the live HTTP service benchmark
   on one DGX Spark GB10 at the 9.0.0 paged-context 1,048,576-position,
   two-session profile with NVFP4 cache. One fresh process per profile covered
@@ -112,8 +121,9 @@ python3 tools/plot_bench.py --data run \
 ```
 
 The tool validates equal frontiers and prompt counts, rejects cached
-requests, writes `summary.json`, `tables.md` and `throughput.svg`, and draws
-a two-panel graph with median curves and min-max bands. A `run/plot.json`
+requests, writes `summary.json` (including TTFT), `tables.md` and
+`throughput.svg`, and draws a three-panel graph (prefill, decode and TTFT)
+with median curves and min-max bands. A `run/plot.json`
 file can override titles, labels, prefixes, colors and footer lines. For one
 sweep:
 

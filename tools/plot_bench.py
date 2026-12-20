@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Plot Nosia Nano context sweeps with dual prefill and decode panels.
+"""Plot Nosia Nano context sweeps with prefill, decode and TTFT panels.
 
 Two modes:
 
@@ -9,8 +9,9 @@ Two modes:
   --data DIR
       Campaign mode for DIR holding e4m3-N.csv and nvfp4-N.csv (or any
       --left-prefix/--right-prefix pair). Validates frontiers, writes
-      summary.json and tables.md, and renders a two-panel SVG with median
-      curves and min-max bands.
+      summary.json (including TTFT) and tables.md, and renders a
+      three-panel SVG with prefill, decode and TTFT median curves and
+      min-max bands.
 
 Only the Python standard library is required. --png optionally writes a PNG
 when matplotlib is installed. --self-test runs offline with synthetic data.
@@ -28,7 +29,9 @@ import tempfile
 from pathlib import Path
 from statistics import mean, median
 
-METRICS = ("prefill_tps", "gen_tps")
+METRICS = ("prefill_tps", "gen_tps", "first_token_sec")
+METRIC_UNITS = {"prefill_tps": "tok/s", "gen_tps": "tok/s", "first_token_sec": "s"}
+METRIC_AXIS = {"prefill_tps": "Tokens / second", "gen_tps": "Tokens / second", "first_token_sec": "Seconds"}
 REQUIRED_COLUMNS = (
     "ctx_tokens",
     "prefill_tokens",
@@ -54,6 +57,7 @@ DEFAULTS = {
     "metric_headings": {
         "prefill_tps": "Full prompt prefill",
         "gen_tps": "Decode (automatic MTP policy)",
+        "first_token_sec": "Time to first token (TTFT)",
     },
     "footer": [
         "Curves: per-frontier medians; bands: min-max of repeats; legend: median of run means.",
@@ -244,17 +248,18 @@ def write_tables(path: Path, reports: dict, config: dict) -> None:
     lines = [
         f"# {config['heading']}",
         "",
-        "Tokens per second on one DGX Spark / GB10.",
+        "Prefill and decode tokens per second and time to first token (TTFT) in seconds on one DGX Spark / GB10.",
         "",
-        "| Variant | Runs | Prefill tok/s | Decode tok/s |",
-        "|---|---:|---:|---:|",
+        "| Variant | Runs | Prefill tok/s | Decode tok/s | TTFT s |",
+        "|---|---:|---:|---:|---:|",
     ]
     for name, report in reports.items():
         label = config["labels"].get(name, name)
         prefill = report["metrics"]["prefill_tps"]["median_run_mean"]
         decode = report["metrics"]["gen_tps"]["median_run_mean"]
+        ttft = report["metrics"]["first_token_sec"]["median_run_mean"]
         lines.append(
-            f"| {label} | {report['repeats']} | {prefill:,.1f} | {decode:,.2f} |"
+            f"| {label} | {report['repeats']} | {prefill:,.1f} | {decode:,.2f} | {ttft:,.3f} |"
         )
     lines.extend(["", "Summary cells are the median of run means over frontiers.", ""])
     for name, report in reports.items():
@@ -283,7 +288,7 @@ def write_tables(path: Path, reports: dict, config: dict) -> None:
             lines.extend(
                 [
                     "",
-                    f"Median of the {runs} run means: {summary['median_run_mean']:,.2f} tok/s.",
+                    f"Median of the {runs} run means: {summary['median_run_mean']:,.2f} {METRIC_UNITS[key]}.",
                     "",
                 ]
             )
@@ -315,12 +320,13 @@ def svg_points(points: list[tuple[float, float]], plot: tuple, x_min: float, x_m
     return " ".join(result)
 
 
-def render_campaign_svg(reports: dict, config: dict, width: int = 1120, height: int = 840) -> str:
+def render_campaign_svg(reports: dict, config: dict, width: int = 1120, height: int = 1000) -> str:
     left_margin, right_margin = 92, 40
     plot_width = width - left_margin - right_margin
     right = left_margin + plot_width
-    # Panel geometry: heading, plot top, plot height, plot bottom.
-    panels = {"prefill_tps": (104, 116, 248), "gen_tps": (410, 422, 248)}
+    # Panel geometry: heading, plot top, plot height for prefill, decode and TTFT.
+    panels = {"prefill_tps": (104, 116, 210), "gen_tps": (366, 378, 210),
+              "first_token_sec": (622, 634, 210)}
     left_prefix = config["left_prefix"]
     right_prefix = config["right_prefix"]
     frontier_values = [
@@ -387,7 +393,7 @@ def render_campaign_svg(reports: dict, config: dict, width: int = 1120, height: 
             [
                 f'<line x1="{left_margin}" y1="{top}" x2="{left_margin}" y2="{bottom}" stroke="{AXIS_COLOR}" stroke-width="1.3"/>',
                 f'<line x1="{left_margin}" y1="{bottom}" x2="{right}" y2="{bottom}" stroke="{AXIS_COLOR}" stroke-width="1.3"/>',
-                f'<text class="axis-label" x="24" y="{top + plot_height / 2:.1f}" text-anchor="middle" transform="rotate(-90 24 {top + plot_height / 2:.1f})">Tokens / second</text>',
+                f'<text class="axis-label" x="24" y="{top + plot_height / 2:.1f}" text-anchor="middle" transform="rotate(-90 24 {top + plot_height / 2:.1f})">{METRIC_AXIS[metric]}</text>',
             ]
         )
         for prefix in (left_prefix, right_prefix):
@@ -408,7 +414,7 @@ def render_campaign_svg(reports: dict, config: dict, width: int = 1120, height: 
                 f'<polyline fill="none" stroke="{color}" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" points="{line}"/>'
             )
         legend_x = right - 320
-        legend_y = top + 14
+        legend_y = top + 14 if metric != "first_token_sec" else bottom - 72
         parts.append(
             f'<rect x="{legend_x - 10}" y="{legend_y - 6}" width="310" height="52" rx="5" fill="#ffffff" fill-opacity="0.92" stroke="#cbd5e1"/>'
         )
@@ -421,14 +427,14 @@ def render_campaign_svg(reports: dict, config: dict, width: int = 1120, height: 
                 f'<line x1="{legend_x}" y1="{y}" x2="{legend_x + 18}" y2="{y}" stroke="{colors[prefix]}" stroke-width="3"/>'
             )
             parts.append(
-                f'<text class="legend" x="{legend_x + 26}" y="{y + 4}">{html.escape(label)} - {center:,.1f} tok/s</text>'
+                f'<text class="legend" x="{legend_x + 26}" y="{y + 4}">{html.escape(label)} - {center:,.1f} {METRIC_UNITS[metric]}</text>'
             )
     parts.extend(
         [
-            f'<text class="axis-label" x="{width / 2:.1f}" y="704" text-anchor="middle">Context frontier (K = 1,024)</text>',
+            f'<text class="axis-label" x="{width / 2:.1f}" y="884" text-anchor="middle">Context frontier (K = 1,024)</text>',
         ]
     )
-    footer_y = 738
+    footer_y = 922
     for line in config.get("footer", []):
         parts.append(
             f'<text class="footer" x="{width / 2:.1f}" y="{footer_y}" text-anchor="middle">{html.escape(line)}</text>'
@@ -456,9 +462,9 @@ def render_campaign_png(reports: dict, config: dict, path: Path) -> None:
             "savefig.facecolor": "white",
         }
     )
-    fig, axes = plt.subplots(2, 1, figsize=(11, 8), sharex=True)
-    fig.suptitle(config["title"], fontsize=18, fontweight="bold", y=0.98)
-    fig.text(0.5, 0.93, config["subtitle"], ha="center", color="#4b5563")
+    fig, axes = plt.subplots(len(METRICS), 1, figsize=(11, 11), sharex=True)
+    fig.suptitle(config["title"], fontsize=18, fontweight="bold", y=0.985)
+    fig.text(0.5, 0.945, config["subtitle"], ha="center", color="#4b5563")
     left_prefix = config["left_prefix"]
     right_prefix = config["right_prefix"]
     colors = {
@@ -486,10 +492,10 @@ def render_campaign_png(reports: dict, config: dict, path: Path) -> None:
                 [row["median"] for row in values],
                 color=colors[prefix],
                 linewidth=2,
-                label=f"{label} - {center:,.1f} tok/s",
+                label=f"{label} - {center:,.1f} {METRIC_UNITS[metric]}",
             )
         ax.set_title(config["metric_headings"][metric], loc="left", fontsize=13, pad=10)
-        ax.set_ylabel("Tokens / second")
+        ax.set_ylabel(METRIC_AXIS[metric])
         ax.grid(alpha=0.2)
         ax.legend(loc="lower right", framealpha=0.92)
         ax.margins(y=0.2)
@@ -497,7 +503,7 @@ def render_campaign_png(reports: dict, config: dict, path: Path) -> None:
     axes[-1].set_xlim(min(x), max(x))
     fig.text(
         0.5,
-        0.06,
+        0.05,
         "\n".join(config.get("footer", [])),
         ha="center",
         va="center",
@@ -505,7 +511,7 @@ def render_campaign_png(reports: dict, config: dict, path: Path) -> None:
         color="#4b5563",
         linespacing=1.6,
     )
-    fig.subplots_adjust(top=0.87, bottom=0.17, left=0.1, right=0.97, hspace=0.3)
+    fig.subplots_adjust(top=0.90, bottom=0.14, left=0.1, right=0.97, hspace=0.42)
     fig.savefig(path, dpi=180)
     plt.close(fig)
 
@@ -651,12 +657,13 @@ def self_test() -> None:
         assert reports["e4m3"]["repeats"] == 2
         assert reports["nvfp4"]["frontiers"][0]["frontier_tokens"] == 2048
         summary = json.dumps(reports, indent=2) + "\n"
-        assert "prefill_tps" in summary and "gen_tps" in summary
+        assert "prefill_tps" in summary and "gen_tps" in summary and "first_token_sec" in summary
         (directory / "summary.json").write_text(summary, encoding="utf-8")
         write_tables(directory / "tables.md", reports, config)
-        assert "E4M3 cache" in (directory / "tables.md").read_text(encoding="utf-8")
+        tables_text = (directory / "tables.md").read_text(encoding="utf-8")
+        assert "E4M3 cache" in tables_text and "TTFT" in tables_text and "TTFT s" in tables_text
         svg = render_campaign_svg(reports, config)
-        assert "<svg" in svg and "NVFP4 cache" in svg and "polyline" in svg
+        assert "<svg" in svg and "NVFP4 cache" in svg and "polyline" in svg and "Seconds" in svg
         single = render_single_svg(
             [row(2048, 1000.0, 40.0, 2.0), row(4096, 950.0, 41.0, 4.2)],
             "Sweep t/s",
