@@ -591,7 +591,8 @@ struct Engine {
                 return;
             index_fp8<<<4 * n, 128>>>(dsa->query, dsa->query, 0, nullptr);
             select_dsa(dsa->query, bank, dsa->weights, dsa->selected, scratch, n, position + skip,
-                       index, lanes, slot, pipeline, CONTEXT, g.cold_pair);
+                       index, lanes, slot, pipeline, CONTEXT, g.cold_pair,
+                       gb10_kernels && cold_pass(g.n, g.cold_pair));
             return;
         } else {
             // These scratch rows are dead at attention entry. The main

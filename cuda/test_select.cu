@@ -12,6 +12,15 @@ static_assert(dsa::decode_limit(WINDOW) == WINDOW);
 static_assert(dsa::decode_limit(WINDOW + 1) == 16384);
 static_assert(dsa::decode_limit(16384) == 16384);
 static_assert(dsa::decode_limit(16385) == CONTEXT);
+static_assert(dsa::prefill_plan(4096, 4096, true, false, false).tile(4608) == 0);
+static_assert(dsa::prefill_plan(4096, 28673, true, true, true).tile(29185) == 0);
+static_assert(dsa::prefill_plan(9, 32768, true, false, true).tile(32777) == 0);
+static_assert(!dsa::prefill_plan(4096, 32768, true, true, true).fused);
+static_assert(dsa::prefill_plan(8192, 28672, true, false, true).panel == dsa::batch);
+static_assert(dsa::prefill_plan(8192, 20480, true, false, true).tile(24576) ==
+              (CONTEXT == 270336 ? 16 : 0));
+static_assert(dsa::prefill_plan(8192, 20480, true, false, true).tile(24704) ==
+              (CONTEXT == 270336 ? 32 : 0));
 
 void check(cudaError_t status) {
     if (status != cudaSuccess) {
@@ -144,7 +153,8 @@ struct Test {
         check(cudaFree(lanes));
     }
 
-    void prefill(int n, int start, int panel = dsa::batch, bool cold_pair = false) {
+    void prefill(int n, int start, int panel = dsa::batch, bool cold_pair = false,
+                 bool first_cold = false) {
         check(cudaMemset(out, 0xff, n * WINDOW * sizeof(int)));
         select_dsa(q, k, w, out, scratch, n, start, nullptr);
         verify(n, start);
@@ -152,8 +162,11 @@ struct Test {
         check(cudaMemset(out, 0xff, n * WINDOW * sizeof(int)));
         auto *ws = static_cast<dsa::Workspace *>(scratch);
         check(cudaMemset(ws->cuts, 0xff, sizeof(ws->cuts)));
+        check(cudaMemset(ws->lengths, 0xff, dsa::batch * sizeof(int)));
         check(cudaMemset(ws->masks, 0xff, sizeof(ws->masks)));
-        select_dsa(q, k, w, out, scratch, n, start, nullptr, nullptr, 0, true, CONTEXT, cold_pair);
+        bool cold = first_cold || n == rows || cold_pair;
+        select_dsa(q, k, w, out, scratch, n, start, nullptr, nullptr, 0, true, CONTEXT, cold_pair,
+                   cold);
         check(cudaGetLastError());
         check(cudaMemcpy(result.data(), out, n * WINDOW * sizeof(int), cudaMemcpyDeviceToHost));
         if (!std::equal(control.begin(), control.end(), result.begin())) {
@@ -235,11 +248,11 @@ struct Test {
         prefill(17, 8192);
         decode(3, {2046, 8192});
         if constexpr (CONTEXT == 270336) {
-            // All scores tie, including across both fused panel boundaries.
+            // All scores tie, including across fused and pruned panel boundaries.
             // Every row must return the earliest WINDOW indices in order.
-            upload(rows, 32768);
+            upload(rows, 32768 + rows);
             for (int n : {2 * WINDOW, rows})
-                for (int start : {4096, 32768 - n}) {
+                for (int start : {4096, 32768 - n, 32768}) {
                     prefill(n, start, start == 4096 ? 256 : 128, n == 2 * WINDOW);
                     for (int i = 0; i < n * WINDOW; ++i)
                         if (result[i] != i % WINDOW) {
@@ -251,7 +264,7 @@ struct Test {
 
         // Force an unrepresentative sample, a local buffer overflow, all
         // ties, and exactly WINDOW or WINDOW+1 survivors on adjacent rows.
-        constexpr int start = 32768, n = 6;
+        constexpr int start = 32768, n = 9;
         std::fill_n(query.data(), n * 512, BF(0.f));
         for (int i = 0; i < n; i++) {
             query[i * 512 + i] = BF(1.f);
@@ -267,7 +280,17 @@ struct Test {
             key[5] = BF(j % 8 == 0 ? 1.f : 0.f);
         }
         upload(n, start + n);
-        prefill(n, start);
+        prefill(6, start);
+        // More than eight rows are needed for pruning. The last three pad
+        // this unaligned batch, which must still use the generic scorer.
+        prefill(9, start, dsa::batch, false, true);
+        auto *ws = static_cast<dsa::Workspace *>(scratch);
+        int lengths[n];
+        check(cudaMemcpy(lengths, ws->lengths, sizeof(lengths), cudaMemcpyDeviceToHost));
+        if (lengths[3] != start + 4 || lengths[4] != WINDOW + 1) {
+            fprintf(stderr, "DSA pruning boundary mismatch: %d %d\n", lengths[3], lengths[4]);
+            std::exit(1);
+        }
     }
 
     void randomize() {
@@ -327,7 +350,9 @@ int main(int argc, char **argv) {
         t.prefill(1, 2048);
         t.prefill(33, 4096);
         t.prefill(513, 8192);
+        t.prefill(WINDOW, WINDOW, dsa::batch, true);
         t.prefill(6144, WINDOW);
+        t.prefill(6144, WINDOW, dsa::batch, false, true);
         t.prefill(4096, 2048, dsa::batch, true);
         t.prefill(4096, 4096);
         t.prefill(4096, 4096, 256, true);
@@ -343,6 +368,14 @@ int main(int argc, char **argv) {
         t.prefill(8192, 24576, 128);
         t.prefill(8192, 24577);
         t.prefill(8192, 28672);
+        if constexpr (CONTEXT == 270336) {
+            t.prefill(4096, 32768);
+            t.prefill(4096, 32768, 128, true);
+            t.prefill(8192, 36864, 128);
+            t.prefill(4096, 126976, 128, true);
+            t.prefill(8192, 126976);
+            t.prefill(4096, CONTEXT - 4096, dsa::batch, true);
+        }
         for (int end : {2048, 4096, 8192, 16384, 32768}) {
             t.prefill(9, end - 9);
             t.prefill(17, end - 8);
