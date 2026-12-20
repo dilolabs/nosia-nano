@@ -586,12 +586,11 @@ scratch even with the flag off. The number of sessions stays at eight.
 
 Authenticated metrics expose `nosia_group_prefill_enabled` and
 `nosia_wide_mtp_enabled`. Check `nosia_group_prefill_batches_total` and
-`nosia_wide_mtp_steps_total` for actual use. In the [270K qualification](BENCHMARK.md#eight-client-qualification-30c3c4c),
-the two options together, with the original single baseline, reduced median
-first-token latency at eight clients from 1.185 to 0.517 s. In a separate
-test with all eight jobs already queued,
-grouping increased the wait for the first two clients. Both options remain
-off by default.
+`nosia_wide_mtp_steps_total` for actual use. In the [270K qualification](BENCHMARK.md#eight-client-qualification-af1e4e0),
+the two options together reached 206.032 aggregate tokens/s at eight
+clients, with a median time to first token of 0.513 s. In a separate test
+with all eight jobs already queued, grouping increased the wait for the
+first two clients. Both options remain off by default.
 
 The sparse draft scores just the current grammar's candidates with the Q8
 draft classifier, using the target's position, seed and vocabulary IDs for
@@ -1032,7 +1031,7 @@ a later pass can still wait for up to 8192 tokens of prefill.
 The 270K build reserves the larger prompt buffer at startup regardless
 of these switches. Use `nosia-nano "$MODEL_DIR" budget` to check memory.
 
-The [standard 270K run on `36631e0`](BENCHMARK.md#sparkmodelbench-v2-with-vision-2026-12-19)
+The [standard 270K run on `36631e0`](BENCHMARK.md#third-candidate-36631e0)
 measured **5,842.544 tokens/s** at cold 32K, up 12.31% over V9. All three
 trials exceeded 5,800 tokens/s. The [optimized 4096-token passes](BENCHMARK.md#cold-text-pairs-on-gb10)
 also recovered the 8K slowdown seen on `384980d`. In a private test, a
@@ -1051,6 +1050,12 @@ run](BENCHMARK.md#eight-client-qualification-30c3c4c) reached 196.484 aggregate
 tokens/s during reasoning and 173.712 tokens/s in the private visible-text
 test. Single-stream decode fell to 95.709 tokens/s. Cold 32K measured
 5,840.681 tokens/s and Quality remained at 10/12.
+
+With conditional retries, [`af1e4e0`](BENCHMARK.md#eight-client-qualification-af1e4e0)
+crossed 200 tokens/s in all three eight-client rounds. The median was
+206.032 tokens/s during reasoning. The separate HTTP test measured
+179.662 tokens/s for visible text after warm-up. Single-stream decode
+reached 95.981 tokens/s, cold 32K reached 5,850.007 and Quality stayed at 10/12.
 
 `decode-attention` enables `NANO_GB10_DECODE_ATTENTION=1` alone.
 `throughput-attention` and `throughput-attention-sparse` add it to the

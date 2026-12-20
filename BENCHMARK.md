@@ -1,28 +1,94 @@
 # Nosia Nano — DGX Spark measurements
 
-## SparkModelBench v2 with vision (2026-12-19)
+## SparkModelBench v2 with vision (2026-12-20)
 
-The latest standard qualification is **`30c3c4cccfe0`**. All five standard runs used a
+The latest standard qualification is **`af1e4e0303b6`**. All six standard runs used a
 single GB10, 270,336 positions × 8 sessions, FP4 + MTP, six snapshots,
-`throughput-attention-sparse` and low reasoning effort. `30c3c4c` also enabled
+`throughput-attention-sparse` and low reasoning effort. The last two enabled
 `NANO_GROUP_PREFILL=1` and `NANO_WIDE_MTP=1`, with `NANO_SPLIT_MTP=0`.
 The historical V9 run predates vision. Each column represents one complete
 seven-lane run.
 
-| Metric | V9 `6ec0d56` | `bcebbd2` | `384980d` | `36631e0` | `30c3c4c` | Target |
-|---|---:|---:|---:|---:|---:|---:|
-| Decode, geometric mean (tokens/s) | 96.506 | 96.147 | 96.834 | 96.471 | 95.709 | ≥100 |
-| Cold 32K prefill (tokens/s) | 5,202.028 | 5,459.499 | 5,737.733 | **5,842.544** | **5,840.681** | ≥5,800 |
-| Eight clients, aggregate (tokens/s) | 186.076 | 186.426 | 186.736 | 186.391 | **196.484** | 220–240 |
-| Quality | 10/12 | 10/12 | 10/12 | 10/12 | 10/12 | 12/12 |
-| SparkIndex 2.1, historical snapshot `830aff7`, separate projections | 86.8 | 87.1 | 87.4 | 87.5 | 87.7 | >90 |
+| Metric | V9 `6ec0d56` | `bcebbd2` | `384980d` | `36631e0` | `30c3c4c` | `af1e4e0` | Target |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Decode, geometric mean (tokens/s) | 96.506 | 96.147 | 96.834 | 96.471 | 95.709 | 95.981 | ≥100 |
+| Cold 32K prefill (tokens/s) | 5,202.028 | 5,459.499 | 5,737.733 | **5,842.544** | **5,840.681** | **5,850.007** | ≥5,800 |
+| Eight clients, aggregate (tokens/s) | 186.076 | 186.426 | 186.736 | 186.391 | 196.484 | **206.032** | 220–240 |
+| Quality | 10/12 | 10/12 | 10/12 | 10/12 | 10/12 | 10/12 | 12/12 |
+| SparkIndex 2.1, historical snapshot `830aff7`, separate projections | 86.8 | 87.1 | 87.4 | 87.5 | 87.7 | 88.0 | >90 |
 
 SparkIndex uses relative references. Scoring the first four together gives
 86.7, 87.0, 87.3 and 87.5. The first three together scored 86.8, 87.0
-and 87.4. The December 19 snapshot `3876718` gives **87.9 → 88.1** for
-`36631e0` and `30c3c4c`, adding each run separately after reproducing the
+and 87.4. The December 19 snapshot `3876718` gives **87.9 → 88.1 → 88.4** for
+`36631e0`, `30c3c4c` and `af1e4e0`, adding each run separately after reproducing the
 public board byte for byte. Holding the public references fixed gives
-87.8 → 88.0. All scores are local estimates. No result was submitted.
+87.8 → 88.0 → 88.3. All scores are local estimates. No result was submitted.
+
+### Eight-client qualification: `af1e4e0`
+
+All three rounds crossed **200 tokens/s**: 206.032, 206.502 and 202.002.
+The median increased 4.86% over `30c3c4c` and 10.54% over `36631e0`.
+All 45 streams reached the 256-token limit during reasoning without visible
+text. The standard measurement includes HTTP, prefill and scheduling.
+
+| Clients | Aggregate tokens/s, `30c3c4c` → `af1e4e0` | Median TTFT (s) | Decode tokens/s per stream |
+|---:|---:|---:|---:|
+| 1 | 76.685 → 76.943 | 0.176 → 0.176 | 80.648 → 80.814 |
+| 2 | 104.235 → 107.168 | 0.230 → 0.218 | 56.045 → 56.293 |
+| 4 | 145.061 → 146.557 | 0.391 → 0.389 | 39.338 → 39.309 |
+| 8 | 196.484 → 206.032 | 0.517 → 0.513 | 25.754 → 27.308 |
+
+At eight clients, per-stream decode rose 6.03%. Subtracting median TTFT
+from each round's wall time leaves savings of 306, 496 and 325 ms. This
+includes the end of each batch: the spread in client durations grew from
+43, 41 and 32 ms to 315, 222 and 765 ms. The median round took 9.940212 s
+for 2,048 tokens. Reaching 220 or 240 requires saving another 631 or
+1,407 ms. Even removing all median TTFT would yield at most 217.65 tokens/s
+across these rounds.
+
+The scheduler can retry wide MTP after a sustained rise in ordinary token
+cost. The suite recorded 314 wide verification steps (previously 27) and
+11 grouped prefills (previously 10). These counters cover the whole run.
+All 232 requests completed without error, cancellation or rejection. MTP
+accepted 48,541 of 72,085 proposals.
+
+The 15 generations (40,539 tokens), 45 concurrent streams, 15 cold prefills
+and 15 replays matched their reference hashes. All 47 NLL segments matched
+over 52,384 tokens. Needles passed 24/24. C4 completed 3/3 in a median
+25.120 s. All 12 Quality tasks had the same calls, outputs and checks as
+`30c3c4c`, including the two failures on `statement-redact` and
+`payment-recovery`. Cold 32K measured 5,850.007, 5,815.505 and 5,903.911
+tokens/s. One of 778 GPU samples reported software thermal slowdown during
+the 32K interval. Peak temperature was 87 °C.
+
+#### Private comparisons
+
+With eight requests already queued, the adaptive policy beat the original
+fallback on 4/4 visible batches (+3.52% median paired gain) and 6/6 reasoning
+batches (+2.42%). The latter used the three archived inputs twice in reverse
+mode order. All 384 streams including warm-ups matched the `8ebebe1` hashes.
+Cold and replay checks matched 37,748,736 FP32 logits.
+
+| In-process median tokens/s | Ordinary at eight | Original fallback | Conditional retry | Forced native (test only) |
+|---|---:|---:|---:|---:|
+| Visible, 96 tokens per client | 171.086 | 173.798 | 181.426 | 184.416 |
+| Reasoning, 256 tokens per client | 201.404 | 200.808 | 208.075 | 211.695 |
+
+In a separate HTTP container, the 32 visible outputs and usage matched.
+Median throughput after warm-up rose from 173.712 to 179.662 tokens/s
+(+3.42%). First-pass mean TTFT increased from 656 to 730 ms. Vision, OCR,
+SSE, JSON and tools passed. The original 512K × 4 vision service was
+healthy after 29 min 50 s of maintenance.
+
+Standard `raw/result.json` SHA-256:
+`123493f17ff56d8b280148e1d55e36fe1082b32d033e91942578f6132446f929`.
+Reproduce the local comparisons offline on the measurement host:
+
+```sh
+python3 -B receipts/watch_result.py verify
+python3 -B receipts/watch_costs.py verify
+python3 -B receipts/watch_report.py verify
+```
 
 ### Eight-client qualification: `30c3c4c`
 
