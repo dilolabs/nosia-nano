@@ -574,16 +574,19 @@ target positions left inside each dense window and at least two tokens
 remaining. The scheduler times eight ordinary steps and eight speculative
 steps on the same batch, excluding the first call of each shape for graph
 capture. It compares elapsed time per committed token, including corrections.
-It falls back on a tie or loss, checks again every eight speculative steps
-while winning, and resets when a session leaves. Smaller groups keep the
+On a tie or loss it returns to ordinary decoding for eight steps. It resumes
+speculation only if the previous speculative window beats this fresh baseline;
+otherwise it stays in ordinary mode. While winning it checks every eight
+speculative steps. A departing session resets the trial. Smaller groups keep the
 existing decoding policy. The 270K binary reserves the extra verification
 scratch even with the flag off. The number of sessions stays at eight.
 
 Authenticated metrics expose `nosia_group_prefill_enabled` and
 `nosia_wide_mtp_enabled`. Check `nosia_group_prefill_batches_total` and
 `nosia_wide_mtp_steps_total` for actual use. In the [270K qualification](BENCHMARK.md#eight-client-qualification-30c3c4c),
-the two options together reduced median first-token latency at eight clients
-from 1.185 to 0.517 s. In a separate test with all eight jobs already queued,
+the two options together, with the original single baseline, reduced median
+first-token latency at eight clients from 1.185 to 0.517 s. In a separate
+test with all eight jobs already queued,
 grouping increased the wait for the first two clients. Both options remain
 off by default.
 

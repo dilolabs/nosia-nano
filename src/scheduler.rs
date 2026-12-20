@@ -795,43 +795,86 @@ struct Choice {
     cached: usize,
 }
 
-// Compare equal numbers of full-width calls, accounting for corrections.
-// Ignore the first call of each shape: it may include CUDA graph capture.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(test, derive(serde::Serialize))]
+enum WidePhase {
+    #[default]
+    FirstSingle,
+    Baseline,
+    FirstPair,
+    Pairs,
+    Refresh,
+    Disabled,
+}
+
+// Equal windows of full-width calls. The first call of each shape can include
+// graph capture. Early tokens can share more experts than later tokens, so
+// check a losing window against fresh ordinary work before disabling pairs.
 #[derive(Default)]
 struct WideTrial {
+    phase: WidePhase,
     steps: usize,
     baseline_ns: u128,
     trial_ns: u128,
     committed: usize,
-    disabled: bool,
 }
 
 impl WideTrial {
+    const WINDOW: usize = 8;
+
     fn enabled(&self) -> bool {
-        !self.disabled && self.steps >= 9
+        matches!(self.phase, WidePhase::FirstPair | WidePhase::Pairs)
     }
 
     fn record(&mut self, nanos: u128, tokens: usize) {
-        if self.disabled {
-            return;
-        }
-        self.steps += 1;
-        match self.steps {
-            1 | 10 => (),
-            2..=9 => self.baseline_ns += nanos,
-            _ => {
+        use WidePhase::*;
+        match self.phase {
+            Disabled => return,
+            FirstSingle => {
+                self.phase = Baseline;
+                return;
+            }
+            FirstPair => {
+                self.phase = Pairs;
+                return;
+            }
+            Baseline | Refresh => self.baseline_ns += nanos,
+            Pairs => {
                 self.trial_ns += nanos;
                 self.committed += tokens;
-                if self.steps == 18 {
-                    self.disabled = self.trial_ns * (8 * SLOTS) as u128
-                        >= self.baseline_ns * self.committed as u128;
-                    self.steps = 10;
-                    self.trial_ns = 0;
-                    self.committed = 0;
-                }
             }
         }
+        self.steps += 1;
+        if self.steps < Self::WINDOW {
+            return;
+        }
+        self.steps = 0;
+        if self.phase == Baseline {
+            self.phase = FirstPair;
+        } else if self.trial_ns * ((Self::WINDOW * SLOTS) as u128)
+            < self.baseline_ns * self.committed as u128
+        {
+            self.phase = Pairs;
+            self.trial_ns = 0;
+            self.committed = 0;
+        } else if self.phase == Pairs {
+            self.phase = Refresh;
+            self.baseline_ns = 0;
+        } else {
+            self.phase = Disabled;
+        }
     }
+}
+
+#[cfg(test)]
+#[derive(serde::Serialize)]
+struct DecodeSample {
+    phase: Option<WidePhase>,
+    wide: bool,
+    width: usize,
+    proposed: usize,
+    accepted: usize,
+    nanos: u128,
 }
 
 struct Scheduler {
@@ -839,6 +882,8 @@ struct Scheduler {
     wide: WideTrial,
     #[cfg(test)]
     force_wide: bool,
+    #[cfg(test)]
+    trace: Option<Vec<DecodeSample>>,
     #[cfg(test)]
     calls_by_width: [usize; SLOTS],
     #[cfg(test)]
@@ -874,6 +919,8 @@ impl Scheduler {
             wide: WideTrial::default(),
             #[cfg(test)]
             force_wide: false,
+            #[cfg(test)]
+            trace: None,
             #[cfg(test)]
             calls_by_width: [0; SLOTS],
             #[cfg(test)]
@@ -1403,7 +1450,11 @@ impl Scheduler {
         #[cfg(not(test))]
         let forced = false;
         let wide = trial && (forced || self.wide.enabled());
-        let start = (trial && !forced && !self.wide.disabled).then(Instant::now);
+        let measuring = trial && !forced && self.wide.phase != WidePhase::Disabled;
+        #[cfg(test)]
+        let start = (measuring || self.trace.is_some()).then(Instant::now);
+        #[cfg(not(test))]
+        let start = measuring.then(Instant::now);
         #[cfg(test)]
         {
             self.calls_by_width[slots.len() - 1] += 1;
@@ -1414,8 +1465,21 @@ impl Scheduler {
                 ensure!(batch.len() == slots.len(), "wrong decode batch size");
                 let accepted = batch.iter().map(|ids| ids.len().saturating_sub(1)).sum();
                 if let Some(start) = start {
-                    self.wide
-                        .record(start.elapsed().as_nanos(), accepted + slots.len());
+                    let nanos = start.elapsed().as_nanos();
+                    #[cfg(test)]
+                    if let Some(trace) = &mut self.trace {
+                        trace.push(DecodeSample {
+                            phase: (trial && !forced).then_some(self.wide.phase),
+                            wide,
+                            width: slots.len(),
+                            proposed,
+                            accepted,
+                            nanos,
+                        });
+                    }
+                    if measuring {
+                        self.wide.record(nanos, accepted + slots.len());
+                    }
                 }
                 let first = self.slots[slots[0]].active.as_ref().unwrap();
                 if wide {
@@ -2332,10 +2396,65 @@ mod tests {
             }
             assert_eq!(cost.enabled(), enabled);
             for _ in 0..8 {
-                cost.record(120, SLOTS);
+                cost.record(if enabled { 120 } else { 100 }, SLOTS);
             }
             assert!(!cost.enabled());
         }
+    }
+
+    #[test]
+    #[cfg(not(any(feature = "long-context", feature = "paged-context")))]
+    fn concurrency_trial_trace_counts_the_final_call_before_slot_release() -> Result<()> {
+        let (q, rx) = queue_for(SLOTS);
+        let mut s = Scheduler {
+            trace: Some(Vec::new()),
+            ..Default::default()
+        };
+        s.tuning.wide_mtp = true;
+        s.tuning.group_prefill = true;
+        let clients = (0..SLOTS)
+            .map(|i| q.submit(request(42 + i as u32, 13 + i, 12)))
+            .collect::<Result<Vec<_>>>()?;
+        drop(q);
+        let mut m = Mock::default();
+        while s.step(&mut m, &rx) {}
+        let trace = s.trace.unwrap();
+        assert_eq!(trace.len(), 10);
+        assert_eq!(trace[0].phase, Some(WidePhase::FirstSingle));
+        assert_eq!(trace[8].phase, Some(WidePhase::Baseline));
+        assert_eq!(trace[9].phase, Some(WidePhase::FirstPair));
+        assert_eq!(trace[9].width, SLOTS);
+        assert_eq!(trace[9].proposed, SLOTS);
+        assert_eq!(trace[9].accepted, SLOTS);
+        assert!(trace[9].wide);
+        assert_eq!(s.wide.phase, WidePhase::FirstSingle);
+        assert!(clients.iter().all(|c| c.rx.try_iter().count() == 11));
+        Ok(())
+    }
+
+    #[test]
+    fn concurrency_trial_refreshes_an_unusually_fast_initial_baseline() {
+        let mut cost = WideTrial::default();
+        cost.record(100_000, SLOTS);
+        for _ in 0..8 {
+            cost.record(40, SLOTS);
+        }
+        cost.record(100_000, SLOTS);
+        for (wide, elapsed, committed) in [
+            (true, 63, 12),  // 42 per eight: loses to the early 40
+            (false, 46, 8),  // ordinary work became more expensive
+            (true, 66, 12),  // 44 now wins against 46
+            (true, 72, 12),  // 48 loses
+            (false, 48, 8),  // a tie confirms fallback
+            (false, 100, 8), // never try again for this batch
+            (false, 100, 8),
+        ] {
+            for _ in 0..8 {
+                assert_eq!(cost.enabled(), wide);
+                cost.record(elapsed, committed);
+            }
+        }
+        assert!(!cost.enabled());
     }
 
     #[test]

@@ -15,6 +15,57 @@ use std::{
 };
 
 const LIMIT: usize = 96;
+const REASONING_LIMIT: usize = 256;
+
+#[test]
+#[ignore = "CPU only; needs both private fixtures and benchmark settings"]
+fn refresh_inputs() -> Result<()> {
+    let (_, tok, visible, _) = inputs()?;
+    let reasoning = reasoning_fixture()?;
+    assert_eq!(reasoning.as_array().unwrap().len(), 3);
+    for pass in 0..4 {
+        let text = prompts(&tok, &visible, pass)?;
+        assert!(text.iter().all(|ids| ids.ends_with(&[THINK, END_THINK])));
+        if pass < 3 {
+            let rows = reasoning_prompts(&tok, &reasoning[pass])?;
+            assert_eq!(rows.len(), SLOTS);
+            assert!(rows.iter().map(|p| p.len()).sum::<usize>() <= BLOCK);
+            for (i, ids) in rows.iter().enumerate() {
+                assert_eq!(ids.last(), Some(&4));
+                assert!(!rows[..i].contains(ids));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn reasoning_fixture() -> Result<Value> {
+    let path = env::var("NANO_REASONING_FIXTURE")?;
+    Ok(serde_json::from_slice(&std::fs::read(path)?)?)
+}
+
+fn reasoning_prompts(tok: &Tekken, batch: &Value) -> Result<Vec<Arc<[u32]>>> {
+    let streams = batch.as_array().unwrap();
+    assert_eq!(streams.len(), SLOTS);
+    streams
+        .iter()
+        .enumerate()
+        .map(|(i, stream)| {
+            let body = &stream["body"];
+            assert_eq!(body["temperature"], 0.0);
+            assert_eq!(body["top_p"], 1.0);
+            assert_eq!(body["seed"], 20260905 + i);
+            assert_eq!(body["max_tokens"], REASONING_LIMIT);
+            assert_eq!(body["reasoning_effort"], "low");
+            assert!(body.get("ignore_eos").is_none());
+            assert!(body.get("chat_template_kwargs").is_none());
+            let chat: crate::chat::Chat = serde_json::from_value(body.clone())?;
+            let ids = chat.encode(tok)?;
+            assert_eq!(stream["prompt_tokens"], ids.len());
+            Ok(ids.into())
+        })
+        .collect()
+}
 
 fn prompts(tok: &Tekken, fixture: &Value, example: usize) -> Result<Vec<Arc<[u32]>>> {
     let names = ["decode", "code", "prose"];
@@ -156,18 +207,30 @@ fn digest(data: &[u8]) -> Result<String> {
     Ok(std::str::from_utf8(&result.stdout)?[..64].to_owned())
 }
 
+struct Batch<'a> {
+    prompts: &'a [Arc<[u32]>],
+    group: bool,
+    cached: bool,
+    reasoning: bool,
+}
+
 fn run(
     engine: &mut Engine,
     tok: &Tekken,
-    prompts: &[Arc<[u32]>],
-    group: bool,
+    batch: Batch<'_>,
     mode: &str,
-    cached: bool,
     s: &mut Scheduler,
 ) -> Result<(Vec<Vec<u32>>, Value)> {
+    let Batch {
+        prompts,
+        group,
+        cached,
+        reasoning,
+    } = batch;
+    let limit = if reasoning { REASONING_LIMIT } else { LIMIT };
     s.tuning.group_prefill = group;
     s.tuning.split_mtp = mode == "split";
-    s.tuning.wide_mtp = matches!(mode, "native" | "adaptive");
+    s.tuning.wide_mtp = matches!(mode, "native" | "adaptive" | "legacy");
     s.force_wide = mode == "native";
     s.calls_by_width.fill(0);
     let (q, rx) = queue_for(SLOTS);
@@ -181,9 +244,9 @@ fn run(
                     cache_salt: None,
                     client: None,
                 },
-                decoding: Decoding::greedy(LIMIT),
+                decoding: Decoding::greedy(if reasoning { 0 } else { limit }),
                 generation: None,
-                limit: LIMIT,
+                limit,
                 score: false,
             })
         })
@@ -197,6 +260,10 @@ fn run(
     let begin = Instant::now();
     while s.step(engine, &rx) {
         let now = begin.elapsed().as_secs_f64();
+        // The qualified controller permanently stopped on its first loss.
+        if mode == "legacy" && s.wide.phase == WidePhase::Refresh {
+            s.wide.phase = WidePhase::Disabled;
+        }
         if first.iter().all(|&t| t > 0.) {
             steps += 1;
         }
@@ -220,7 +287,7 @@ fn run(
     }
     assert!(
         ids.iter()
-            .all(|row| row.len() == LIMIT && !row.contains(&EOS))
+            .all(|row| row.len() == limit && !row.contains(&EOS))
     );
     assert!(finish.iter().all(|&t| t > 0.));
     let total = finish.iter().copied().fold(0., f64::max);
@@ -244,6 +311,16 @@ fn run(
     assert!(accepted <= proposed && proposed >= SLOTS * wide);
     let calls = s.calls_by_width.iter().sum::<usize>();
     assert!(calls >= steps && calls >= wide);
+    if let Some(trace) = &s.trace {
+        assert_eq!(trace.len(), calls);
+        assert_eq!(trace.iter().filter(|x| x.wide).count(), wide);
+        assert_eq!(trace.iter().map(|x| x.proposed).sum::<usize>(), proposed);
+        assert_eq!(trace.iter().map(|x| x.accepted).sum::<usize>(), accepted);
+        assert_eq!(
+            trace.iter().map(|x| x.width + x.accepted).sum::<usize>(),
+            SLOTS * (limit - 1)
+        );
+    }
     if mode == "split" {
         assert!(calls > steps);
     }
@@ -256,10 +333,17 @@ fn run(
             reply.push(id, tok.piece(id)?, false);
         }
         reply.finish(false)?;
-        assert_eq!(visible, LIMIT);
-        assert_eq!(reply.reasoning_tokens, 0);
-        assert!(!reply.content.trim().is_empty());
+        if reasoning {
+            assert_eq!(visible, 0);
+            assert!(!reply.reasoning.is_empty());
+        } else {
+            assert_eq!(visible, limit);
+            assert_eq!(reply.reasoning_tokens, 0);
+            assert!(!reply.content.trim().is_empty());
+        }
         streams.push(json!({"hash": digest(reply.content.as_bytes())?,
+            "reasoning_hash": digest(reply.reasoning.as_bytes())?,
+            "reasoning_characters": reply.reasoning.chars().count(),
             "visible": visible, "reasoning": reply.reasoning_tokens}));
     }
     let ids_hash = digest(&serde_json::to_vec(&ids)?)?;
@@ -267,8 +351,8 @@ fn run(
         ids,
         json!({"mode":mode, "group":group, "cached":cached, "ids_hash":ids_hash, "streams":streams,
         "first":first, "finish":finish, "seconds":total, "prefill":prefill, "steps":steps,
-        "aggregate": (SLOTS * LIMIT) as f64 / total,
-        "decode": (SLOTS * (LIMIT - 1)) as f64 / (total - prefill),
+        "aggregate": (SLOTS * limit) as f64 / total,
+        "decode": (SLOTS * (limit - 1)) as f64 / (total - prefill),
         "calls":calls, "calls_by_width":s.calls_by_width,
         "batches":batches, "wide":wide, "proposed":proposed, "accepted":accepted}),
     ))
@@ -355,7 +439,13 @@ fn gpu_concurrency_matrix() -> Result<()> {
             } else {
                 &[false][..]
             } {
-                let (ids, mut row) = run(&mut engine, &tok, &prompts, group, mode, cached, &mut s)?;
+                let batch = Batch {
+                    prompts: &prompts,
+                    group,
+                    cached,
+                    reasoning: false,
+                };
+                let (ids, mut row) = run(&mut engine, &tok, batch, mode, &mut s)?;
                 row["pass"] = json!(pass);
                 eprintln!("matrix {row}");
                 for (i, stream) in row["streams"].as_array().unwrap().iter().enumerate() {
@@ -375,6 +465,77 @@ fn gpu_concurrency_matrix() -> Result<()> {
                 } else {
                     reference = Some(ids);
                 }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires exclusive GB10 access; loads the entire model"]
+fn gpu_refresh_matrix() -> Result<()> {
+    ensure!(env::var("NANO_ISOLATED_GPU").as_deref() == Ok("1"));
+    let (dir, tok, visible, settings) = inputs()?;
+    let thinking = reasoning_fixture()?;
+    crate::TUNING.set(settings).expect("run in isolation");
+    let mut engine = Engine::load_reserved(&Plan::load(&dir)?, SLOTS)?;
+    let modes = ["ordinary", "legacy", "adaptive", "native"];
+    for reasoning in [false, true] {
+        // Each reasoning batch runs twice with opposite mode order.
+        let (examples, rounds) = if reasoning { (3, 6) } else { (4, 4) };
+        for pass in 0usize..=rounds {
+            let example = pass.saturating_sub(1) % examples;
+            let prompts = if reasoning {
+                reasoning_prompts(&tok, &thinking[example])?
+            } else {
+                prompts(&tok, &visible, example)?
+            };
+            if pass <= examples {
+                check_prefill(&mut engine, &prompts)?;
+            }
+            if pass == 0 {
+                check_draft_continuity(&mut engine, &prompts)?;
+            }
+            let mut reference = None;
+            let mut order = modes;
+            if pass % 2 != 0 {
+                order.reverse();
+            }
+            for mode in order {
+                let batch = Batch {
+                    prompts: &prompts,
+                    group: true,
+                    cached: false,
+                    reasoning,
+                };
+                let mut s = Scheduler {
+                    trace: Some(Vec::with_capacity(REASONING_LIMIT)),
+                    ..Default::default()
+                };
+                let (ids, mut row) = run(&mut engine, &tok, batch, mode, &mut s)?;
+                for (i, stream) in row["streams"].as_array().unwrap().iter().enumerate() {
+                    if reasoning {
+                        let orig = &thinking[example][i];
+                        assert_eq!(stream["hash"], orig["output_sha256"]);
+                        assert_eq!(stream["reasoning_hash"], orig["reasoning_sha256"]);
+                        assert_eq!(stream["reasoning_characters"], orig["reasoning_characters"]);
+                    } else {
+                        let orig = &visible["concurrency"][example]["streams"][i];
+                        assert_eq!(stream["hash"], orig["hash"]);
+                    }
+                }
+                if let Some(expected) = &reference {
+                    ensure!(
+                        &ids == expected,
+                        "different tokens: pass {pass}, mode {mode}"
+                    );
+                } else {
+                    reference = Some(ids);
+                }
+                row["pass"] = json!(pass);
+                row["reasoning"] = json!(reasoning);
+                row["trace"] = json!(s.trace);
+                eprintln!("refresh {row}");
             }
         }
     }
