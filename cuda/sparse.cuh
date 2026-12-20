@@ -114,10 +114,15 @@ constexpr bool stage_queries(bool enabled, int end) {
     return enabled && end > WINDOW && end <= 4096;
 }
 
-inline void fast_attend(Gemm &g, const BF *kv, const int *selected, bool double_buffer = false,
-                        bool pipeline = false, int position = 0, int offset = 0) {
+enum class AttentionOutput { Rows, Projection };
+
+// Return the packed projection input when available. Otherwise the caller
+// consumes the BF16 rows in Prompt::input, including on all fallback paths.
+inline Nvfp4 fast_attend(Gemm &g, const BF *kv, const int *selected, bool double_buffer = false,
+                         bool pipeline = false, int position = 0, int offset = 0,
+                         AttentionOutput output = AttentionOutput::Rows) {
     if (g.status != CUBLAS_STATUS_SUCCESS)
-        return;
+        return {};
     auto *p = g.p;
     const BF *query = p->result + offset * 4096;
     int end = position + offset + g.n;
@@ -148,11 +153,14 @@ inline void fast_attend(Gemm &g, const BF *kv, const int *selected, bool double_
         prefill_qk::pack<<<(g.n * 16 + end + 1) / 2, 256>>>(query, kv, queries, keys, g.n, end);
     if (values)
         prefill_qk::pack<<<(end + 1) / 2, 256>>>(nullptr, kv + 256, nullptr, values, 0, end);
-    // Wider tiles improve reuse for longer histories. The packed QK path
-    // doesn't use the FP32 query buffer. W1 scratch is dead during attention.
+    // Q lives in result. The old FP32 queries and W1 scratch can hold an
+    // entire 128-row tile, including on the first sparse suffix.
     static_assert(large * 16 * WINDOW <= std::extent_v<decltype(Rows<CHUNK>::q)>);
     static_assert(large * 16 * WINDOW <= std::extent_v<decltype(Rows<CHUNK>::intermediate)>);
-    bool expand = packed && double_buffer && end >= 20480;
+    Nvfp4 low{};
+    if (values && output == AttentionOutput::Projection)
+        low = fp4_layout(p->low, g.n + offset, 4096);
+    bool expand = low.values || (packed && double_buffer && end >= 20480);
     int tile = expand ? large : ATTN_TILE;
     auto *scores = expand ? p->rows.q : p->scores;
     auto *probabilities = expand ? p->rows.intermediate : p->probabilities;
@@ -170,33 +178,44 @@ inline void fast_attend(Gemm &g, const BF *kv, const int *selected, bool double_
                 prefill_qk::packed_score<64><<<grid, 128>>>(q, k, selected + i * WINDOW, scores);
         } else if (staged)
             prefill_qk::score<<<dim3(WINDOW / 32, count), 128>>>(query + i * 4096, kv,
-                                                                 selected + i * WINDOW, p->scores);
+                                                                 selected + i * WINDOW, scores);
         else
             sparse_qk<<<dim3(WINDOW / 32, count), 128>>>(query + i * 4096, kv,
-                                                         selected + i * WINDOW, p->scores);
+                                                         selected + i * WINDOW, scores);
         if (cold)
             sparse_softmax<<<count * 16, 128>>>(scores, probabilities);
         else
             causal_softmax<<<count * 16, 256>>>(scores, probabilities, WINDOW, WINDOW);
         auto *out = p->rows.mixed + i * 4096;
-        if (values)
+        if (low.values)
+            prefill_pv::packed_projection<<<dim3(4, count), 64>>>(
+                probabilities, values, selected + i * WINDOW, low, offset + i);
+        else if (values)
             prefill_pv::launch_packed(count, probabilities, values, selected + i * WINDOW, out);
         else if (double_buffer)
             prefill_pv::launch(4, count, probabilities, kv, selected + i * WINDOW, out);
         else
             sparse_pv<<<dim3(4, count), 128>>>(p->probabilities, kv, selected + i * WINDOW, out);
     }
-    cast_rows<<<16 * g.n, 256>>>(p->rows.mixed, p->input + offset * 4096, g.n * 4096);
+    if (!low.values)
+        cast_rows<<<16 * g.n, 256>>>(p->rows.mixed, p->input + offset * 4096, g.n * 4096);
+    else if (offset) {
+        // Pack only the dense prefix, keeping the scale table after all rows.
+        int blocks = offset * (4096 / 16);
+        packing::pack<2, true, false><<<blocks * 2 / 128, 128>>>(p->input, low, 4096, blocks);
+    }
+    return low;
 }
 
 // Dense GEMM scratch starts after all query windows. Only the first window
 // is dense; the sparse suffix uses the remaining original query rows.
-inline void first_pair_attention(Gemm &g, const BF *kv, const int *selected, bool double_buffer,
-                                 bool pipeline) {
+inline Nvfp4 first_pair_attention(Gemm &g, const BF *kv, const int *selected, bool double_buffer,
+                                   bool pipeline, AttentionOutput output = AttentionOutput::Rows) {
     Gemm part = g;
     part.n = WINDOW;
     part.attend(g.p->result, kv, g.p->input);
     part.n = g.n - WINDOW;
-    fast_attend(part, kv, selected, double_buffer, pipeline, 0, WINDOW);
+    auto low = fast_attend(part, kv, selected, double_buffer, pipeline, 0, WINDOW, output);
     g.status = part.status;
+    return low;
 }

@@ -1,4 +1,5 @@
 #include "sparse.cuh"
+#include "pack_lanes.cuh"
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
@@ -51,7 +52,7 @@ __global__ void compare(const unsigned *expected, const unsigned *actual, int *b
 }
 
 // Output parity alone cannot distinguish the two softmax and PV paths.
-void check_kernels(cudaGraph_t graph, int rows) {
+void check_kernels(cudaGraph_t graph, int rows, bool projection = false) {
     int heads = rows * 16;
     size_t count = 0;
     assert(!cudaGraphGetNodes(graph, nullptr, &count) && count);
@@ -61,7 +62,14 @@ void check_kernels(cudaGraph_t graph, int rows) {
         cudaKernelNodeParams params{};
         assert(!cudaGraphKernelNodeGetParams(node, &params));
         if (params.func == reinterpret_cast<void *>(prefill_pv::packed_product)) {
+            assert(!projection);
             assert(params.blockDim.x == 64 && params.gridDim.x == 4);
+            rows -= int(params.gridDim.y);
+            assert(rows >= 0);
+        }
+        if (params.func == reinterpret_cast<void *>(prefill_pv::packed_projection)) {
+            assert(projection && params.blockDim.x == 64 && params.gridDim.x == 4);
+            assert(params.gridDim.y == 128);
             rows -= int(params.gridDim.y);
             assert(rows >= 0);
         }
@@ -145,6 +153,33 @@ void check(Gemm g, BF *kv, int *ids, int start, int phase, bool time, bool doubl
     }
     assert(!cudaMemset(expected, 255, sizeof(float)));
     assert(!equal(expected, p->rows.mixed, g.n * 4096));
+    if (!time) {
+        size_t size = fp4_bytes(g.n, 4096);
+        auto *packed = allocate<uint8_t>(size);
+        packing::launch<2, true, false>(output, packed, g.n, 4096);
+        auto project = [&] {
+            return fast_attend(g, kv, ids, double_buffer, true, start, 0,
+                               AttentionOutput::Projection);
+        };
+        cudaGraph_t graph;
+        assert(!cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeThreadLocal));
+        project();
+        assert(!cudaStreamEndCapture(cudaStreamPerThread, &graph));
+        check_kernels(graph, pack_v ? g.n : 0, pack_v);
+        assert(!cudaGraphDestroy(graph));
+        assert(!cudaMemset(p->input, 255, g.n * 4096 * sizeof(BF)));
+        assert(!cudaMemset(p->low, 255, size));
+        auto low = project();
+        assert(!g.status && !cudaGetLastError());
+        if (pack_v) {
+            assert(low.values == p->low && low.scales == p->low + g.n * 2048);
+            assert(equal(packed, low.values, size / 4));
+        } else {
+            assert(!low.values && !low.scales);
+            assert(equal(output, p->input, g.n * 4096 / 2));
+        }
+        assert(!cudaFree(packed));
+    }
     if (time) {
         cudaEvent_t a, b;
         assert(!cudaEventCreate(&a));

@@ -1,6 +1,7 @@
 #pragma once
 #include <mma.h>
 #include "prefill.cuh"
+#include "pack_lanes.cuh"
 #include <cassert>
 
 namespace prefill_pv {
@@ -85,13 +86,11 @@ __device__ inline void accumulate(float (&c)[4], uint4 a, unsigned lo, unsigned 
 // One warp owns 16 heads by 32 output columns. The QK packing permutation
 // puts four pairs eight columns apart in one load. Transpose each 8x8 block
 // in registers, keeping the same 128 products in selected-key order as WMMA.
-__global__ void packed_product(const BF *__restrict__ p, const BF *__restrict__ v,
-                               const int *__restrict__ selected, float *__restrict__ out) {
-    int warp = threadIdx.x / 32, h = threadIdx.x % 32 / 4, lane = threadIdx.x % 4;
-    int row = blockIdx.y, d = blockIdx.x * blockDim.x + warp * 32;
+__device__ __forceinline__ void packed_tile(const BF *p, const BF *v, const int *selected,
+                                           int h, int d, int lane, float (&c)[4][4]) {
+    int row = blockIdx.y;
     p += (row * 16 + h) * WINDOW + 2 * lane;
     selected += row * WINDOW + h;
-    float c[4][4] = {};
 #pragma unroll 4
     for (int k = 0; k < WINDOW; k += 16) {
         uint4 lo = packed_values(v + selected[k] * 256 + d + 8 * lane);
@@ -103,12 +102,71 @@ __global__ void packed_product(const BF *__restrict__ p, const BF *__restrict__ 
         accumulate(c[2], a, lo.z, hi.z);
         accumulate(c[3], a, lo.w, hi.w);
     }
+}
+
+__global__ void packed_product(const BF *__restrict__ p, const BF *__restrict__ v,
+                               const int *__restrict__ selected, float *__restrict__ out) {
+    int warp = threadIdx.x / 32, h = threadIdx.x % 32 / 4, lane = threadIdx.x % 4;
+    int row = blockIdx.y, d = blockIdx.x * blockDim.x + warp * 32;
+    float c[4][4] = {};
+    packed_tile(p, v, selected, h, d, lane, c);
     float *dst = out + (row * 16 + h) * 256 + d + 2 * lane;
 #pragma unroll
     for (int j = 0; j < 4; j++) {
         memcpy(__builtin_assume_aligned(dst + 8 * j, 8), c[j], 2 * sizeof(float));
         memcpy(__builtin_assume_aligned(dst + 8 * 256 + 8 * j, 8), c[j] + 2, 2 * sizeof(float));
     }
+}
+
+// Four lanes cover 32 columns of one head. Each lane holds four pairs
+// eight columns apart. Round to BF16 before MXFP8, then use a separate
+// NVFP4 scale for each half of the 32 columns.
+__device__ __forceinline__ void pack_head(const float (&c)[4][4], int half, int row, int col,
+                                          int lane, Nvfp4 low) {
+    float2 pairs[4];
+    float peak = 0;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        pairs[j] = make_float2(bf(c[j][2 * half]), bf(c[j][2 * half + 1]));
+        peak = fmaxf(peak, fmaxf(fabsf(pairs[j].x), fabsf(pairs[j].y)));
+    }
+    float a = packing::maximum<4>(peak) / 448.f;
+    float mx = __uint_as_float((__float_as_uint(a) + 0x7fffffU) & 0x7f800000U);
+    float inverse = mx ? 1.f / mx : 0.f;
+#pragma unroll
+    for (int part = 0; part < 2; ++part) {
+        float2 values[2];
+        peak = 0;
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            float2 x = pairs[part * 2 + k];
+            float2 scaled = make_float2(x.x * inverse, x.y * inverse);
+            float2 y = static_cast<float2>(__nv_fp8x2_e4m3(scaled));
+            values[k] = make_float2(mx ? bf(y.x * mx) : 0.f, mx ? bf(y.y * mx) : 0.f);
+            peak = fmaxf(peak, fmaxf(fabsf(values[k].x), fabsf(values[k].y)));
+        }
+        __nv_fp8_e4m3 scale(packing::maximum<4>(peak) * (4.f / 6));
+        if (!lane)
+            low.scales[fp4_scale_index(row, col / 16 + part, 4096)] = scale.__x;
+        float inv = scale.__x ? 4.f / float(scale) : 0.f;
+        int index = (row * 4096 + col) / 2 + lane + 8 * part;
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            float2 pair = make_float2(values[k].x * inv, values[k].y * inv);
+            low.values[index + 4 * k] = __nv_fp4x2_e2m1(pair).__x;
+        }
+    }
+}
+
+__global__ void packed_projection(const BF *__restrict__ p, const BF *__restrict__ v,
+                                  const int *__restrict__ selected, Nvfp4 low, int base) {
+    int warp = threadIdx.x / 32, h = threadIdx.x % 32 / 4, lane = threadIdx.x % 4;
+    int row = blockIdx.y, d = blockIdx.x * blockDim.x + warp * 32;
+    float c[4][4] = {};
+    packed_tile(p, v, selected, h, d, lane, c);
+#pragma unroll
+    for (int half = 0; half < 2; ++half)
+        pack_head(c, half, row + base, (h + 8 * half) * 256 + d, lane, low);
 }
 
 inline void launch_packed(int rows, const BF *p, const BF *values, const int *selected, float *out) {

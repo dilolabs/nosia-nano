@@ -1128,19 +1128,27 @@ struct Engine {
                 if (fast) {
                     // K and V are cached, so Q can keep the BF16 projection buffer.
                     project(4, nullptr, 4096);
+                    auto output = dense[i][7].values ? AttentionOutput::Projection
+                                                     : AttentionOutput::Rows;
+                    Nvfp4 attention_input{};
                     if (shorts)
                         shorts->attend(gemm, prompt->result, prompt->input, l.slot);
                     else if (position)
-                        fast_attend(gemm, kv, dsa->selected, gb10_kernels, pipeline, position);
+                        attention_input = fast_attend(gemm, kv, dsa->selected, gb10_kernels,
+                                                      pipeline, position, 0, output);
                     else if (n > WINDOW)
-                        first_pair_attention(gemm, kv, dsa->selected, gb10_kernels, pipeline);
+                        attention_input = first_pair_attention(gemm, kv, dsa->selected, gb10_kernels,
+                                                               pipeline, output);
                     else
                         gemm.attend(prompt->result, kv, prompt->input);
                     width = 4096;
-                    gemm.low_input =
-                        gb10_kernels && n >= 2048
-                            ? packing::launch<2, true, false>(prompt->input, prompt->low, n, width)
-                            : pack_fp4<4, true>(prompt->input, prompt->low, n, width);
+                    if (attention_input.values)
+                        gemm.low_input = attention_input;
+                    else if (gb10_kernels && n >= 2048)
+                        gemm.low_input =
+                            packing::launch<2, true, false>(prompt->input, prompt->low, n, width);
+                    else
+                        gemm.low_input = pack_fp4<4, true>(prompt->input, prompt->low, n, width);
                 } else {
                     if constexpr (block)
                         attention<4><<<dim3(4, n), 256>>>(r->q, kv, r->mixed, position + 1, index,

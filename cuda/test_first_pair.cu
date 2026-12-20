@@ -1,4 +1,5 @@
 #include "sparse.cuh"
+#include "pack_lanes.cuh"
 #include <cassert>
 #include <cstdio>
 
@@ -224,6 +225,34 @@ void check_attention(Prompt *p) {
         assert(!cudaDeviceSynchronize());
         assert(!memcmp(p->input, expected, 2 * half));
     }
+    // The dense prefix shares the scale table with all sparse rows. Resumed
+    // pairs and profiles with no cold passes still need the complete BF16 input.
+    auto *packed = allocate<uint8_t>(fp4_bytes(CHUNK, 4096));
+    for (int n : {PAIR_ROWS, CHUNK}) {
+        g.n = n;
+        size_t bytes = fp4_bytes(n, 4096);
+        packing::launch<2, true, false>(expected, packed, n, 4096);
+        for (bool pair : {false, true}) {
+            if (pair && n != PAIR_ROWS)
+                continue;
+            g.cold_pair = pair;
+            assert(!cudaMemset(p->input, 255, n * 4096 * sizeof(BF)));
+            assert(!cudaMemset(p->low, 255, bytes + 256));
+            auto low = first_pair_attention(g, kv, ids, true, true, AttentionOutput::Projection);
+            assert(!g.status && g.n == n && !cudaDeviceSynchronize());
+            if (cold_pass(n, pair)) {
+                assert(low.values == p->low && low.scales == p->low + n * 2048);
+                assert(!memcmp(low.values, packed, bytes));
+                assert(!memcmp(p->input, expected, half));
+                assert(std::all_of(p->low + bytes, p->low + bytes + 256,
+                                   [](uint8_t b) { return b == 255; }));
+            } else {
+                assert(!low.values && !low.scales);
+                assert(!memcmp(p->input, expected, n * 4096 * sizeof(BF)));
+            }
+        }
+    }
+    assert(!cudaFree(packed));
     assert(!cublasDestroy(handle));
     assert(!cudaFree(kv));
     assert(!cudaFree(ids));
