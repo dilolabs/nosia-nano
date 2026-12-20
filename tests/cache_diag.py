@@ -4,14 +4,17 @@
     python3 tests/cache_diag.py --self-test
 
 Use NANO_BASE_URL and NANO_API_KEY_FILE as in nano_http.py. The report covers
-cold prefill, exact replay, an aligned continuation, a prompt-end continuation
-from a non-window-aligned source checkpoint (883+3), descending partial edits,
-a fresh-salt miss, a prompt_logprobs=0 score miss, an active-source fork and
-the cold-vs-resumed parity for the 886-token continuation. The shifted suffix
-starts at the prompt-end checkpoint, so the named FP chunk-boundary caveat
-applies at the kept boundary. Every request checks the /metrics counter deltas
-against its usage and attributes the admitted reuse decision kind and cold
-miss reason labels. The server must be idle with at least two sessions.
+cold prefill, exact replay, an aligned continuation verified against a fresh
+one-shot cold control, a prompt-end continuation from a non-window-aligned
+source checkpoint (883+3) compared across warm, peer and active-source fork at
+the same kept boundary with the one-shot cold control reported separately,
+descending partial edits, a fresh-salt miss, a prompt_logprobs=0 score miss and
+an active-source fork. For unaligned continuations the shifted suffix starts at
+the prompt-end checkpoint, so the reference-documented FP chunk-boundary caveat
+applies against one-shot cold while same-split reuse must match identically.
+Every request checks the /metrics counter deltas against its usage and
+attributes the admitted reuse decision kind and cold miss reason labels. The
+server must be idle with at least two sessions.
 """
 
 import argparse
@@ -210,30 +213,40 @@ def build_prompt(length, filler, task):
     return ids
 
 
-def check_prompt_end_resume(row, cold, ids):
-    require(row["prompt_tokens"] == len(ids), "resumed prompt length mismatch")
-    require(
-        row["cached"] == SHORT_TOKENS,
-        f"short {SHORT_TOKENS}+{len(ids) - SHORT_TOKENS} continuation "
-        f"cached {row['cached']} != {SHORT_TOKENS}",
-    )
-    require(
-        row["computed"] == len(ids) - SHORT_TOKENS,
-        "prompt-end continuation computed tokens mismatch",
-    )
-    require(row["cached"] + row["computed"] == len(ids), "resumed token sum mismatch")
+def check_prompt_end_resume(warm, peer, fork, cold, ids):
+    expected_computed = len(ids) - SHORT_TOKENS
+    for label, row in (("warm", warm), ("peer", peer), ("fork", fork)):
+        require(row["prompt_tokens"] == len(ids), f"{label} prompt length mismatch")
+        require(
+            row["cached"] == SHORT_TOKENS,
+            f"short {label} {SHORT_TOKENS}+{expected_computed} continuation "
+            f"cached {row['cached']} != {SHORT_TOKENS}",
+        )
+        require(
+            row["computed"] == expected_computed,
+            f"prompt-end {label} continuation computed tokens mismatch",
+        )
+        require(
+            row["cached"] + row["computed"] == len(ids),
+            f"{label} resumed token sum mismatch",
+        )
+        require(row["model"] == cold["model"], f"prompt-end {label} changed model")
+        require(
+            row["completion_tokens"] == cold["completion_tokens"],
+            f"prompt-end {label} changed completion length",
+        )
     require(cold["prompt_tokens"] == len(ids), "cold control prompt length mismatch")
     require(cold["cached"] == 0, "fresh-salt continuation control was not cold")
     require(cold["computed"] == len(ids), "cold control computed tokens mismatch")
-    require(row["model"] == cold["model"], "prompt-end continuation changed model")
     require(
-        row["completion_tokens"] == cold["completion_tokens"],
-        "prompt-end continuation changed completion length",
+        warm["text"] == peer["text"],
+        "prompt-end warm continuation changed completion text from same-split peer",
     )
     require(
-        row["text"] == cold["text"],
-        "prompt-end continuation changed completion text from the cold control",
+        fork["text"] == peer["text"],
+        "prompt-end fork continuation changed completion text from same-split peer",
     )
+    return warm["text"] == cold["text"]
 
 
 def validate_usage(usage, prompt_tokens, completion_tokens):
@@ -465,6 +478,27 @@ def run(http, *, prompt_tokens=8192, output_tokens=16, verbose=False):
         continuation["computed"] == len(continuation_ids) - continuation["cached"],
         "continuation computed mismatch",
     )
+    salt_cont_cold = secrets.token_hex(16)
+    continuation_cold = stream(
+        "continuation cold control",
+        continuation_ids,
+        salt_cont_cold,
+        output_tokens,
+        kinds={"cold": 1},
+        misses={"salt-or-client-mismatch": 1},
+    )
+    require(
+        continuation_cold["cached"] == 0,
+        "fresh-salt aligned continuation control was not cold",
+    )
+    require(
+        continuation_cold["computed"] == len(continuation_ids),
+        "aligned continuation cold control computed mismatch",
+    )
+    require(
+        continuation["text"] == continuation_cold["text"],
+        "aligned continuation changed completion text from the cold control",
+    )
 
     salt_miss = secrets.token_hex(16)
     salt_miss_row = stream(
@@ -581,6 +615,59 @@ def run(http, *, prompt_tokens=8192, output_tokens=16, verbose=False):
         kinds={"exact": 1},
         misses={},
     )
+    salt_short_peer = secrets.token_hex(16)
+    short_peer_base = stream(
+        "short peer base",
+        short_base,
+        salt_short_peer,
+        output_tokens,
+        kinds={"cold": 1},
+        misses={"no-checkpoint": 1},
+    )
+    require(short_peer_base["cached"] == 0, "short peer base was not cold")
+    short_peer = stream(
+        "short peer continuation",
+        short_ids,
+        salt_short_peer,
+        output_tokens,
+        kinds={"exact": 1},
+        misses={},
+    )
+    salt_short_fork = secrets.token_hex(16)
+    short_source_tokens = max(FORK_SOURCE_TOKENS, output_tokens)
+    before = snapshot(http)
+    short_first = Event()
+    log("short active-source fork continuation")
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(
+            measure_stream,
+            http,
+            short_base,
+            salt_short_fork,
+            max_tokens=short_source_tokens,
+            on_first=short_first.set,
+        )
+        require(short_first.wait(60), "short fork source did not emit a first token")
+        short_fork = measure_stream(
+            http, short_ids, salt_short_fork, max_tokens=output_tokens
+        )
+        short_fork_source = future.result()
+    after = snapshot(http)
+    check_window(
+        before,
+        after,
+        [short_fork_source, short_fork],
+        forks=1,
+        kinds={"cold": 1, "fork": 1},
+    )
+    require(short_fork_source["cached"] == 0, "short fork source was not cold")
+    short_fork_copy_count = after[COPY_COUNT] - before[COPY_COUNT]
+    short_fork_copy_seconds = after[COPY_SECONDS] - before[COPY_SECONDS]
+    require(
+        short_fork_copy_count == 1,
+        f"short fork copy count delta {short_fork_copy_count} != 1",
+    )
+    require(short_fork_copy_seconds > 0, "short fork copy seconds did not advance")
     salt_short_cold = secrets.token_hex(16)
     short_cold_control = stream(
         "short continuation cold control",
@@ -590,7 +677,9 @@ def run(http, *, prompt_tokens=8192, output_tokens=16, verbose=False):
         kinds={"cold": 1},
         misses={"salt-or-client-mismatch": 1},
     )
-    check_prompt_end_resume(short_cont, short_cold_control, short_ids)
+    short_cold_matches = check_prompt_end_resume(
+        short_cont, short_peer, short_fork, short_cold_control, short_ids
+    )
 
     salt_fork = secrets.token_hex(16)
     source_tokens = max(FORK_SOURCE_TOKENS, output_tokens)
@@ -643,6 +732,8 @@ def run(http, *, prompt_tokens=8192, output_tokens=16, verbose=False):
                 **row_report(continuation),
                 "expected_cached": aligned,
                 "appended_tokens": len(continuation_ids) - prompt_tokens,
+                "identical_text": True,
+                "cold_control": row_report(continuation_cold),
             },
             "partial_edits": partial_rows,
             "salt_miss": row_report(salt_miss_row),
@@ -659,13 +750,23 @@ def run(http, *, prompt_tokens=8192, output_tokens=16, verbose=False):
             "base_tokens": SHORT_TOKENS,
             "appended_tokens": len(short_ids) - SHORT_TOKENS,
             "expected_cached": SHORT_TOKENS,
-            "identical_text": True,
+            "same_split_identical_text": True,
+            "one_shot_cold_identical_text": short_cold_matches,
+            "peer": row_report(short_peer),
+            "fork": {
+                "source": row_report(short_fork_source),
+                "fork": row_report(short_fork),
+                "copy_count_delta": short_fork_copy_count,
+                "copy_seconds": round(short_fork_copy_seconds, 6),
+            },
             "cold_control": row_report(short_cold_control),
             "note": (
                 f"{SHORT_TOKENS}-token prompt end resumes the "
                 f"{SHORT_TOKENS}+{len(short_ids) - SHORT_TOKENS} continuation "
                 f"with cached={SHORT_TOKENS} computed={len(short_ids) - SHORT_TOKENS}; "
-                "the shifted suffix changes the FP chunk boundary"
+                "warm, peer and fork match identically at the kept boundary, while "
+                "the one-shot cold control is reported separately because the shifted "
+                "suffix changes prefill chunk widths"
             ),
         },
         "speedup": measured_speedup,
@@ -875,22 +976,51 @@ def self_test():
         "cached": SHORT_TOKENS,
         "computed": len(short_ids) - SHORT_TOKENS,
     }
-    check_prompt_end_resume(warm_short, cold_short, short_ids)
+    peer_short = dict(warm_short)
+    fork_short = dict(warm_short)
+    test.assertTrue(
+        check_prompt_end_resume(warm_short, peer_short, fork_short, cold_short, short_ids)
+    )
+    shifted_cold = {**cold_short, "text": "one-shot chunk width"}
+    test.assertFalse(
+        check_prompt_end_resume(
+            warm_short, peer_short, fork_short, shifted_cold, short_ids
+        )
+    )
     for field, value in (
         ("cached", SHORT_TOKENS - 1),
         ("computed", 4),
-        ("text", "different"),
         ("model", "other"),
         ("completion_tokens", cold_short["completion_tokens"] + 1),
     ):
         broken = dict(warm_short)
         broken[field] = value
         with test.assertRaises(ValueError, msg=field):
-            check_prompt_end_resume(broken, cold_short, short_ids)
+            check_prompt_end_resume(
+                broken, peer_short, fork_short, cold_short, short_ids
+            )
+    with test.assertRaises(ValueError, msg="peer mismatch"):
+        check_prompt_end_resume(
+            warm_short,
+            {**peer_short, "text": "peer-different"},
+            fork_short,
+            cold_short,
+            short_ids,
+        )
+    with test.assertRaises(ValueError, msg="fork mismatch"):
+        check_prompt_end_resume(
+            warm_short,
+            peer_short,
+            {**fork_short, "text": "fork-different"},
+            cold_short,
+            short_ids,
+        )
     broken_cold = dict(cold_short)
     broken_cold["cached"] = 1
     with test.assertRaises(ValueError):
-        check_prompt_end_resume(warm_short, broken_cold, short_ids)
+        check_prompt_end_resume(
+            warm_short, peer_short, fork_short, broken_cold, short_ids
+        )
     print("cache_diag self-test passed")
 
 

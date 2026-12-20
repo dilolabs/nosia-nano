@@ -145,6 +145,79 @@ void check_nvfp4_attention(Prompt *p, cublasHandle_t handle) {
     assert(cudaFree(oracle) == cudaSuccess);
     assert(cudaFree(kv) == cudaSuccess);
 }
+
+void check_cross_window_prefix(Prompt *p) {
+    constexpr int prefix = 883, total = 2100, n = total - prefix;
+    constexpr int dense = WINDOW - prefix, sparse = n - dense;
+    static_assert(dense == 1165 && sparse == 52 && total <= CHUNK && n <= CHUNK);
+    auto *kv = allocate<BF>(total * 512);
+    auto *oracle = allocate<BF>(total * 512);
+    auto *nv = allocate<uint8_t>(total * ::nvfp4::KV_ROW_BYTES);
+    auto *ids = allocate<int>(sparse * WINDOW);
+    auto *expected_bf = allocate<BF>(n * 4096);
+    auto *expected_nv = allocate<BF>(n * 4096);
+    auto *actual_nv = allocate<BF>(n * 4096);
+    cublasHandle_t handle;
+    assert(!cublasCreate(&handle));
+    for (int i = 0; i < n * 4096; ++i)
+        p->result[i] = BF(((i * 7 + i / 57) % 601 - 300) / 256.f);
+    for (int i = 0; i < total * 512; ++i)
+        kv[i] = BF(((i * 19 + i / 43) % 457 - 228) / 256.f);
+    for (int i = 0; i < sparse; ++i)
+        for (int j = 0; j < WINDOW; ++j)
+            ids[i * WINDOW + j] = (j * 37 + i * 59 + j / 7) % total;
+    quantize_contiguous_rows(kv, nv, total);
+    int count = total * 512;
+    dequantize_kv_nvfp4<<<(count + 255) / 256, 256>>>(nv, oracle, count);
+    assert(!cudaDeviceSynchronize());
+    constexpr size_t dense_bytes = size_t(dense) * 4096 * sizeof(BF);
+    constexpr size_t sparse_bytes = size_t(sparse) * 4096 * sizeof(BF);
+    constexpr size_t all_bytes = size_t(n) * 4096 * sizeof(BF);
+
+    // BF reference: separate dense prefix attend + sparse suffix fast_attend.
+    Gemm g{handle, p, dense};
+    g.attend(p->result, oracle, p->input, prefix);
+    assert(!g.status);
+    assert(!cudaMemcpy(expected_bf, p->input, dense_bytes, cudaMemcpyDeviceToDevice));
+    g.n = sparse;
+    fast_attend(g, oracle, ids, true, true, dense);
+    assert(!g.status);
+    assert(!cudaMemcpy(expected_bf + size_t(dense) * 4096, p->input + size_t(dense) * 4096,
+                       sparse_bytes, cudaMemcpyDeviceToDevice));
+    assert(!cudaMemset(p->input, 0xff, all_bytes));
+    g.n = n;
+    first_pair_attention(g, oracle, ids, true, true, prefix);
+    assert(!g.status && g.n == n);
+    assert(!cudaDeviceSynchronize());
+    assert(!memcmp(p->input, expected_bf, all_bytes));
+
+    // NVFP4 reference: separate dense prefix attend + sparse suffix fast_attend.
+    g.n = dense;
+    g.attend(p->result, nv, p->input, prefix);
+    assert(!g.status);
+    assert(!cudaMemcpy(expected_nv, p->input, dense_bytes, cudaMemcpyDeviceToDevice));
+    g.n = sparse;
+    fast_attend<true>(g, nv, ids, true, true, dense);
+    assert(!g.status);
+    assert(!cudaMemcpy(expected_nv + size_t(dense) * 4096, p->input + size_t(dense) * 4096,
+                       sparse_bytes, cudaMemcpyDeviceToDevice));
+    assert(!cudaMemset(p->input, 0xff, all_bytes));
+    g.n = n;
+    first_pair_attention<true>(g, nv, ids, true, true, prefix);
+    assert(!g.status && g.n == n);
+    assert(!cudaMemcpy(actual_nv, p->input, all_bytes, cudaMemcpyDeviceToDevice));
+    assert(!cudaDeviceSynchronize());
+    assert(!memcmp(actual_nv, expected_nv, all_bytes));
+    assert(!memcmp(actual_nv, expected_bf, all_bytes));
+
+    assert(!cublasDestroy(handle));
+    for (auto *ptr : {kv, oracle, expected_bf, expected_nv, actual_nv})
+        assert(!cudaFree(ptr));
+    assert(!cudaFree(ids));
+    assert(!cudaFree(nv));
+    printf("Cross-WINDOW prefix attention OK: prefix=%d dense=%d sparse=%d (BF and NVFP4)\n",
+           prefix, dense, sparse);
+}
 } // namespace
 
 int main() {
@@ -160,6 +233,7 @@ int main() {
     auto *p = allocate<Prompt>(1);
     check_recurrence(p);
     check_attention(p);
+    check_cross_window_prefix(p);
     assert(!cudaFree(p));
     puts("First pair: both attention paths, 4096 rows, midpoint state, output and convolution "
          "history exact");

@@ -551,11 +551,11 @@ struct Engine {
                 write_index_nvfp4(dsa->projected, bank_bytes, n, position, index, nullptr, slot);
             else
                 index_fp8<<<n, 128>>>(dsa->projected, bank, position, index);
-            if (!query || (!position && n <= WINDOW))
+            if (!query || position + n <= WINDOW)
                 return;
             // The first window remains dense. Compute queries and the causal
             // selection only for the subsequent rows, with their real offset.
-            int skip = position ? 0 : WINDOW;
+            int skip = position < WINDOW ? WINDOW - position : 0;
             n -= skip;
             Gemm tail = g;
             tail.n = n;
@@ -1066,23 +1066,29 @@ struct Engine {
                 if (fast) {
                     // K and V are cached, so Q can keep the BF16 projection buffer.
                     project(4, nullptr, 4096);
+                    // A resumed suffix whose total length is within the dense
+                    // WINDOW has no DSA selection table; a block crossing
+                    // WINDOW splits into dense prefix rows and sparse suffix
+                    // rows with the same kernels as a cold prompt.
                     if (nvfp4) {
-                        if (position)
+                        if (position >= WINDOW)
                             fast_attend<true>(gemm, kv_nv, dsa->selected, gb10_kernels,
                                               stage_queries(pipeline, position + n));
-                        else if (n == CHUNK)
+                        else if (position + n > WINDOW)
                             first_pair_attention<true>(gemm, kv_nv, dsa->selected, gb10_kernels,
-                                                       pipeline);
+                                                       stage_queries(pipeline, position + n),
+                                                       position);
                         else
-                            gemm.attend(prompt->result, kv_nv, prompt->input);
+                            gemm.attend(prompt->result, kv_nv, prompt->input, position);
                     } else {
-                        if (position)
+                        if (position >= WINDOW)
                             fast_attend(gemm, kv, dsa->selected, gb10_kernels,
                                         stage_queries(pipeline, position + n));
-                        else if (n == CHUNK)
-                            first_pair_attention(gemm, kv, dsa->selected, gb10_kernels, pipeline);
+                        else if (position + n > WINDOW)
+                            first_pair_attention(gemm, kv, dsa->selected, gb10_kernels,
+                                                 stage_queries(pipeline, position + n), position);
                         else
-                            gemm.attend(prompt->result, kv, prompt->input);
+                            gemm.attend(prompt->result, kv, prompt->input, position);
                     }
                     width = 4096;
                     gemm.low_input =

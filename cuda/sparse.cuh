@@ -155,16 +155,19 @@ inline void fast_attend(Gemm &g, const void *kv_arg, const int *selected,
 }
 
 // Dense GEMM scratch starts after both query windows. The sparse suffix
-// consumes the original query rows and writes only the second output window.
+// consumes the remaining query rows and writes only the post-WINDOW outputs.
 template <bool Nvfp4 = false>
 inline void first_pair_attention(Gemm &g, const void *kv, const int *selected,
-                                 bool double_buffer, bool staged) {
+                                 bool double_buffer, bool staged, int prefix = 0) {
+    int dense = WINDOW - prefix;
+    int sparse = g.n - dense;
     Gemm part = g;
-    part.n = WINDOW;
+    part.n = dense;
     if constexpr (Nvfp4)
-        part.attend(g.p->result, static_cast<const uint8_t *>(kv), g.p->input);
+        part.attend(g.p->result, static_cast<const uint8_t *>(kv), g.p->input, prefix);
     else
-        part.attend(g.p->result, static_cast<const BF *>(kv), g.p->input);
-    fast_attend<Nvfp4>(part, kv, selected, double_buffer, staged, WINDOW);
+        part.attend(g.p->result, static_cast<const BF *>(kv), g.p->input, prefix);
+    part.n = sparse;
+    fast_attend<Nvfp4>(part, kv, selected, double_buffer, staged, dense);
     g.status = part.status;
 }

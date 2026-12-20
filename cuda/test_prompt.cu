@@ -139,6 +139,83 @@ void check_attention(int n) {
     cudaFree(p);
 }
 
+void check_attention_prefix(int prefix, int suffix) {
+    int total = prefix + suffix;
+    assert(prefix > 0 && suffix >= 2 && total <= WINDOW);
+    auto kv = allocate<float>(size_t(total) * 512);
+    auto q = allocate<float>(size_t(total) * 4096);
+    auto ref = allocate<float>(size_t(suffix) * 4096);
+    auto actual = allocate<float>(size_t(suffix) * 4096);
+    auto full = allocate<float>(size_t(total) * 4096);
+    auto p = allocate<Prompt>(1);
+    for (int i = 0; i < total * 512; i++)
+        kv[i] = float(BF(((i * 13 + i / 31) % 97 - 48) * 0.03125f));
+    for (int i = 0; i < total * 4096; i++)
+        q[i] = float(BF(((i * 23 + i / 71) % 73 - 36) * 0.03125f));
+    attention<4><<<dim3(4, suffix), 256>>>(q + size_t(prefix) * 4096, kv, ref, prefix + 1);
+    cublasHandle_t handle;
+    assert(cublasCreate(&handle) == CUBLAS_STATUS_SUCCESS);
+    // Compare resumed dense-prefix attention against scalar reference.
+    Gemm gemm{handle, p, suffix};
+    auto run_suffix = [&] {
+        cast_rows<<<suffix * 16, 256>>>(q + size_t(prefix) * 4096, p->result, suffix * 4096);
+        gemm.attend(p->result, kv, p->input, prefix);
+        cast_rows<<<suffix * 16, 256>>>(p->input, actual, suffix * 4096);
+    };
+    run_suffix();
+    assert(gemm.status == CUBLAS_STATUS_SUCCESS);
+    assert(cudaDeviceSynchronize() == cudaSuccess);
+    for (int i = 0; i < suffix * 4096; i++)
+        assert(fabsf(actual[i] - ref[i]) <= 0.01f);
+    // Compare against one-shot cold dense attention sliced at the prefix.
+    Gemm cold{handle, p, total};
+    cast_rows<<<total * 16, 256>>>(q, p->result, total * 4096);
+    cold.attend(p->result, kv, p->input, 0);
+    cast_rows<<<total * 16, 256>>>(p->input, full, total * 4096);
+    assert(cold.status == CUBLAS_STATUS_SUCCESS);
+    assert(cudaDeviceSynchronize() == cudaSuccess);
+    for (int i = 0; i < suffix * 4096; i++)
+        assert(fabsf(actual[i] - full[size_t(prefix) * 4096 + i]) <= 0.01f);
+    // Future rows past the query position must have no effect on earlier outputs.
+    int cut = suffix / 2;
+    for (int i = (prefix + cut) * 512; i < total * 512; i++)
+        kv[i] = 128.f;
+    memcpy(ref, actual, sizeof(float) * 4096 * cut);
+    assert(cudaMemset(p->input, 0xff, sizeof(BF) * 4096 * suffix) == cudaSuccess);
+    run_suffix();
+    assert(gemm.status == CUBLAS_STATUS_SUCCESS);
+    assert(cudaDeviceSynchronize() == cudaSuccess);
+    assert(!memcmp(ref, actual, sizeof(float) * 4096 * cut));
+    // NVFP4 cache: bitwise parity against a dequantized BF16 oracle.
+    for (int i = 0; i < total * 512; i++)
+        kv[i] = float(BF(((i * 13 + i / 31) % 97 - 48) * 0.03125f));
+    auto *nv = allocate<uint8_t>(size_t(total) * ::nvfp4::KV_ROW_BYTES);
+    auto *oracle = allocate<BF>(size_t(total) * 512);
+    quantize_contiguous_rows(kv, nv, total);
+    int count = total * 512;
+    dequantize_kv_nvfp4<<<(count + 255) / 256, 256>>>(nv, oracle, count);
+    assert(cudaDeviceSynchronize() == cudaSuccess);
+    attention<4><<<dim3(4, suffix), 256>>>(q + size_t(prefix) * 4096, oracle, ref, prefix + 1);
+    attention_nvfp4<4><<<dim3(4, suffix), 256>>>(q + size_t(prefix) * 4096, nv, actual, prefix + 1);
+    assert(cudaDeviceSynchronize() == cudaSuccess);
+    assert(!memcmp(ref, actual, sizeof(float) * suffix * 4096));
+    cast_rows<<<suffix * 16, 256>>>(q + size_t(prefix) * 4096, p->result, suffix * 4096);
+    gemm.attend(p->result, oracle, p->input, prefix);
+    cast_rows<<<suffix * 16, 256>>>(p->input, ref, suffix * 4096);
+    gemm.attend(p->result, nv, p->input, prefix);
+    cast_rows<<<suffix * 16, 256>>>(p->input, actual, suffix * 4096);
+    assert(gemm.status == CUBLAS_STATUS_SUCCESS);
+    assert(cudaDeviceSynchronize() == cudaSuccess);
+    assert(!memcmp(ref, actual, sizeof(float) * suffix * 4096));
+    assert(cudaFree(oracle) == cudaSuccess);
+    assert(cudaFree(nv) == cudaSuccess);
+    assert(cublasDestroy(handle) == CUBLAS_STATUS_SUCCESS);
+    for (auto ptr : {kv, q, ref, actual, full})
+        cudaFree(ptr);
+    cudaFree(p);
+    printf("Dense prefix attention OK: prefix=%d suffix=%d (BF and NVFP4)\n", prefix, suffix);
+}
+
 // Compare all scale selectors, adjacent nibbles and odd-sized groups against
 // the original BF16 products on exactly representable inputs.
 template <bool Second> void check_mxfp4() {
@@ -339,8 +416,11 @@ int main(int argc, char **argv) {
     for (int n : {1, 31, 129, 2016, 2047})
         check_fp4(n);
     // The attention fixture alone allocates a complete Prompt (>1 GiB).
-    if (!(argc == 2 && !std::strcmp(argv[1], "--fp4")))
+    if (!(argc == 2 && !std::strcmp(argv[1], "--fp4"))) {
         for (int n : {1, 133, 2047})
             check_attention(n);
+        check_attention_prefix(883, 3);
+        check_attention_prefix(133, 75);
+    }
     puts("Prompt OK: NVFP4 scales and cuBLASLt");
 }

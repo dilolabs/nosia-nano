@@ -479,17 +479,24 @@ skipped windows, and an identical replay is not re-saved, matching the
 reference `reused < np` save rule. A shifted suffix starts its blocks at the
 checkpoint instead of zero; that changes GEMM chunk widths and is a
 floating-point-level difference of the same class as changing chunk width, so
-compare outputs at the actual kept boundary.
+compare outputs at the actual kept boundary. On the GB10 live 886-token cold
+control, appending unused tokens past 886 shifted prompt logprobs by 9.4021 at
+887, 12.8062 at 889 and 19.8096 at 900/1024; even a 16-token cold prompt
+shifted by 1.8818 at 17 and 3.3042 at 256.
 
 Admission accepts a non-window-aligned checkpoint only when it is the source
 prompt's own end (`end == source prompt length`) and the immutable prefix IDs
 match, so an 883-token prompt plus a 3-token continuation reuses cached 883
 tokens and computes 3. Exact replay, aligned checkpoint hits, text-only,
 salt and client guards and scores-cold behavior remain unchanged; an
-unaligned checkpoint that is not the source prompt end is refused. The
+unaligned checkpoint that is not the source prompt end is refused. Within the
+dense `WINDOW` (2048 tokens), resumed prefill passes the cached prefix length
+to `Gemm::attend`; a resumed block starting below `WINDOW` and ending past it
+splits into dense prefix rows and sparse suffix rows (`index_rows` and
+`first_pair_attention`) so no stale DSA selection rows are read. The
 prompt-end resume still starts the shifted suffix at the checkpoint, so the
-FP chunk-width caveat above applies and parity is compared at the kept
-boundary.
+FP chunk-width caveat above applies against one-shot cold while warm, peer
+and cross-slot fork match identically at the kept boundary.
 
 ### Temperature and seeds
 
@@ -898,15 +905,16 @@ in [the live NVFP4 service benchmark](tools/benchmarks/nvfp4-gb10-2026-12-19/REA
 `python3 tests/cache_diag.py --prompt-tokens 8192 --output cache-diag.json`
 checks live prefix cache reuse and misses on an idle two-session server using
 `NANO_BASE_URL` and `NANO_API_KEY_FILE`. It reports cold prefill, exact replay
-with identical text and TTFT speedup, the aligned continuation, the
-prompt-end continuation from an 883-token source checkpoint with cached 883
-and computed 3, cold-vs-resumed identical completion text for the 886-token
-continuation at temperature 0 and seed 42, descending partial edits,
-fresh-salt and `prompt_logprobs=0` score misses, and active-source fork clone
-timing, while checking `/metrics` counter deltas against every response usage
-and asserting the per-label `nosia_prefix_reuse_requests_total{kind}` and
-`nosia_prefix_miss_total{reason}` decisions for each case. The shifted
-suffix keeps the documented FP chunk-boundary caveat. Run
+with identical text and TTFT speedup, the aligned continuation verified against
+a fresh-salt one-shot cold control, the prompt-end continuation from an
+883-token source checkpoint with cached 883 and computed 3 compared across
+warm, peer and active-source fork at the same kept boundary (with the fresh-salt
+one-shot cold control reported separately for the documented FP chunk-boundary
+caveat), descending partial edits, fresh-salt and `prompt_logprobs=0` score
+misses, and active-source fork clone timing, while checking `/metrics` counter
+deltas against every response usage and asserting the per-label
+`nosia_prefix_reuse_requests_total{kind}` and
+`nosia_prefix_miss_total{reason}` decisions for each case. Run
 `python3 tests/cache_diag.py --self-test` offline in the CPU checks.
 
 For the optional 512K profile:

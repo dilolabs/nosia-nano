@@ -679,28 +679,32 @@ struct Gemm {
             cast_rows<<<rows * n / 256, 256>>>(p->result, out, rows * n);
     }
     // Keep only a band of queries live. K and V are already rounded to E4M3;
-    // round probabilities to BF16 only after the stable FP32 softmax.
-    template <class T> void attend(const BF *q, const T *kv, BF *mixed) {
+    // round probabilities to BF16 only after the stable FP32 softmax. A
+    // resumed suffix within WINDOW attends over prefix + n cached keys; row
+    // r's causal last key is prefix + t + r (causal_softmax first).
+    template <class T> void attend(const BF *q, const T *kv, BF *mixed, int prefix = 0) {
         auto *cache = p->result + CHUNK * 4096;
+        int total = prefix + n;
         if constexpr (std::is_same_v<T, uint8_t>) {
-            int count = n * 512;
+            int count = total * 512;
             dequantize_kv_nvfp4<<<(count + 255) / 256, 256>>>(kv, cache, count);
         } else {
-            cast_rows<<<n * 2, 256>>>(kv, cache, n * 512);
+            cast_rows<<<total * 2, 256>>>(kv, cache, total * 512);
         }
         float scale = 0.0625f, one = 1, zero = 0;
         for (int t = 0; t < n && status == CUBLAS_STATUS_SUCCESS; t += ATTN_TILE) {
             int width = std::min(n, t + ATTN_TILE), count = (width - t) * 16;
+            int keys = prefix + width;
             status =
-                cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, width, count, 256, &scale, cache,
+                cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, keys, count, 256, &scale, cache,
                              CUDA_R_16BF, 512, q + t * 4096, CUDA_R_16BF, 256, &zero, p->scores,
-                             CUDA_R_32F, width, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+                             CUDA_R_32F, keys, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
             if (status != CUBLAS_STATUS_SUCCESS)
                 return;
-            causal_softmax<<<count, 256>>>(p->scores, p->probabilities, t, width);
-            status = cublasGemmEx(handle, CUBLAS_OP_N, CUBLAS_OP_N, 256, count, width, &one,
+            causal_softmax<<<count, 256>>>(p->scores, p->probabilities, prefix + t, keys);
+            status = cublasGemmEx(handle, CUBLAS_OP_N, CUBLAS_OP_N, 256, count, keys, &one,
                                   cache + 256, CUDA_R_16BF, 512, p->probabilities, CUDA_R_16BF,
-                                  width, &zero, mixed + t * 4096, CUDA_R_16BF, 256,
+                                  keys, &zero, mixed + t * 4096, CUDA_R_16BF, 256,
                                   CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
         }
     }

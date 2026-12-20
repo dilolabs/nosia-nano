@@ -1,6 +1,25 @@
 # Nosia Nano releases
 
 ## 9.0.0 — 270K and 512K candidate
+- Fix fast-block attention for resumed unaligned prefixes within and crossing
+  `WINDOW` (2048 tokens). `Gemm::attend` in `cuda/prefill.cuh` now takes a
+  dense `prefix` offset so resumed suffixes ending within `WINDOW` attend over
+  `prefix + n` cached keys instead of reading stale `dsa->selected` entries;
+  `Engine::index_rows` and `first_pair_attention` in `cuda/engine.cu` and
+  `cuda/sparse.cuh` now handle `0 < position < WINDOW` blocks crossing `WINDOW`
+  by computing selection only for post-`WINDOW` rows and splitting dense prefix
+  vs sparse suffix attention. Added native BF and NVFP4 tests for dense-prefix
+  attention (`cuda/test_prompt.cu`) and cross-`WINDOW` prefix attention
+  (`cuda/test_first_pair.cu`). Aligned `2048->2051` and `8192->8195`
+  continuations match one-shot cold outputs; unaligned `883->886` and
+  `883->2100` match identically across warm, peer and cross-slot fork at the
+  same kept boundary while reporting one-shot cold separately (pure cold
+  `prompt_logprobs=0` shifted by 9.4021 at 887, 12.8062 at 889 and 19.8096 at
+  900/1024 on 886-token prefix, matching the reference-documented FP
+  chunk-width caveat in `docs/knowledge/memory/partial-reuse.md`). Updated
+  `gpu_unaligned_prompt_end_resume` and `tests/cache_diag.py` (plus
+  `--self-test`) to match this contract.
+
 - Resume text continuations from a non-window-aligned prompt-end checkpoint.
   `Prompt::token_hit` in `src/scheduler.rs` accepts an unaligned checkpoint
   only for exact replay or when it is the source prompt's own end

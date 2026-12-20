@@ -886,14 +886,15 @@ fn logit_top_and_delta(cold: &[u32], warm: &[u32]) -> Result<(usize, usize, f32)
     Ok((cold_top.0, warm_top.0, max_delta))
 }
 
-// Unaligned prompt-end checkpoint contract with the real model: cold 886
-// against cold 883 resumed 883->886, an aligned 2048 window control, and a
-// cross-slot fork clone, comparing next tokens and logits at the actual kept
-// boundary. The reference notes FP-level differences when the suffix chunk
-// grid shifts (docs/knowledge/memory/partial-reuse.md; llama.cpp
-// tools/server/server-slot-sched.cpp:10-58 and tools/server/server-context.cpp
-// restore a checkpoint into n_past and resume prefill there), so the test
-// asserts the greedy token stream and reports the logit delta.
+// Unaligned prompt-end checkpoint contract with the real model:
+// - Aligned 2048->2051 control matches one-shot cold 2051 tokens and logits.
+// - Unaligned 883->886 (dense prefix) and 883->2100 (crossing WINDOW=2048)
+//   match identically across peer, warm (after decoding past 883), and
+//   cross-slot fork at the kept boundary, while reporting one-shot cold
+//   separately because changing prefill chunk width shifts cuBLAS/NVFP4 GEMM
+//   shapes (docs/knowledge/memory/partial-reuse.md; ds4_ds41_kvreuse.inc:16-21).
+// - Wrong-ID, score, and missing-bank resume checks fail closed; image-patch
+//   resume rejection stays covered natively in cuda/test_cache.cu.
 #[test]
 #[ignore = "requires exclusive GB10 access; loads the entire model"]
 fn gpu_unaligned_prompt_end_resume() -> Result<()> {
@@ -906,83 +907,156 @@ fn gpu_unaligned_prompt_end_resume() -> Result<()> {
     let mut engine = Engine::load_reserved(&Plan::load(&root)?, 2)?;
     const TOKENS: usize = 8;
 
-    for (base_len, label) in [
-        (883usize, "unaligned 883->886"),
-        (2048, "aligned 2048->2051"),
-    ] {
-        let base = unaligned_prompt(&tok, base_len)?;
-        let mut extended = base.clone();
-        extended.extend([4, 34, 35]);
-        let cold_first = start(&mut engine, 0, &extended, 0, TOKENS)?;
-        let cold_logits = engine.prefill_logits()?;
-        let cold_tokens = decoded_tokens(&mut engine, 0, cold_first, TOKENS)?;
+    // Aligned 2048->2051 control must match one-shot cold.
+    let aligned_base = unaligned_prompt(&tok, 2048)?;
+    let mut aligned_ext = aligned_base.clone();
+    aligned_ext.extend([4, 34, 35]);
+    let cold_first = start(&mut engine, 0, &aligned_ext, 0, TOKENS)?;
+    let cold_logits = engine.prefill_logits()?;
+    let cold_tokens = decoded_tokens(&mut engine, 0, cold_first, TOKENS)?;
 
-        start(&mut engine, 0, &base, 0, TOKENS)?;
-        let warm_first = engine
-            .prefill_part(
-                0,
-                &extended,
-                Decoding::greedy(TOKENS),
-                base_len,
-                true,
-                &mut [],
-            )?
-            .ok_or_else(|| anyhow::anyhow!("missing resumed first token"))?;
-        let warm_logits = engine.prefill_logits()?;
-        let warm_tokens = decoded_tokens(&mut engine, 0, warm_first, TOKENS)?;
-        let (cold_top, warm_top, max_delta) = logit_top_and_delta(&cold_logits, &warm_logits)?;
-        anyhow::ensure!(cold_top == cold_first as usize, "cold logits top mismatch");
-        anyhow::ensure!(warm_top == warm_first as usize, "warm logits top mismatch");
-        anyhow::ensure!(
-            warm_tokens == cold_tokens,
-            "{label}: resumed tokens {:?} != cold {:?}",
-            warm_tokens,
-            cold_tokens
-        );
-        eprintln!("{label}: tokens={cold_tokens:?} max_logit_abs_delta={max_delta:e}");
-    }
+    start(&mut engine, 0, &aligned_base, 0, TOKENS)?;
+    let warm_first = engine
+        .prefill_part(
+            0,
+            &aligned_ext,
+            Decoding::greedy(TOKENS),
+            2048,
+            true,
+            &mut [],
+        )?
+        .ok_or_else(|| anyhow::anyhow!("missing aligned resumed first token"))?;
+    let warm_logits = engine.prefill_logits()?;
+    let warm_tokens = decoded_tokens(&mut engine, 0, warm_first, TOKENS)?;
+    let (cold_top, warm_top, max_delta) = logit_top_and_delta(&cold_logits, &warm_logits)?;
+    anyhow::ensure!(cold_top == cold_first as usize, "cold logits top mismatch");
+    anyhow::ensure!(warm_top == warm_first as usize, "warm logits top mismatch");
+    anyhow::ensure!(
+        warm_tokens == cold_tokens,
+        "aligned 2048->2051: resumed tokens {:?} != cold {:?}",
+        warm_tokens,
+        cold_tokens
+    );
+    eprintln!("aligned 2048->2051: tokens={cold_tokens:?} max_logit_abs_delta={max_delta:e}");
 
-    // Cross-slot unaligned fork copies the source bank and preserves it.
     let base = unaligned_prompt(&tok, 883)?;
     let mut extended = base.clone();
     extended.extend([4, 34, 35]);
-    let cold_first = start(&mut engine, 0, &extended, 0, TOKENS)?;
-    let cold_tokens = decoded_tokens(&mut engine, 0, cold_first, TOKENS)?;
-    start(&mut engine, 0, &base, 0, TOKENS)?;
-    engine.clone_prefix(0, 1, 883, extended.len())?;
-    let mut mismatch = extended.clone();
-    mismatch[17] ^= 1;
-    anyhow::ensure!(
-        engine
-            .prefill_part(1, &mismatch, Decoding::greedy(TOKENS), 883, true, &mut [])
-            .is_err(),
-        "wrong ID resumed past the checkpoint"
-    );
-    let mut scores = vec![0.; extended.len()];
-    anyhow::ensure!(
-        engine
-            .prefill_part(
-                1,
-                &extended,
-                Decoding::greedy(TOKENS),
-                883,
-                true,
-                &mut scores
-            )
-            .is_err(),
-        "score request resumed a checkpoint"
-    );
-    let fork_first = engine
-        .prefill_part(1, &extended, Decoding::greedy(TOKENS), 883, true, &mut [])?
-        .ok_or_else(|| anyhow::anyhow!("missing fork first token"))?;
-    let fork_tokens = decoded_tokens(&mut engine, 1, fork_first, TOKENS)?;
-    anyhow::ensure!(
-        fork_tokens == cold_tokens,
-        "fork tokens {:?} != cold {:?}",
-        fork_tokens,
-        cold_tokens
-    );
-    eprintln!("unaligned cross-slot fork tokens={fork_tokens:?}");
+
+    let mut cross_ext = base.clone();
+    let mut filler = Vec::new();
+    tok.encode(
+        "The tide rises and falls. The shore is quiet. ",
+        &mut filler,
+    )?;
+    while cross_ext.len() < 2100 - 3 {
+        let take = (2100 - 3 - cross_ext.len()).min(filler.len());
+        cross_ext.extend_from_slice(&filler[..take]);
+    }
+    cross_ext.extend([4, 34, 35]);
+    anyhow::ensure!(cross_ext.len() == 2100, "wrong cross-window length");
+
+    for (label, target_ext, check_fail_closed) in [
+        ("unaligned 883->886", &extended, true),
+        ("unaligned 883->2100", &cross_ext, false),
+    ] {
+        // One-shot cold control on slot 0 (different chunk width).
+        let cold_first = start(&mut engine, 0, target_ext, 0, TOKENS)?;
+        let cold_logits = engine.prefill_logits()?;
+        let cold_tokens = decoded_tokens(&mut engine, 0, cold_first, TOKENS)?;
+
+        // Peer: resume immediately after cold 883 prefill on slot 0.
+        start(&mut engine, 0, &base, 0, TOKENS)?;
+        let peer_first = engine
+            .prefill_part(0, target_ext, Decoding::greedy(TOKENS), 883, true, &mut [])?
+            .ok_or_else(|| anyhow::anyhow!("missing peer first token"))?;
+        let peer_logits = engine.prefill_logits()?;
+        let peer_tokens = decoded_tokens(&mut engine, 0, peer_first, TOKENS)?;
+
+        // Warm: decode past 883 on slot 0 to dirty live state, then resume at 883.
+        let base_first = start(&mut engine, 0, &base, 0, TOKENS)?;
+        let _ = decoded_tokens(&mut engine, 0, base_first, TOKENS)?;
+        let warm_first = engine
+            .prefill_part(0, target_ext, Decoding::greedy(TOKENS), 883, true, &mut [])?
+            .ok_or_else(|| anyhow::anyhow!("missing warm first token"))?;
+        let warm_logits = engine.prefill_logits()?;
+        let warm_tokens = decoded_tokens(&mut engine, 0, warm_first, TOKENS)?;
+
+        // Fork: decode past 883 on slot 1, clone 1 -> 0 so nc_prefill_logits reads slot 0.
+        let src_first = start(&mut engine, 1, &base, 0, TOKENS)?;
+        let _ = decoded_tokens(&mut engine, 1, src_first, TOKENS)?;
+        engine.clone_prefix(1, 0, 883, target_ext.len())?;
+
+        if check_fail_closed {
+            let mut mismatch = target_ext.clone();
+            mismatch[17] ^= 1;
+            anyhow::ensure!(
+                engine
+                    .prefill_part(0, &mismatch, Decoding::greedy(TOKENS), 883, true, &mut [])
+                    .is_err(),
+                "wrong ID resumed past the checkpoint"
+            );
+            let mut scores = vec![0.; target_ext.len()];
+            anyhow::ensure!(
+                engine
+                    .prefill_part(
+                        0,
+                        target_ext,
+                        Decoding::greedy(TOKENS),
+                        883,
+                        true,
+                        &mut scores
+                    )
+                    .is_err(),
+                "score request resumed a checkpoint"
+            );
+            anyhow::ensure!(
+                engine
+                    .prefill_part(0, target_ext, Decoding::greedy(TOKENS), 882, true, &mut [])
+                    .is_err(),
+                "missing unaligned bank resumed"
+            );
+        }
+
+        let fork_first = engine
+            .prefill_part(0, target_ext, Decoding::greedy(TOKENS), 883, true, &mut [])?
+            .ok_or_else(|| anyhow::anyhow!("missing fork first token"))?;
+        let fork_logits = engine.prefill_logits()?;
+        let fork_tokens = decoded_tokens(&mut engine, 0, fork_first, TOKENS)?;
+
+        let (peer_top, warm_top, wp_delta) = logit_top_and_delta(&peer_logits, &warm_logits)?;
+        let (_, fork_top, fp_delta) = logit_top_and_delta(&peer_logits, &fork_logits)?;
+        let (cold_top, _, cold_delta) = logit_top_and_delta(&cold_logits, &warm_logits)?;
+        anyhow::ensure!(cold_top == cold_first as usize, "cold logits top mismatch");
+        anyhow::ensure!(peer_top == peer_first as usize, "peer logits top mismatch");
+        anyhow::ensure!(warm_top == warm_first as usize, "warm logits top mismatch");
+        anyhow::ensure!(fork_top == fork_first as usize, "fork logits top mismatch");
+        anyhow::ensure!(
+            warm_tokens == peer_tokens,
+            "{label}: warm tokens {:?} != peer {:?}",
+            warm_tokens,
+            peer_tokens
+        );
+        anyhow::ensure!(
+            fork_tokens == peer_tokens,
+            "{label}: fork tokens {:?} != peer {:?}",
+            fork_tokens,
+            peer_tokens
+        );
+        anyhow::ensure!(
+            wp_delta == 0.0,
+            "{label}: warm vs peer logit delta {wp_delta:e} != 0"
+        );
+        anyhow::ensure!(
+            fp_delta == 0.0,
+            "{label}: fork vs peer logit delta {fp_delta:e} != 0"
+        );
+        eprintln!(
+            "{label}: same_split_tokens={peer_tokens:?} one_shot_cold_tokens={cold_tokens:?} \
+cold_vs_warm_max_logit_abs_delta={cold_delta:e} warm_vs_peer_delta={wp_delta:e} \
+fork_vs_peer_delta={fp_delta:e}"
+        );
+    }
     Ok(())
 }
 
