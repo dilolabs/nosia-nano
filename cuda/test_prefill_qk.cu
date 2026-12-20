@@ -52,9 +52,9 @@ __global__ void compare(const unsigned *expected, const unsigned *actual, int *b
 }
 
 // Output parity alone cannot distinguish the softmax and PV paths.
-void check_kernels(cudaGraph_t graph, int rows, bool projection = false, bool paired = false) {
+void check_kernels(cudaGraph_t graph, int rows, bool projection = false, bool fused = false) {
     int heads = rows * 16;
-    int paired_rows = paired ? rows : 0;
+    int fused_rows = fused ? rows : 0;
     size_t count = 0;
     assert(!cudaGraphGetNodes(graph, nullptr, &count) && count);
     std::vector<cudaGraphNode_t> nodes(count);
@@ -74,24 +74,27 @@ void check_kernels(cudaGraph_t graph, int rows, bool projection = false, bool pa
             rows -= int(params.gridDim.y);
             assert(rows >= 0);
         }
-        if (params.func == reinterpret_cast<void *>(prefill_qk::packed_score<16, true>) ||
-            params.func == reinterpret_cast<void *>(prefill_qk::packed_score<64, true>)) {
-            assert(paired && params.gridDim.y == 128 && params.gridDim.x == WINDOW / 32);
-            paired_rows -= int(params.gridDim.y);
+        assert(params.func != reinterpret_cast<void *>(prefill_qk::packed_score<16, true>));
+        assert(params.func != reinterpret_cast<void *>(prefill_qk::packed_score<64, true>));
+        assert(params.func != reinterpret_cast<void *>(paired_softmax));
+        if (params.func == reinterpret_cast<void *>(prefill_qk::probabilities<false>)) {
+            assert(fused && projection && params.blockDim.x == 512);
+            assert(params.gridDim.x == 128 && params.gridDim.y == 1);
+            fused_rows -= int(params.gridDim.x);
+            heads -= int(params.gridDim.x) * 16;
         }
-        bool two = params.func == reinterpret_cast<void *>(paired_softmax);
         bool warped = params.func == reinterpret_cast<void *>(sparse_softmax<true>);
-        if (two || warped || params.func == reinterpret_cast<void *>(sparse_softmax<false>)) {
-            assert(two == paired && (two || warped) == projection);
+        if (warped || params.func == reinterpret_cast<void *>(sparse_softmax<false>)) {
+            assert(!fused && warped == projection);
             assert(params.blockDim.x == 128 && params.gridDim.y == 1);
-            int count = int(params.gridDim.x) * (two ? 2 : 1);
+            int count = int(params.gridDim.x);
             if (projection)
                 assert(count == 128 * 16);
             heads -= count;
             assert(heads >= 0);
         }
     }
-    assert(rows == 0 && heads == 0 && paired_rows == 0);
+    assert(rows == 0 && heads == 0 && fused_rows == 0);
 }
 
 void check_paired_scores(const float *expected, const float *last) {
@@ -195,15 +198,30 @@ void check(Gemm g, BF *kv, int *ids, int start, int phase, bool time, bool doubl
         assert(!cudaGraphDestroy(graph));
         assert(!cudaMemset(p->input, 255, g.n * 4096 * sizeof(BF)));
         assert(!cudaMemset(p->low, 255, size));
+        assert(!cudaMemset(p->rows.q, 255, 2 * sizeof(p->scores)));
         auto low = project();
         assert(!g.status && !cudaGetLastError());
         if (pack_v) {
             assert(low.values == p->low && low.scales == p->low + g.n * 2048);
             assert(equal(packed, low.values, size / 4));
             auto *tail = p->rows.q + ATTN_TILE * 16 * WINDOW;
-            if (pack_qk)
+            if (pack_qk) {
+                // The fused path must leave the entire FP32 score tile untouched.
+                assert(!cudaMemset(expected, 255, 2 * sizeof(p->scores)));
+                assert(equal(expected, p->rows.q, 2 * ATTN_TILE * 16 * WINDOW));
+                // Expose the last 64 rows for a bitwise check against the
+                // original QK scores and the actual projection probabilities.
+                int begin = g.n - ATTN_TILE;
+                auto *keys = end > prefill_qk::key_limit ? p->rows.intermediate + 128 * 16 * WINDOW
+                                                         : query + CHUNK * 4096;
+                prefill_qk::probabilities<true><<<ATTN_TILE, 512>>>(
+                    reinterpret_cast<const uint4 *>(query + begin * 4096),
+                    reinterpret_cast<const uint4 *>(keys), ids + begin * WINDOW, tail, p->probabilities);
+                assert(!cudaGetLastError());
                 check_paired_scores(scores, tail);
-            else
+                assert(equal(p->probabilities, p->rows.intermediate + ATTN_TILE * 16 * WINDOW,
+                             ATTN_TILE * 16 * WINDOW / 2));
+            } else
                 assert(equal(scores, tail, ATTN_TILE * 16 * WINDOW));
         } else {
             assert(!low.values && !low.scales);

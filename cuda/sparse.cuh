@@ -246,12 +246,16 @@ inline Nvfp4 fast_attend(Gemm &g, const BF *kv, const int *selected, bool double
     for (int i = 0; i < g.n; i += tile) {
         int count = std::min(g.n - i, tile);
         bool paired = low.values && packed && count % ATTN_TILE == 0;
+        bool fused = paired && count == large;
         if (packed) {
             auto *q = reinterpret_cast<const uint4 *>(queries + i * 4096);
             auto *k = reinterpret_cast<const uint4 *>(keys);
             dim3 grid(WINDOW / 32, count);
             bool narrow = end > 20480 && end <= prefill_qk::key_limit;
-            if (paired) {
+            if (fused)
+                prefill_qk::probabilities<false><<<count, 512>>>(q, k, selected + i * WINDOW, nullptr,
+                                                                probabilities);
+            else if (paired) {
                 auto score = narrow ? prefill_qk::packed_score<16, true>
                                     : prefill_qk::packed_score<64, true>;
                 score<<<grid, 128>>>(q, k, selected + i * WINDOW, scores);
@@ -268,10 +272,12 @@ inline Nvfp4 fast_attend(Gemm &g, const BF *kv, const int *selected, bool double
             sparse_qk<<<dim3(WINDOW / 32, count), 128>>>(query + i * 4096, kv,
                                                          selected + i * WINDOW, scores);
         if (low.values) {
-            if (paired)
-                paired_softmax<<<count * 8, 128>>>(scores, probabilities);
-            else
-                sparse_softmax<true><<<count * 16, 128>>>(scores, probabilities);
+            if (!fused) {
+                if (paired)
+                    paired_softmax<<<count * 8, 128>>>(scores, probabilities);
+                else
+                    sparse_softmax<true><<<count * 16, 128>>>(scores, probabilities);
+            }
             prefill_pv::packed_projection<<<dim3(4, count), 64>>>(
                 probabilities, values, selected + i * WINDOW, low, offset + i);
             continue;
