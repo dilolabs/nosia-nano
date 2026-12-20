@@ -2,6 +2,7 @@
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
+#include <vector>
 
 #ifdef NDEBUG
 #error "requires assertions"
@@ -49,9 +50,28 @@ __global__ void compare(const unsigned *expected, const unsigned *actual, int *b
             atomicExch(bad, 1);
 }
 
+// A value pack alone would still pass parity if the product fell back to WMMA.
+void check_product(cudaGraph_t graph, int rows) {
+    size_t count = 0;
+    assert(!cudaGraphGetNodes(graph, nullptr, &count) && count);
+    std::vector<cudaGraphNode_t> nodes(count);
+    assert(!cudaGraphGetNodes(graph, nodes.data(), &count));
+    for (auto node : nodes) {
+        cudaKernelNodeParams params{};
+        assert(!cudaGraphKernelNodeGetParams(node, &params));
+        if (params.func == reinterpret_cast<void *>(prefill_pv::packed_product)) {
+            assert(params.blockDim.x == 64 && params.gridDim.x == 4);
+            rows -= int(params.gridDim.y);
+            assert(rows >= 0);
+        }
+    }
+    assert(rows == 0);
+}
+
 void check(Gemm g, BF *kv, int *ids, int start, int phase, bool time, bool double_buffer = true) {
     auto *p = g.p;
     auto *expected = allocate<float>(g.n * 4096);
+    auto *output = allocate<BF>(g.n * 4096);
     auto *scores = allocate<float>(ATTN_TILE * 16 * WINDOW);
     auto *bad = allocate<int>(1);
     values<<<g.n * 16, 256>>>(p->result, 2 + phase);
@@ -61,17 +81,37 @@ void check(Gemm g, BF *kv, int *ids, int start, int phase, bool time, bool doubl
         fast_attend(g, kv, ids, double_buffer, packed, start);
         assert(!g.status && !cudaGetLastError());
     };
+    // The value history follows the largest probability tile and key history.
+    const int end = start + g.n;
+    auto *last_value = p->rows.intermediate + 128 * 16 * WINDOW + (CONTEXT + end - 1) * 256;
+    unsigned value[16], packed_value[16];
+    assert(!cudaMemset(last_value, 255, sizeof(packed_value)));
     run(false);
+    assert(!cudaMemcpy(packed_value, last_value, sizeof(packed_value), cudaMemcpyDeviceToHost));
+    for (unsigned word : packed_value)
+        assert(word == ~0u);
     assert(!cudaMemcpy(expected, p->rows.mixed, g.n * 4096 * sizeof(float), cudaMemcpyDeviceToDevice));
+    assert(!cudaMemcpy(output, p->input, g.n * 4096 * sizeof(BF), cudaMemcpyDeviceToDevice));
+    assert(!cudaMemset(p->input, 255, g.n * 4096 * sizeof(BF)));
     assert(!cudaMemcpy(scores, p->scores, sizeof(p->scores), cudaMemcpyDeviceToDevice));
     assert(!cudaMemset(p->rows.mixed, 255, sizeof(p->rows.mixed)));
     assert(!cudaMemset(p->scores, 255, sizeof(p->scores)));
     assert(!cudaMemset(p->rows.q, 255, 2 * sizeof(p->scores)));
     auto *query = p->result + CHUNK * 4096;
     assert(!cudaMemset(query, 255, g.n * 4096 * sizeof(BF)));
-    g.cold_pair = g.n == PAIR_ROWS;
+    const bool cold = g.n == CHUNK || g.cold_pair;
+    const bool pack_v = cold && double_buffer;
+    const bool pack_qk = cold && end >= 8192 && (double_buffer || end <= 65536);
+    if (!time) {
+        cudaGraph_t graph;
+        assert(!cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeThreadLocal));
+        run(true);
+        assert(!cudaStreamEndCapture(cudaStreamPerThread, &graph));
+        check_product(graph, pack_v ? g.n : 0);
+        assert(!cudaGraphDestroy(graph));
+    }
     run(true);
-    auto equal = [&](const float *a, const float *b, int n) {
+    auto equal = [&](const void *a, const void *b, int n) {
         assert(!cudaMemset(bad, 0, sizeof(int)));
         compare<<<1024, 256>>>(reinterpret_cast<const unsigned *>(a),
                                reinterpret_cast<const unsigned *>(b), bad, n);
@@ -80,16 +120,19 @@ void check(Gemm g, BF *kv, int *ids, int start, int phase, bool time, bool doubl
         return result == 0;
     };
     assert(equal(expected, p->rows.mixed, g.n * 4096));
-    const int end = start + g.n;
-    const bool enlarged = double_buffer && end >= 20480;
+    assert(equal(output, p->input, g.n * 4096 / 2));
+    const bool enlarged = pack_qk && double_buffer && end >= 20480;
     const float *last = enlarged ? p->rows.q + ATTN_TILE * 16 * WINDOW : p->scores;
     assert(equal(scores, last, ATTN_TILE * 16 * WINDOW));
     // Detect both a disabled dispatch and packing beyond the scratch limit.
     unsigned original[16], reordered[16];
     assert(!cudaMemcpy(original, p->result, sizeof(original), cudaMemcpyDeviceToHost));
     assert(!cudaMemcpy(reordered, query, sizeof(reordered), cudaMemcpyDeviceToHost));
+    assert(!cudaMemcpy(value, kv + (end - 1) * 512 + 256, sizeof(value), cudaMemcpyDeviceToHost));
+    assert(!cudaMemcpy(packed_value, last_value, sizeof(packed_value), cudaMemcpyDeviceToHost));
     for (int i = 0; i < 16; ++i) {
-        if (start + g.n <= 65536 || double_buffer)
+        assert(packed_value[i / 4 + 4 * (i % 4)] == (pack_v ? value[i] : ~0u));
+        if (pack_qk)
             assert(reordered[i / 4 + 4 * (i % 4)] == original[i]);
         else
             assert(reordered[i] == ~0u);
@@ -118,6 +161,7 @@ void check(Gemm g, BF *kv, int *ids, int start, int phase, bool time, bool doubl
     }
     assert(!cudaFree(bad));
     assert(!cudaFree(scores));
+    assert(!cudaFree(output));
     assert(!cudaFree(expected));
 }
 
@@ -175,16 +219,20 @@ int main() {
         for (int phase : {0, 1})
             check({nullptr, p, CHUNK}, kv, ids, start, phase, time);
     }
-    for (int start : {4096, 12288, 16384, 28672, 61440, 61441})
+    // At 6,144 keys only V is packed. A resumed pair packs neither projection.
+    Gemm pair{nullptr, p, PAIR_ROWS};
+    pair.cold_pair = true;
+    for (int start : {2048, 4096, 12288, 16384, 28672, 61440, 61441})
         for (int phase : {0, 1})
-            check({nullptr, p, PAIR_ROWS}, kv, ids, start, phase, false);
+            check(pair, kv, ids, start, phase, false);
+    check({nullptr, p, PAIR_ROWS}, kv, ids, 28672, 0, false);
     // Packed scores without double-buffered PV still use the 64-row scratch.
-    for (int n : {PAIR_ROWS, CHUNK})
-        check({nullptr, p, n}, kv, ids, 20480 - n, 1, false, false);
+    check(pair, kv, ids, 20480 - PAIR_ROWS, 1, false, false);
+    check({nullptr, p, CHUNK}, kv, ids, 20480 - CHUNK, 1, false, false);
     // Check the switch to W1 scratch, including an odd key count and fallback.
     check({nullptr, p, CHUNK}, kv, ids, 57345, 0, false);
     check({nullptr, p, CHUNK}, kv, ids, 57345, 0, false, false);
-    check({nullptr, p, PAIR_ROWS}, kv, ids, CONTEXT - PAIR_ROWS, 1, false);
+    check(pair, kv, ids, CONTEXT - PAIR_ROWS, 1, false);
     assert(!cudaFree(kv));
     assert(!cudaFree(ids));
     assert(!cudaFree(p));

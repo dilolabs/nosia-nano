@@ -49,24 +49,27 @@ __global__ void scores(float *s, int *ids, int n, int rows, int phase) {
 
 struct Test {
     int capacity;
-    BF *kv;
+    BF *kv, *packed;
     int *ids = allocate<int>(max_rows * WINDOW);
     float *s = allocate<float>(max_rows * 16 * WINDOW);
     BF *p = allocate<BF>(max_rows * 16 * WINDOW);
     float *out = allocate<float>(max_rows * 4096);
-    cudaGraphExec_t graphs[5]{};
+    cudaGraphExec_t graphs[6]{};
     int checked = 0;
 
-    explicit Test(int n) : capacity(n), kv(allocate<BF>(n * 512)) {}
+    Test(int n, bool bench)
+        : capacity(n), kv(allocate<BF>(n * 512)), packed(bench ? nullptr : allocate<BF>(n * 256)) {}
 
     void capture(int rows) {
-        for (int i = 0; i < 5; ++i) {
+        for (int i = 0; i < (packed ? 6 : 5); ++i) {
             if (graphs[i])
                 assert(!cudaGraphExecDestroy(graphs[i]));
             cudaGraph_t graph;
             assert(!cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeThreadLocal));
             if (!i)
                 sparse_pv<<<dim3(4, rows), 128>>>(p, kv, ids, out);
+            else if (i == 5)
+                prefill_pv::launch_packed(rows, p, packed, ids, out);
             else
                 prefill_pv::launch(warps[i], rows, p, kv, ids, out);
             assert(!cudaGetLastError());
@@ -86,7 +89,9 @@ struct Test {
         assert(!cudaGetLastError());
         int count = rows * 4096;
         std::vector<float> ref(count), actual(count);
-        for (int i = 0; i < 5; ++i) {
+        for (int i = 0; i < (packed ? 6 : 5); ++i) {
+            if (i == 5)
+                prefill_qk::pack<<<(n + 1) / 2, 256>>>(nullptr, kv + 256, nullptr, packed, 0, n);
             assert(!cudaMemset(out, 255 - i, max_rows * 4096 * sizeof(float)));
             assert(!cudaGraphLaunch(graphs[i], cudaStreamPerThread));
             assert(!cudaMemcpy(actual.data(), out, count * sizeof(float), cudaMemcpyDeviceToHost));
@@ -130,7 +135,10 @@ struct Test {
 
     ~Test() {
         for (auto graph : graphs)
-            assert(!cudaGraphExecDestroy(graph));
+            if (graph)
+                assert(!cudaGraphExecDestroy(graph));
+        if (packed)
+            assert(!cudaFree(packed));
         assert(!cudaFree(kv));
         assert(!cudaFree(p));
         assert(!cudaFree(ids));
@@ -144,7 +152,7 @@ int main(int argc, char **argv) {
     bool small = argc == 2 && !strcmp(argv[1], "--sync");
     bool bench = std::getenv("NANO_BENCH_PV");
     assert(argc == 1 || (small && !bench));
-    Test t(small ? 4096 : sizes[2]);
+    Test t(small ? 4096 : sizes[2], bench);
     for (int rows : {1, 7, 64}) {
         if (small && rows != 1)
             continue;

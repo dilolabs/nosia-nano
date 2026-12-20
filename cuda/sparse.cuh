@@ -74,14 +74,22 @@ inline void fast_attend(Gemm &g, const BF *kv, const int *selected, bool double_
     auto *keys = queries + CHUNK * 4096;
     constexpr int large = 128;
     constexpr int probability_rows = large * 16 * WINDOW;
+    BF *values = nullptr;
     if constexpr (CHUNK > PAIR_ROWS) {
-        static_assert(CHUNK == PAIR_ROWS || probability_rows + CONTEXT * 256 <=
+        // W1 scratch holds the largest probability tile, then independent
+        // key and value histories. The first sparse suffix also packs V.
+        static_assert(CHUNK == PAIR_ROWS || probability_rows + 2 * CONTEXT * 256 <=
                       std::extent_v<decltype(Rows<CHUNK>::intermediate)>);
+        static_assert((offsetof(Prompt, rows) + offsetof(Rows<CHUNK>, intermediate)) % 16 == 0);
         if (packed && end > prefill_qk::key_limit)
             keys = p->rows.intermediate + probability_rows;
+        if (cold && end <= CONTEXT)
+            values = p->rows.intermediate + probability_rows + CONTEXT * 256;
     }
     if (packed)
         prefill_qk::pack<<<(g.n * 16 + end + 1) / 2, 256>>>(query, kv, queries, keys, g.n, end);
+    if (values)
+        prefill_qk::pack<<<(end + 1) / 2, 256>>>(nullptr, kv + 256, nullptr, values, 0, end);
     // Wider tiles improve reuse for longer histories. The packed QK path
     // doesn't use the FP32 query buffer. W1 scratch is dead during attention.
     static_assert(large * 16 * WINDOW <= std::extent_v<decltype(Rows<CHUNK>::q)>);
@@ -113,7 +121,9 @@ inline void fast_attend(Gemm &g, const BF *kv, const int *selected, bool double_
         else
             causal_softmax<<<count * 16, 256>>>(scores, probabilities, WINDOW, WINDOW);
         auto *out = p->rows.mixed + i * 4096;
-        if (double_buffer)
+        if (values)
+            prefill_pv::launch_packed(count, probabilities, values, selected + i * WINDOW, out);
+        else if (double_buffer)
             prefill_pv::launch(4, count, probabilities, kv, selected + i * WINDOW, out);
         else
             sparse_pv<<<dim3(4, count), 128>>>(p->probabilities, kv, selected + i * WINDOW, out);
