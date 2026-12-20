@@ -1,6 +1,17 @@
 # Nosia Nano releases
 
 ## 9.0.0 — 270K and 512K candidate
+- Add `tests/cache_diag.py`, a live prefix cache reuse and miss diagnostic
+  over HTTP. It measures cold prefill, exact replay, an aligned continuation,
+  descending partial edits, fresh-salt and `prompt_logprobs=0` score misses,
+  active-source fork clone timing and the known 883-token short-continuation
+  gap; it checks `/metrics` counter deltas against every response usage and
+  prints a JSON report with cached, computed, first-token and total timings
+  plus cold-vs-warm speedup. Run it on an idle two-session server with
+  `NANO_BASE_URL`, `NANO_API_KEY_FILE` and
+  `python3 tests/cache_diag.py --prompt-tokens 8192 --output cache-diag.json`;
+  its `--self-test` is registered in `scripts/check-cpu.sh` and `check.sh`.
+
 - Add `tools/bench_streams.py` and the
   `tools/benchmarks/gb10-two-stream-2026-12-19/` live two-stream coding
   benchmark. On the 9.0.0 paged-context 1,048,576-position NVFP4 sparse-W2

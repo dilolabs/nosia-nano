@@ -839,6 +839,7 @@ python3 test_sessions.py                    # against a fresh server on port 187
 python3 tests/stream_tools.py               # tool calls, results and SSE parity
 python3 tests/temperature.py                # sampling, mixed requests and cache replay
 python3 tests/advanced.py                   # schemas, tools, logprobs, Responses and edits
+python3 tests/cache_diag.py --prompt-tokens 8192 --output cache-diag.json
 ```
 
 For Docker, build both images with `NANO_PROFILE=270k docker compose build`
@@ -856,6 +857,15 @@ described in [tools/README.md](tools/README.md); the measured GB10 records are
 in [the live NVFP4 service benchmark](tools/benchmarks/nvfp4-gb10-2026-12-19/README.md),
 [the GB10 decode benchmark](tools/benchmarks/gb10-decode-2026-12-19/README.md) and
 [the two-stream coding benchmark](tools/benchmarks/gb10-two-stream-2026-12-19/README.md).
+
+`python3 tests/cache_diag.py --prompt-tokens 8192 --output cache-diag.json`
+checks live prefix cache reuse and misses on an idle two-session server using
+`NANO_BASE_URL` and `NANO_API_KEY_FILE`. It reports cold prefill, exact replay
+with identical text and TTFT speedup, the aligned continuation, descending
+partial edits, fresh-salt and `prompt_logprobs=0` score misses, active-source
+fork clone timing and the known 883-token short-continuation gap, while
+checking `/metrics` counter deltas against every response usage. Run
+`python3 tests/cache_diag.py --self-test` offline in the CPU checks.
 
 For the optional 512K profile:
 

@@ -44,6 +44,7 @@ python3 tests/test_head_projection.py
 python3 tests/test_mixer_decode.py
 python3 tests/test_decode_heads.py
 python3 tests/prefix_bench.py --self-test
+python3 tests/cache_diag.py --self-test
 for test in test_block test_visual_rows test_q8 test_nvfp4 test_graph test_select test_long test_low test_shared_int4 test_head test_sampling \
   test_filter test_advanced test_cache test_pairs test_sparse_draft test_panel test_expert_decode \
   test_grouped test_windows test_decode_attention test_routing test_batched_bf16 test_pack_lanes \
