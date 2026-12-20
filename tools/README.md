@@ -42,15 +42,15 @@ server (`NANO_BASE_URL`, `NANO_API_KEY_FILE`, or `--base-url` and
   and metadata, `cpu-bench.json/md`, `load-1.json/md`, `decode-ab-1.json/md`,
   and the `cpu-opt.svg` and `full-model.svg` graphs rendered by
   `tools/plot_cpu.py`.
-- `benchmarks/nvfp4-gb10-2026-12-20/` is the live HTTP service benchmark on
-  the optimized Waves 1-3 binary (`2091edd`) at the same GB10 paged-context
-  1M, two-session, NVFP4 profile. Summary cells are median of run means:
-  best decode (sparse W2) 4,919.4 prefill / 114.22 decode tok/s / 7.002 s
-  TTFT; max prefill (sparse W2 off) 5,166.1 / 106.67 / 6.662 s. Versus the
-  December 19 record, best decode gains +1.42% prefill, +10.24% decode and
-  -1.33% TTFT; max prefill gains +4.37%, +10.56% and -4.13%. Raw CSV,
-  metadata, summary including TTFT, tables, SVG and PNG are retained at the
-  directory root.
+- `benchmarks/nvfp4-gb10-2026-12-20/` is the final live HTTP service
+  benchmark at commit `d67877b` on the running GB10 paged-context 1M,
+  two-session NVFP4 best-decode server (the server was not restarted or
+  stopped). Over 32 frontiers with 128 greedy tokens, fresh salts, zero
+  cached tokens, 2,512-token warmup and automatic MTP, the run measured
+  4,910.6 prefill tok/s, 114.29 decode tok/s and 7.012 s mean TTFT, with
+  per-frontier medians 4,934.7 prefill tok/s, 114.22 decode tok/s and
+  6.848 s TTFT. Raw `best-1.csv`, `best-1.meta.json`, `throughput.svg` and
+  `throughput.png` are retained at the directory root.
 - `benchmarks/nvfp4-gb10-2026-12-19/` is the live HTTP service benchmark
   on one DGX Spark GB10 at the 9.0.0 paged-context 1,048,576-position,
   two-session profile with NVFP4 cache. One fresh process per profile covered
@@ -61,14 +61,15 @@ server (`NANO_BASE_URL`, `NANO_API_KEY_FILE`, or `--base-url` and
   `NANO_GB10_SPARSE_W2`; the 1M NVFP4 cache is 3,472,883,712 bytes per
   session (3.478x smaller than E4M3). Raw CSV, metadata, summary, tables and
   the SVG/PNG graph are retained at the directory root.
-- `benchmarks/gb10-two-stream-2026-12-19/` records the live streaming coding
-  concurrency benchmark on the 9.0.0 paged-context 1M NVFP4 sparse-W2 server:
-  one stream measured 102.21 decode tok/s; two concurrent streams measured
-  71.65 tok/s each and 142.54 aggregate decode tok/s (1.39x aggregate
-  speedup, 140.71 aggregate end-to-end tok/s), with 512 greedy coding tokens
-  per stream across five groups per concurrency. The first-token median was
-  95.32 ms for one stream and 153.06 ms across two streams (range 95.44 to
-  209.77 ms). Raw CSV, summary JSON and SVG/PNG graphs are in that directory.
+- `benchmarks/gb10-two-stream-2026-12-20/` records the final live streaming
+  coding concurrency benchmark on the 9.0.0 paged-context 1M NVFP4 sparse-W2
+  server at commit `d67877b`: one stream measured 106.93 decode tok/s and
+  105.07 e2e tok/s; two concurrent streams measured 74.69 tok/s each and
+  148.48 aggregate decode tok/s (1.39x aggregate speedup, 146.75 aggregate
+  end-to-end tok/s), with 512 greedy coding tokens per stream across five
+  groups per concurrency. The first-token median was 93.83 ms for one stream
+  and 140.26 ms across two streams (range 93.61 to 187.85 ms). Raw CSV,
+  summary JSON and SVG/PNG graphs are in that directory.
 - `benchmarks/gb10-cuda-wave1-2026-12-20/` records the Wave 1 GB10 CUDA
   optimization A/B and `nsys` kernel diff (`f4bca25` vs `1bd0926`, paged 1M
   NVFP4, `best-settings.sh`): `fp4_tide` +6.68% (72.75 to 77.61 tok/s,
@@ -122,12 +123,13 @@ tool generates a deterministic tide-log corpus large enough for the requested
 frontiers. The script rejects a busy server, an unexpected cache mode, a
 cache hit, a token-count mismatch or a non-greedy finish. Its sidecar records
 server version, commit, settings, cache mode and corpus SHA-256 without
-credentials or local paths. For the live service record, the second profile
-restarts `serve` with `NANO_GB10_SPARSE_W2` unset and writes
-`prefill-1.csv`.
+credentials or local paths. For the final live service record, the running
+server stays up and only the active sparse-W2 profile is measured; render
+the single-sweep graph with `--single` (see below).
 
-To render a two-profile campaign, collect at least one CSV per prefix in one
-directory (`run/best-1.csv`, `run/prefill-1.csv`) and run:
+To render an optional two-profile campaign when separate profiles are
+allowed, collect at least one CSV per prefix in one directory
+(`run/best-1.csv`, `run/prefill-1.csv`) and run:
 
 ```sh
 python3 tools/plot_bench.py --data run \
@@ -218,8 +220,8 @@ export NANO_BASE_URL=http://127.0.0.1:8024/v1
 export NANO_API_KEY_FILE="$HOME/.config/nosia-nano/api-key"
 python3 tools/bench_streams.py --self-test
 python3 tools/bench_streams.py --tokens 512 --repeats 5 \
-  --output-dir tools/benchmarks/gb10-two-stream-2026-12-19 \
-  --label two-stream-coding
+  --output-dir tools/benchmarks/gb10-two-stream-2026-12-20 \
+  --label two-stream-coding-final
 ```
 
 It writes per-request `streams.csv`, `summary.json` and `streams.svg`

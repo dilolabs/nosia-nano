@@ -1,16 +1,14 @@
 # Nosia Nano releases
 
 ## 9.0.0 — 270K and 512K candidate
-- Record the December 20 GB10 live service benchmark on commit `2091edd`
-  (Waves 1-3 CUDA optimizations) at the paged 1M NVFP4 two-session profile:
-  best decode measured 4,919.4 prefill tok/s, 114.22 decode tok/s and 7.002 s
-  TTFT; max prefill (sparse W2 off) measured 5,166.1, 106.67 and 6.662 s.
-  Against the December 19 record this is +1.42% prefill, +10.24% decode and
-  -1.33% TTFT for best decode and +4.37%, +10.56% and -4.13% for max prefill.
-  Extend `tools/plot_bench.py` to include `first_token_sec` (TTFT) in
-  `summary.json`, `tables.md` and a third graph panel; add raw CSVs, metadata,
-  summary, tables, SVG and PNG under `tools/benchmarks/nvfp4-gb10-2026-12-20/`
-  and reference them from `BENCHMARK.md`, `README.md` and `tools/README.md`.
+- Record the December 20 final GB10 live HTTP service benchmark on commit
+  `d67877b` at the paged 1M NVFP4 two-session profile while the server stayed
+  running: best decode measured 4,910.6 prefill tok/s, 114.29 decode tok/s
+  and 7.012 s TTFT (per-frontier medians 4,934.7, 114.22 and 6.848 s) with
+  valid usage, zero cached tokens, full token/timing checks and Spark SM
+  clocks of 2,184 to 2,190 MHz. Add the fresh raw CSV, metadata, SVG and PNG
+  under `tools/benchmarks/nvfp4-gb10-2026-12-20/` and reference them from
+  `BENCHMARK.md`, `README.md` and `tools/README.md`.
 
 - Fix fast-block attention for resumed unaligned prefixes within and crossing
   `WINDOW` (2048 tokens). `Gemm::attend` in `cuda/prefill.cuh` now takes a
@@ -97,13 +95,14 @@
   its `--self-test` is registered in `scripts/check-cpu.sh` and `check.sh`.
 
 - Add `tools/bench_streams.py` and the
-  `tools/benchmarks/gb10-two-stream-2026-12-19/` live two-stream coding
-  benchmark. On the 9.0.0 paged-context 1,048,576-position NVFP4 sparse-W2
-  server, one stream measured 102.21 decode tok/s; two concurrent streams
-  measured 71.65 per stream and 142.54 aggregate decode tok/s (1.39x
-  aggregate speedup, 140.71 aggregate end-to-end tok/s), with a 153.06 ms
-  median first-token latency across two streams. Records include CSV, JSON,
-  SVG and PNG graphs.
+  `tools/benchmarks/gb10-two-stream-2026-12-20/` live two-stream coding
+  benchmark. On the live 9.0.0 paged-context 1,048,576-position NVFP4
+  sparse-W2 server at commit `d67877b`, one stream measured 106.93 decode
+  tok/s; two concurrent streams measured 74.69 per stream and 148.48
+  aggregate decode tok/s (1.39x aggregate speedup, 146.75 aggregate
+  end-to-end tok/s), with a 93.83 ms median first-token latency for one
+  stream and 140.26 ms across two streams. Records include CSV, JSON and
+  SVG/PNG graphs.
 
 - Add opt-in `NANO_PDL=1` graph edge rewrite with programmatic dependent
   launch registration for decode kernels; keep PDL off by default. The

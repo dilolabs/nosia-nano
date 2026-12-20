@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="1080" viewBox="0 0 1120 1080" role="img" aria-label="Nosia Nano GB10 concurrency benchmark">
+<rect width="1120" height="1080" fill="#ffffff"/>
+<text x="96" y="46" font-family="Arial, Helvetica, sans-serif" font-size="25" font-weight="700" fill="#1f2933">Nosia Nano GB10: 1 vs 2 concurrent coding streams</text>
+<text x="96" y="74" font-family="Arial, Helvetica, sans-serif" font-size="14" fill="#52606d">NVFP4 cache, sparse W2, paged 1,048,576 positions, 512 greedy coding tokens per stream</text>
+<text x="96" y="106" font-family="Arial, Helvetica, sans-serif" font-size="15" font-weight="700" fill="#1f2933">Decode throughput (tokens/s)</text>
+<line x1="96" y1="560.00" x2="1072" y2="560.00" stroke="#e2e8f0" stroke-width="1"/>
+<text x="84" y="565.00" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="12" fill="#52606d">0</text>
+<line x1="96" y1="449.50" x2="1072" y2="449.50" stroke="#e2e8f0" stroke-width="1"/>
+<text x="84" y="454.50" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="12" fill="#52606d">50</text>
+<line x1="96" y1="339.00" x2="1072" y2="339.00" stroke="#e2e8f0" stroke-width="1"/>
+<text x="84" y="344.00" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="12" fill="#52606d">100</text>
+<line x1="96" y1="228.50" x2="1072" y2="228.50" stroke="#e2e8f0" stroke-width="1"/>
+<text x="84" y="233.50" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="12" fill="#52606d">150</text>
+<line x1="96" y1="118.00" x2="1072" y2="118.00" stroke="#e2e8f0" stroke-width="1"/>
+<text x="84" y="123.00" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="12" fill="#52606d">200</text>
+<line x1="96" y1="560" x2="1072" y2="560" stroke="#334155" stroke-width="1.5"/>
+<line x1="96" y1="118" x2="96" y2="560" stroke="#334155" stroke-width="1.5"/>
+<text x="24" y="339.00" transform="rotate(-90 24 339.00)" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="13" fill="#1f2933">Decode tokens/s</text>
+<rect x="183.84" y="323.68" width="149.65" height="236.32" fill="#687789" rx="3"/>
+<text x="258.67" y="315.68" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="14" font-weight="700" fill="#1f2933">106.93</text>
+<text x="258.67" y="584" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="13" fill="#1f2933">1 stream</text>
+<text x="258.67" y="600" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="13" fill="#1f2933">per stream</text>
+<rect x="509.17" y="394.94" width="149.65" height="165.06" fill="#9aa5b1" rx="3"/>
+<text x="584.00" y="386.94" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="14" font-weight="700" fill="#1f2933">74.69</text>
+<text x="584.00" y="584" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="13" fill="#1f2933">2 streams</text>
+<text x="584.00" y="600" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="13" fill="#1f2933">each stream</text>
+<rect x="834.51" y="231.86" width="149.65" height="328.14" fill="#087f8c" rx="3"/>
+<text x="909.33" y="223.86" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="14" font-weight="700" fill="#1f2933">148.48</text>
+<text x="909.33" y="584" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="13" fill="#1f2933">2 streams</text>
+<text x="909.33" y="600" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="13" fill="#1f2933">aggregate</text>
+<text x="96" y="650" font-family="Arial, Helvetica, sans-serif" font-size="15" font-weight="700" fill="#1f2933">First-token latency (ms)</text>
+<line x1="96" y1="960.00" x2="1072" y2="960.00" stroke="#e2e8f0" stroke-width="1"/>
+<text x="84" y="965.00" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="12" fill="#52606d">0</text>
+<line x1="96" y1="900.80" x2="1072" y2="900.80" stroke="#e2e8f0" stroke-width="1"/>
+<text x="84" y="905.80" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="12" fill="#52606d">50</text>
+<line x1="96" y1="841.60" x2="1072" y2="841.60" stroke="#e2e8f0" stroke-width="1"/>
+<text x="84" y="846.60" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="12" fill="#52606d">100</text>
+<line x1="96" y1="782.40" x2="1072" y2="782.40" stroke="#e2e8f0" stroke-width="1"/>
+<text x="84" y="787.40" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="12" fill="#52606d">150</text>
+<line x1="96" y1="723.20" x2="1072" y2="723.20" stroke="#e2e8f0" stroke-width="1"/>
+<text x="84" y="728.20" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="12" fill="#52606d">200</text>
+<line x1="96" y1="664.00" x2="1072" y2="664.00" stroke="#e2e8f0" stroke-width="1"/>
+<text x="84" y="669.00" text-anchor="end" font-family="Arial, Helvetica, sans-serif" font-size="12" fill="#52606d">250</text>
+<line x1="96" y1="960" x2="1072" y2="960" stroke="#334155" stroke-width="1.5"/>
+<rect x="183.84" y="848.91" width="149.65" height="111.09" fill="#9aa5b1" rx="3"/>
+<text x="258.67" y="842.91" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="13" fill="#1f2933">93.8</text>
+<text x="258.67" y="980" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="12" fill="#1f2933">1 stream</text>
+<rect x="509.17" y="793.93" width="149.65" height="166.07" fill="#087f8c" rx="3"/>
+<text x="584.00" y="787.93" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="13" fill="#1f2933">140.3</text>
+<text x="584.00" y="980" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="12" fill="#1f2933">2 streams median</text>
+<rect x="834.51" y="737.59" width="149.65" height="222.41" fill="#0b7285" rx="3"/>
+<text x="909.33" y="731.59" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="13" fill="#1f2933">187.8</text>
+<text x="909.33" y="980" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="12" fill="#1f2933">2 streams slowest</text>
+<text x="96" y="1060" font-family="Arial, Helvetica, sans-serif" font-size="12" fill="#52606d">Engine Nosia Nano 9.0.0; commit d67877b0; checkpoint 9cd610c3f4de; 5 groups per concurrency; 1.39x aggregate decode speedup.</text>
+</svg>

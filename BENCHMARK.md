@@ -1,43 +1,41 @@
 # Nosia Nano — DGX Spark measurements
 
-## 9.0 NVFP4 live service benchmark after Waves 1-3 (December 20)
+## 9.0 NVFP4 live service benchmark (December 20, final)
 
-One fresh `nosia-nano` 9.0.0 HTTP `serve` process per profile on one DGX
-Spark GB10 measured `NANO_KV_CACHE=nvfp4` across 32 frontiers from 2,048 to
-65,536 tokens in 2,048-token steps. The two profiles are the best decode
-setting and the suggested max-prefill setting on NVFP4; the only switch
-difference is `NANO_GB10_SPARSE_W2`. Both used the paged-context build at
-1,048,576 positions, two sessions, automatic MTP policy, 128 greedy tokens
-per request, zero cached prompt tokens, 2,512 unrecorded warmup tokens per
-process and the built-in tide-log corpus on source commit
-`2091edd557856bd1e7144b9a664f2f8a4e2027f1` (Waves 1-3 CUDA optimizations)
-and engine binary SHA-256
-`f118cdd3d87ffe506d865c9f3a50d1d2af17f2a06b3d8b381a29a8211e0d620d`. TTFT is
-the server's `first_token_sec` scheduler timer, included in the summary,
-tables and three-panel graph.
+The final live HTTP measurement ran on one DGX Spark GB10 (`sm_121a`,
+compute capability 12.1, driver 580.196.07, CUDA 13.0, nvcc 13.0.88, Rust
+1.98.1) with Nosia Nano 9.0.0 at 1,048,576 positions, two sessions,
+`NANO_KV_CACHE=nvfp4`, the best-decode settings, automatic MTP policy and
+checkpoint `9cd610c3f4de49ebdaed5ca745acee74757713d6`. The running live server
+stayed up for the sweep; it was not restarted or stopped, and only the
+active sparse-W2 profile was measured. Source commit:
+`d67877b0a402e18b22ffba30cc6c91dc26fb38cf`; engine binary SHA-256:
+`de5a3ef7546e5b65a919bf3533d23963f37d12f934dae70a02c4fa6465de8c83`
+(24,438,352 bytes).
 
-![Nosia Nano GB10 service throughput on NVFP4 after Waves 1-3](tools/benchmarks/nvfp4-gb10-2026-12-20/throughput.png)
+The sweep covered 32 frontiers from 2,048 to 65,536 tokens in 2,048-token
+steps with 128 greedy tokens per request, fresh cache salt, zero cached
+prompt tokens, one unrecorded 2,512-token warmup, full usage/token/timing
+validation and the built-in tide-log corpus SHA-256
+`8c9b0c83863be52beee50dbcd3952b96975c72d23345eb685e1859acfabd004e`. TTFT is
+the server `first_token_sec` scheduler timer. The sweep recorded 3,671
+proposed and 2,861 accepted MTP tokens and Spark SM clocks of 2,184 to
+2,190 MHz.
+
+![Nosia Nano GB10 final live HTTP throughput on NVFP4](tools/benchmarks/nvfp4-gb10-2026-12-20/throughput.png)
 
 | Variant | Runs | Prefill tok/s | Decode tok/s | TTFT s |
 |---|---:|---:|---:|---:|
-| Best decode: NVFP4 + sparse W2 | 1 | 4,919.4 | 114.22 | 7.002 |
-| Max prefill: NVFP4 fast (sparse W2 off) | 1 | 5,166.1 | 106.67 | 6.662 |
+| Best decode: NVFP4 + sparse W2 | 1 | 4,910.6 | 114.29 | 7.012 |
 
-Summary cells are the median of run means over the 32 frontiers. Versus the
-December 19 NVFP4 record, best decode gains +1.42% prefill, +10.24% decode
-and -1.33% TTFT (4,850.5 to 4,919.4 prefill, 103.61 to 114.22 decode,
-7.096 to 7.002 s); max prefill gains +4.37% prefill, +10.56% decode and
--4.13% TTFT (4,949.6 to 5,166.1, 96.48 to 106.67, 6.949 to 6.662 s). At 64K
-tokens the values were 4,637.63 prefill, 102.84 decode and 14.132 s first
-token for best decode, versus 4,876.90, 96.45 and 13.438 s for max prefill.
-The measured conditions, per-frontier tables, raw CSVs, metadata, summary,
-SVG and PNG are in
-[the benchmark record](tools/benchmarks/nvfp4-gb10-2026-12-20/README.md).
-The graph was drawn with `tools/plot_bench.py` from the
-`tools/bench_sweep.py` CSV files; the checkpoint is
-`9cd610c3f4de49ebdaed5ca745acee74757713d6`, SM clocks were 2,184-2,190 MHz,
-and both profiles recorded the same 3,671 proposed and 2,861 accepted MTP
-tokens.
+Summary cells are the mean over the 32 frontiers for the single run;
+per-frontier medians are 4,934.7 prefill tok/s, 114.22 decode tok/s and
+6.848 s TTFT. At 2K, 8K, 16K, 32K and 64K tokens prefill was 5,203.61,
+5,023.27, 5,043.83, 4,938.83 and 4,631.58 tok/s, decode was 132.43, 116.36,
+115.48, 109.80 and 102.38 tok/s, and first token took 0.394, 1.631, 3.248,
+6.635 and 14.150 s. The measured conditions, raw CSV, metadata, SVG and PNG
+are in [the benchmark record](tools/benchmarks/nvfp4-gb10-2026-12-20/README.md).
+The graph was rendered from the fresh CSV with `tools/plot_bench.py --single`.
 
 ## 9.0 NVFP4 live service benchmark (December 19 baseline)
 
@@ -76,31 +74,34 @@ accepted MTP tokens. The 1,048,576-position NVFP4 cache reservation is
 3,472,883,712 bytes per session versus 12,079,595,520 for E4M3; `NANO_KV_CACHE`
 remains opt-in with E4M3 as the source default.
 
-## 9.0 Two-stream coding concurrency
+## 9.0 Two-stream coding concurrency (December 20, final)
 
 One idle Nosia Nano 9.0.0 paged-context server at 1,048,576 positions, two
 sessions, NVFP4 cache and `NANO_GB10_SPARSE_W2=1` was driven by one and two
 simultaneous streaming chat requests with the same coding prompt, fresh cache
 salt, greedy decoding, `ignore_eos`, fixed 512 completion tokens per stream
-and five measured groups per concurrency after one warmup. Both streams
-occupied both server sessions at once; every group returned the same output
-digest and passed usage, zero-cached-token and server-counter validation.
+and five measured groups per concurrency after one warmup. The live server
+was not restarted or stopped for the measurement. Both streams occupied both
+server sessions at once; every group returned the same output digest and
+passed usage, zero-cached-token and server-counter validation.
 
-![Nosia Nano GB10 one and two concurrent coding streams](tools/benchmarks/gb10-two-stream-2026-12-19/streams.png)
+![Nosia Nano GB10 one and two concurrent coding streams](tools/benchmarks/gb10-two-stream-2026-12-20/streams.png)
 
 | Streams | Per-stream decode tok/s | Aggregate decode tok/s | Aggregate e2e tok/s | Median first token ms | First token range ms |
 |---:|---:|---:|---:|---:|---:|
-| 1 | 102.21 | 102.21 | 100.43 | 95.32 | 94.92-110.46 |
-| 2 | 71.65 | 142.54 | 140.71 | 153.06 | 95.44-209.77 |
+| 1 | 106.93 | 106.93 | 105.07 | 93.83 | 93.41-94.17 |
+| 2 | 74.69 | 148.48 | 146.75 | 140.26 | 93.61-187.85 |
 
-Two concurrent streams reach 142.54 aggregate decode tok/s and 140.71
-end-to-end tok/s, a 1.39x aggregate decode speedup (+39.46%) over one
-stream; each stream runs at 71.65 tok/s, 70.1% of the single-stream rate.
-Per-request CSV, summary JSON, SVG and PNG are in
-[the two-stream benchmark record](tools/benchmarks/gb10-two-stream-2026-12-19/README.md).
-The run is single-client with one fixed coding prompt and 512 tokens per
-stream; it records no power or clock telemetry and does not qualify a third
-stream.
+Two concurrent streams reach 148.48 aggregate decode tok/s and 146.75
+end-to-end tok/s, a 1.39x aggregate decode speedup over one stream; each
+stream runs at 74.69 tok/s, 69.8% of the single-stream rate. Per-request CSV,
+summary JSON, SVG and PNG are in
+[the two-stream benchmark record](tools/benchmarks/gb10-two-stream-2026-12-20/README.md).
+The run used source commit `d67877b0a402e18b22ffba30cc6c91dc26fb38cf` and
+engine binary SHA-256
+`de5a3ef7546e5b65a919bf3533d23963f37d12f934dae70a02c4fa6465de8c83`. The run
+is single-client with one fixed coding prompt and 512 tokens per stream; it
+records no power or clock telemetry and does not qualify a third stream.
 
 ## 9.0 GB10 decode optimizations
 

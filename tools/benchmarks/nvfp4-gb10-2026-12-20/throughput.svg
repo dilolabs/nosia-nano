@@ -1,121 +1,50 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="1000" viewBox="0 0 1120 1000">
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="540" viewBox="0 0 960 540">
 <style>
 text { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; }
-.title { font-size: 22px; font-weight: 700; fill: #1f2933; }
-.subtitle { font-size: 13px; fill: #64748b; }
-.heading { font-size: 14px; font-weight: 700; fill: #1f2933; }
-.axis-label { font-size: 12px; font-weight: 600; fill: #334155; }
+.title { font-size: 24px; font-weight: 700; fill: #1f2933; }
+.axis-label { font-size: 13px; font-weight: 600; fill: #334155; }
 .tick { font-size: 11px; fill: #64748b; }
 .legend { font-size: 12px; font-weight: 600; fill: #1f2933; }
-.footer { font-size: 10px; fill: #64748b; }
 </style>
-<rect width="1120" height="1000" fill="#ffffff"/>
-<text class="title" x="560.0" y="36" text-anchor="middle">Nosia Nano GB10 service throughput on NVFP4 after Waves 1-3</text>
-<text class="subtitle" x="560.0" y="64" text-anchor="middle">Live HTTP serve: best decode (sparse W2) and max prefill (sparse W2 off) on the same engine, binary and checkpoint</text>
-<text class="heading" x="92" y="104" text-anchor="start">Full prompt prefill</text>
-<line x1="92" y1="326.00" x2="1080" y2="326.00" stroke="#e2e8f0" stroke-width="1"/>
-<text class="tick" x="82" y="330.00" text-anchor="end">0</text>
-<line x1="92" y1="284.00" x2="1080" y2="284.00" stroke="#e2e8f0" stroke-width="1"/>
-<text class="tick" x="82" y="288.00" text-anchor="end">2k</text>
-<line x1="92" y1="242.00" x2="1080" y2="242.00" stroke="#e2e8f0" stroke-width="1"/>
-<text class="tick" x="82" y="246.00" text-anchor="end">4k</text>
-<line x1="92" y1="200.00" x2="1080" y2="200.00" stroke="#e2e8f0" stroke-width="1"/>
-<text class="tick" x="82" y="204.00" text-anchor="end">6k</text>
-<line x1="92" y1="158.00" x2="1080" y2="158.00" stroke="#e2e8f0" stroke-width="1"/>
-<text class="tick" x="82" y="162.00" text-anchor="end">8k</text>
-<line x1="92" y1="116.00" x2="1080" y2="116.00" stroke="#e2e8f0" stroke-width="1"/>
-<text class="tick" x="82" y="120.00" text-anchor="end">10k</text>
-<line x1="92.00" y1="116" x2="92.00" y2="326" stroke="#e2e8f0" stroke-width="1"/>
-<line x1="187.61" y1="116" x2="187.61" y2="326" stroke="#e2e8f0" stroke-width="1"/>
-<line x1="315.10" y1="116" x2="315.10" y2="326" stroke="#e2e8f0" stroke-width="1"/>
-<line x1="442.58" y1="116" x2="442.58" y2="326" stroke="#e2e8f0" stroke-width="1"/>
-<line x1="570.06" y1="116" x2="570.06" y2="326" stroke="#e2e8f0" stroke-width="1"/>
-<line x1="697.55" y1="116" x2="697.55" y2="326" stroke="#e2e8f0" stroke-width="1"/>
-<line x1="825.03" y1="116" x2="825.03" y2="326" stroke="#e2e8f0" stroke-width="1"/>
-<line x1="952.52" y1="116" x2="952.52" y2="326" stroke="#e2e8f0" stroke-width="1"/>
-<line x1="1080.00" y1="116" x2="1080.00" y2="326" stroke="#e2e8f0" stroke-width="1"/>
-<line x1="92" y1="116" x2="92" y2="326" stroke="#334155" stroke-width="1.3"/>
-<line x1="92" y1="326" x2="1080" y2="326" stroke="#334155" stroke-width="1.3"/>
-<text class="axis-label" x="24" y="221.0" text-anchor="middle" transform="rotate(-90 24 221.0)">Tokens / second</text>
-<polyline fill="none" stroke="#687789" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" points="92.00,214.89 123.87,220.52 155.74,217.41 187.61,219.73 219.48,218.27 251.35,220.09 283.23,219.10 315.10,219.72 346.97,219.18 378.84,220.45 410.71,220.00 442.58,220.64 474.45,220.88 506.32,221.72 538.19,221.17 570.06,222.14 601.94,222.47 633.81,223.23 665.68,222.81 697.55,223.73 729.42,224.19 761.29,224.80 793.16,225.14 825.03,225.94 856.90,225.75 888.77,226.45 920.65,226.73 952.52,227.19 984.39,227.42 1016.26,227.85 1048.13,227.95 1080.00,228.61"/>
-<polyline fill="none" stroke="#087f8c" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" points="92.00,215.42 123.87,214.50 155.74,211.10 187.61,214.57 219.48,212.58 251.35,214.79 283.23,212.84 315.10,214.61 346.97,213.57 378.84,215.04 410.71,214.04 442.58,215.33 474.45,214.81 506.32,216.13 538.19,215.68 570.06,216.80 601.94,216.85 633.81,217.59 665.68,217.72 697.55,218.70 729.42,218.84 761.29,219.71 793.16,219.98 825.03,220.74 856.90,220.89 888.77,221.37 920.65,221.57 952.52,222.24 984.39,222.57 1016.26,223.11 1048.13,223.13 1080.00,223.59"/>
-<rect x="750" y="124" width="310" height="52" rx="5" fill="#ffffff" fill-opacity="0.92" stroke="#cbd5e1"/>
-<line x1="760" y1="130" x2="778" y2="130" stroke="#687789" stroke-width="3"/>
-<text class="legend" x="786" y="134">Best decode: NVFP4 + sparse W2 - 4,919.4 tok/s</text>
-<line x1="760" y1="152" x2="778" y2="152" stroke="#087f8c" stroke-width="3"/>
-<text class="legend" x="786" y="156">Max prefill: NVFP4 fast (sparse W2 off) - 5,166.1 tok/s</text>
-<text class="heading" x="92" y="366" text-anchor="start">Decode (automatic MTP)</text>
-<line x1="92" y1="588.00" x2="1080" y2="588.00" stroke="#e2e8f0" stroke-width="1"/>
-<text class="tick" x="82" y="592.00" text-anchor="end">0</text>
-<line x1="92" y1="535.50" x2="1080" y2="535.50" stroke="#e2e8f0" stroke-width="1"/>
-<text class="tick" x="82" y="539.50" text-anchor="end">50</text>
-<line x1="92" y1="483.00" x2="1080" y2="483.00" stroke="#e2e8f0" stroke-width="1"/>
-<text class="tick" x="82" y="487.00" text-anchor="end">100</text>
-<line x1="92" y1="430.50" x2="1080" y2="430.50" stroke="#e2e8f0" stroke-width="1"/>
-<text class="tick" x="82" y="434.50" text-anchor="end">150</text>
-<line x1="92" y1="378.00" x2="1080" y2="378.00" stroke="#e2e8f0" stroke-width="1"/>
-<text class="tick" x="82" y="382.00" text-anchor="end">200</text>
-<line x1="92.00" y1="378" x2="92.00" y2="588" stroke="#e2e8f0" stroke-width="1"/>
-<line x1="187.61" y1="378" x2="187.61" y2="588" stroke="#e2e8f0" stroke-width="1"/>
-<line x1="315.10" y1="378" x2="315.10" y2="588" stroke="#e2e8f0" stroke-width="1"/>
-<line x1="442.58" y1="378" x2="442.58" y2="588" stroke="#e2e8f0" stroke-width="1"/>
-<line x1="570.06" y1="378" x2="570.06" y2="588" stroke="#e2e8f0" stroke-width="1"/>
-<line x1="697.55" y1="378" x2="697.55" y2="588" stroke="#e2e8f0" stroke-width="1"/>
-<line x1="825.03" y1="378" x2="825.03" y2="588" stroke="#e2e8f0" stroke-width="1"/>
-<line x1="952.52" y1="378" x2="952.52" y2="588" stroke="#e2e8f0" stroke-width="1"/>
-<line x1="1080.00" y1="378" x2="1080.00" y2="588" stroke="#e2e8f0" stroke-width="1"/>
-<line x1="92" y1="378" x2="92" y2="588" stroke="#334155" stroke-width="1.3"/>
-<line x1="92" y1="588" x2="1080" y2="588" stroke="#334155" stroke-width="1.3"/>
-<text class="axis-label" x="24" y="483.0" text-anchor="middle" transform="rotate(-90 24 483.0)">Tokens / second</text>
-<polyline fill="none" stroke="#687789" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" points="92.00,449.61 123.87,461.37 155.74,458.89 187.61,465.70 219.48,450.96 251.35,457.48 283.23,462.39 315.10,468.90 346.97,458.28 378.84,455.53 410.71,467.62 442.58,466.81 474.45,465.39 506.32,470.58 538.19,472.95 570.06,472.30 601.94,465.57 633.81,478.02 665.68,473.47 697.55,472.71 729.42,468.61 761.29,466.15 793.16,469.67 825.03,471.39 856.90,470.17 888.77,467.85 920.65,470.48 952.52,476.64 984.39,481.94 1016.26,480.76 1048.13,480.13 1080.00,480.01"/>
-<polyline fill="none" stroke="#087f8c" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" points="92.00,461.54 123.87,470.14 155.74,467.08 187.61,474.81 219.48,461.59 251.35,466.77 283.23,469.96 315.10,475.01 346.97,468.73 378.84,464.18 410.71,475.35 442.58,474.17 474.45,474.62 506.32,477.98 538.19,480.18 570.06,480.10 601.94,472.70 633.81,484.50 665.68,480.71 697.55,479.87 729.42,475.73 761.29,473.80 793.16,477.22 825.03,478.58 856.90,478.43 888.77,475.06 920.65,477.61 952.52,484.64 984.39,489.62 1016.26,487.52 1048.13,486.95 1080.00,486.73"/>
-<rect x="750" y="386" width="310" height="52" rx="5" fill="#ffffff" fill-opacity="0.92" stroke="#cbd5e1"/>
-<line x1="760" y1="392" x2="778" y2="392" stroke="#687789" stroke-width="3"/>
-<text class="legend" x="786" y="396">Best decode: NVFP4 + sparse W2 - 114.2 tok/s</text>
-<line x1="760" y1="414" x2="778" y2="414" stroke="#087f8c" stroke-width="3"/>
-<text class="legend" x="786" y="418">Max prefill: NVFP4 fast (sparse W2 off) - 106.7 tok/s</text>
-<text class="heading" x="92" y="622" text-anchor="start">Time to first token (TTFT)</text>
-<line x1="92" y1="844.00" x2="1080" y2="844.00" stroke="#e2e8f0" stroke-width="1"/>
-<text class="tick" x="82" y="848.00" text-anchor="end">0</text>
-<line x1="92" y1="791.50" x2="1080" y2="791.50" stroke="#e2e8f0" stroke-width="1"/>
-<text class="tick" x="82" y="795.50" text-anchor="end">5</text>
-<line x1="92" y1="739.00" x2="1080" y2="739.00" stroke="#e2e8f0" stroke-width="1"/>
-<text class="tick" x="82" y="743.00" text-anchor="end">10</text>
-<line x1="92" y1="686.50" x2="1080" y2="686.50" stroke="#e2e8f0" stroke-width="1"/>
-<text class="tick" x="82" y="690.50" text-anchor="end">15</text>
-<line x1="92" y1="634.00" x2="1080" y2="634.00" stroke="#e2e8f0" stroke-width="1"/>
-<text class="tick" x="82" y="638.00" text-anchor="end">20</text>
-<line x1="92.00" y1="634" x2="92.00" y2="844" stroke="#e2e8f0" stroke-width="1"/>
-<text class="tick" x="92.00" y="864" text-anchor="middle">2</text>
-<line x1="187.61" y1="634" x2="187.61" y2="844" stroke="#e2e8f0" stroke-width="1"/>
-<text class="tick" x="187.61" y="864" text-anchor="middle">8</text>
-<line x1="315.10" y1="634" x2="315.10" y2="844" stroke="#e2e8f0" stroke-width="1"/>
-<text class="tick" x="315.10" y="864" text-anchor="middle">16</text>
-<line x1="442.58" y1="634" x2="442.58" y2="844" stroke="#e2e8f0" stroke-width="1"/>
-<text class="tick" x="442.58" y="864" text-anchor="middle">24</text>
-<line x1="570.06" y1="634" x2="570.06" y2="844" stroke="#e2e8f0" stroke-width="1"/>
-<text class="tick" x="570.06" y="864" text-anchor="middle">32</text>
-<line x1="697.55" y1="634" x2="697.55" y2="844" stroke="#e2e8f0" stroke-width="1"/>
-<text class="tick" x="697.55" y="864" text-anchor="middle">40</text>
-<line x1="825.03" y1="634" x2="825.03" y2="844" stroke="#e2e8f0" stroke-width="1"/>
-<text class="tick" x="825.03" y="864" text-anchor="middle">48</text>
-<line x1="952.52" y1="634" x2="952.52" y2="844" stroke="#e2e8f0" stroke-width="1"/>
-<text class="tick" x="952.52" y="864" text-anchor="middle">56</text>
-<line x1="1080.00" y1="634" x2="1080.00" y2="844" stroke="#e2e8f0" stroke-width="1"/>
-<text class="tick" x="1080.00" y="864" text-anchor="middle">64</text>
-<line x1="92" y1="634" x2="92" y2="844" stroke="#334155" stroke-width="1.3"/>
-<line x1="92" y1="844" x2="1080" y2="844" stroke="#334155" stroke-width="1.3"/>
-<text class="axis-label" x="24" y="739.0" text-anchor="middle" transform="rotate(-90 24 739.0)">Seconds</text>
-<polyline fill="none" stroke="#687789" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" points="92.00,839.93 123.87,835.44 155.74,831.52 187.61,827.00 219.48,823.04 251.35,818.42 283.23,814.43 315.10,810.01 346.97,805.95 378.84,801.22 410.71,797.13 442.58,792.56 474.45,788.15 506.32,783.37 538.19,779.38 570.06,774.43 601.94,769.85 633.81,764.91 665.68,760.85 697.55,755.69 729.42,750.85 761.29,745.83 793.16,741.02 825.03,735.69 856.90,731.39 888.77,726.06 920.65,721.17 952.52,716.03 984.39,711.15 1016.26,705.97 1048.13,701.22 1080.00,695.62"/>
-<polyline fill="none" stroke="#087f8c" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" points="92.00,839.92 123.87,835.90 155.74,832.21 187.61,827.79 219.48,824.09 251.35,819.64 283.23,816.06 315.10,811.57 346.97,807.85 378.84,803.30 410.71,799.63 442.58,795.03 474.45,791.20 506.32,786.46 538.19,782.60 570.06,777.83 601.94,773.67 633.81,769.02 665.68,764.76 697.55,759.83 729.42,755.50 761.29,750.53 793.16,746.03 825.03,741.04 856.90,736.59 888.77,731.78 920.65,727.25 952.52,722.14 984.39,717.38 1016.26,712.33 1048.13,707.91 1080.00,702.90"/>
-<rect x="750" y="766" width="310" height="52" rx="5" fill="#ffffff" fill-opacity="0.92" stroke="#cbd5e1"/>
-<line x1="760" y1="772" x2="778" y2="772" stroke="#687789" stroke-width="3"/>
-<text class="legend" x="786" y="776">Best decode: NVFP4 + sparse W2 - 7.0 s</text>
-<line x1="760" y1="794" x2="778" y2="794" stroke="#087f8c" stroke-width="3"/>
-<text class="legend" x="786" y="798">Max prefill: NVFP4 fast (sparse W2 off) - 6.7 s</text>
-<text class="axis-label" x="560.0" y="884" text-anchor="middle">Context frontier (K = 1,024)</text>
-<text class="footer" x="560.0" y="922" text-anchor="middle">One fresh serve process per profile on one DGX Spark GB10; both use NANO_KV_CACHE=nvfp4, two sessions, 1,048,576 positions.</text>
-<text class="footer" x="560.0" y="940" text-anchor="middle">Curves: per-frontier medians; bands: min-max of repeats; legend: median of run means.</text>
-<text class="footer" x="560.0" y="958" text-anchor="middle">Only NANO_GB10_SPARSE_W2 changes between profiles; TTFT is measured in seconds.</text>
+<rect width="960" height="540" fill="#ffffff"/>
+<text class="title" x="480.0" y="34" text-anchor="middle">Nosia Nano GB10 final live HTTP throughput on NVFP4</text>
+<line x1="82" y1="468.00" x2="878" y2="468.00" stroke="#e2e8f0" stroke-width="1"/>
+<text class="tick" x="72" y="472.00" text-anchor="end">0</text>
+<line x1="82" y1="387.60" x2="878" y2="387.60" stroke="#e2e8f0" stroke-width="1"/>
+<text class="tick" x="72" y="391.60" text-anchor="end">2k</text>
+<line x1="82" y1="307.20" x2="878" y2="307.20" stroke="#e2e8f0" stroke-width="1"/>
+<text class="tick" x="72" y="311.20" text-anchor="end">4k</text>
+<line x1="82" y1="226.80" x2="878" y2="226.80" stroke="#e2e8f0" stroke-width="1"/>
+<text class="tick" x="72" y="230.80" text-anchor="end">6k</text>
+<line x1="82" y1="146.40" x2="878" y2="146.40" stroke="#e2e8f0" stroke-width="1"/>
+<text class="tick" x="72" y="150.40" text-anchor="end">8k</text>
+<line x1="82" y1="66.00" x2="878" y2="66.00" stroke="#e2e8f0" stroke-width="1"/>
+<text class="tick" x="72" y="70.00" text-anchor="end">10k</text>
+<text class="tick" x="888" y="472.00" text-anchor="start">0</text>
+<text class="tick" x="888" y="371.50" text-anchor="start">50</text>
+<text class="tick" x="888" y="271.00" text-anchor="start">100</text>
+<text class="tick" x="888" y="170.50" text-anchor="start">150</text>
+<text class="tick" x="888" y="70.00" text-anchor="start">200</text>
+<line x1="82.00" y1="66" x2="82.00" y2="468" stroke="#e2e8f0" stroke-width="1"/>
+<text class="tick" x="82.00" y="490" text-anchor="middle">0</text>
+<line x1="324.92" y1="66" x2="324.92" y2="468" stroke="#e2e8f0" stroke-width="1"/>
+<text class="tick" x="324.92" y="490" text-anchor="middle">20k</text>
+<line x1="567.84" y1="66" x2="567.84" y2="468" stroke="#e2e8f0" stroke-width="1"/>
+<text class="tick" x="567.84" y="490" text-anchor="middle">40k</text>
+<line x1="810.76" y1="66" x2="810.76" y2="468" stroke="#e2e8f0" stroke-width="1"/>
+<text class="tick" x="810.76" y="490" text-anchor="middle">60k</text>
+<line x1="82" y1="66" x2="82" y2="468" stroke="#334155" stroke-width="1.3"/>
+<line x1="878" y1="66" x2="878" y2="468" stroke="#334155" stroke-width="1.3"/>
+<line x1="82" y1="468" x2="878" y2="468" stroke="#334155" stroke-width="1.3"/>
+<text class="axis-label" x="480.0" y="520" text-anchor="middle">ctx size</text>
+<text class="axis-label" x="22" y="267.0" text-anchor="middle" transform="rotate(-90 22 267.0)">prefill t/s</text>
+<text class="axis-label" x="938" y="267.0" text-anchor="middle" transform="rotate(90 938 267.0)">generation t/s</text>
+<polyline fill="none" stroke="#2563eb" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" points="106.88,258.82 131.75,266.00 156.62,261.11 181.50,266.06 206.38,261.51 231.25,266.27 256.12,262.34 281.00,265.24 305.88,263.52 330.75,265.39 355.62,264.88 380.50,267.04 405.38,266.15 430.25,268.05 455.12,268.04 480.00,269.46 504.88,269.79 529.75,271.06 554.62,271.54 579.50,273.13 604.38,273.46 629.25,274.74 654.12,274.87 679.00,276.37 703.88,276.31 728.75,278.00 753.62,277.86 778.50,279.32 803.38,279.44 828.25,280.48 853.12,280.89 878.00,281.81"/>
+<polyline fill="none" stroke="#dc2626" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" points="106.88,201.82 131.75,225.36 156.62,218.34 181.50,234.11 206.38,207.04 231.25,218.08 256.12,224.47 281.00,235.89 305.88,220.63 330.75,213.72 355.62,237.84 380.50,236.71 405.38,234.28 430.25,242.93 455.12,248.08 480.00,247.30 504.88,233.03 529.75,257.26 554.62,249.30 579.50,246.63 604.38,239.01 629.25,235.83 654.12,242.49 679.00,243.92 703.88,243.17 728.75,236.77 753.62,244.05 778.50,255.49 803.38,265.69 828.25,262.40 853.12,261.02 878.00,262.21"/>
+<rect x="694" y="66" width="176" height="62" rx="6" fill="#ffffff" stroke="#cbd5e1"/>
+<rect x="708" y="78" width="12" height="12" fill="#2563eb"/>
+<text class="legend" x="730" y="89">prefill</text>
+<rect x="708" y="104" width="12" height="12" fill="#dc2626"/>
+<text class="legend" x="730" y="115">generation</text>
 </svg>
