@@ -1057,6 +1057,13 @@ crossed 200 tokens/s in all three eight-client rounds. The median was
 179.662 tokens/s for visible text after warm-up. Single-stream decode
 reached 95.981 tokens/s, cold 32K reached 5,850.007 and Quality stayed at 10/12.
 
+The [cold prefill changes in `2cc50bf`](BENCHMARK.md#cold-prefill-qualification-2cc50bf)
+raised standard 32K throughput to **5,901.726 tokens/s** (+0.88%) and
+improved 128K and 256K by 5.30% and 5.49%. Decode reached 96.332 tokens/s,
+eight clients reached 205.987 tokens/s during reasoning, and Quality
+remained at 10/12. The 32K median of 5.552 s needs to fall by another
+1.183 s to exceed 7,500 tokens/s.
+
 `decode-attention` enables `NANO_GB10_DECODE_ATTENTION=1` alone.
 `throughput-attention` and `throughput-attention-sparse` add it to the
 corresponding joined configurations. The [attention graph trials](tests/decode_heads.md)
