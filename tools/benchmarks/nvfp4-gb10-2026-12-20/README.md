@@ -61,7 +61,7 @@ Machine-readable rows and metadata are in [best-1.csv](best-1.csv) and
 
 ## Settings
 
-`source tools/benchmarks/gb10-decode-2026-12-19/best-settings.sh`
+`source tools/benchmarks/nvfp4-gb10-2026-12-20/best-settings.sh`
 selects `NANO_KV_CACHE=nvfp4`, native experts, GB10 projections, kernels,
 shared INT4, pipeline, fusion, decode attention, fused prefill and
 `NANO_GB10_SPARSE_W2=1`, with paired rows, expert reuse and `NANO_PDL` off.
@@ -93,6 +93,7 @@ python3 tools/plot_bench.py --single tools/benchmarks/nvfp4-gb10-2026-12-20/best
 ## Artifact hashes
 
 ```text
+01584b49968590381c5daed11d2c3a4545c7d584c89d2de341cf7eb92a16af52  best-settings.sh
 4688c405b5d1113ea4a890b80180642979db203c7f5448e95925bc36138e268f  best-1.csv
 4f2313fa285fdef64abdd4ba30e72ac01c8e046d694e51f677dd1cc15775b749  best-1.meta.json
 03c51a123cb4529a038b978c873447ae694a240a2cde8fdf8c7a96e8660c342c  throughput.svg

@@ -88,10 +88,10 @@ server (`NANO_BASE_URL`, `NANO_API_KEY_FILE`, or `--base-url` and
   be plotted with `tools/plot_decode.py`.
 
 Recommended Spark decode settings are exported by
-`benchmarks/gb10-decode-2026-12-19/best-settings.sh`:
+`benchmarks/nvfp4-gb10-2026-12-20/best-settings.sh`:
 
 ```sh
-source tools/benchmarks/gb10-decode-2026-12-19/best-settings.sh
+source tools/benchmarks/nvfp4-gb10-2026-12-20/best-settings.sh
 # Max-prefill suggestion on NVFP4 (lower decode, lower first-token latency):
 unset NANO_GB10_SPARSE_W2
 ```
@@ -239,7 +239,7 @@ python3 tools/cuda_diag.py --self-test
 bash tools/check-cuda-tests.sh                  # all 11 sm_121a CUDA tests
 bash tools/check-cuda-tests.sh test_fusion      # single test
 
-source tools/benchmarks/gb10-decode-2026-12-19/best-settings.sh
+source tools/benchmarks/nvfp4-gb10-2026-12-20/best-settings.sh
 python3 tools/cuda_diag.py profile --engine target/release/nosia-nano \
   --model "$MODEL_DIR" --output /tmp/nsys-opt/fp4_tide
 python3 tools/cuda_diag.py summary /tmp/nsys-opt/fp4_tide.sqlite
