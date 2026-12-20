@@ -2,28 +2,108 @@
 
 ## SparkModelBench v2 with vision (2026-12-20)
 
-The latest standard qualification is **`2cc50bffbf0e`**. All seven standard runs used a
+The latest standard qualification is **`2dda38ef25fd`**. All eight standard runs used a
 single GB10, 270,336 positions × 8 sessions, FP4 + MTP, six snapshots,
-`throughput-attention-sparse` and low reasoning effort. The last three enabled
+`throughput-attention-sparse` and low reasoning effort. The last four enabled
 `NANO_GROUP_PREFILL=1` and `NANO_WIDE_MTP=1`, with `NANO_SPLIT_MTP=0`.
 The historical V9 run predates vision. Each column represents one complete
 seven-lane run.
 
-| Metric | V9 `6ec0d56` | `bcebbd2` | `384980d` | `36631e0` | `30c3c4c` | `af1e4e0` | `2cc50bf` | Target |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| Decode, geometric mean (tokens/s) | 96.506 | 96.147 | 96.834 | 96.471 | 95.709 | 95.981 | 96.332 | ≥100 |
-| Cold 32K prefill (tokens/s) | 5,202.028 | 5,459.499 | 5,737.733 | 5,842.544 | 5,840.681 | 5,850.007 | **5,901.726** | >7,500 |
-| Eight clients, aggregate (tokens/s) | 186.076 | 186.426 | 186.736 | 186.391 | 196.484 | **206.032** | 205.987 | 220–240 |
-| Quality | 10/12 | 10/12 | 10/12 | 10/12 | 10/12 | 10/12 | 10/12 | 12/12 |
-| SparkIndex 2.1, historical snapshot `830aff7`, separate projections | 86.8 | 87.1 | 87.4 | 87.5 | 87.7 | 88.0 | 88.2 | >90 |
+| Metric | V9 `6ec0d56` | `bcebbd2` | `384980d` | `36631e0` | `30c3c4c` | `af1e4e0` | `2cc50bf` | `2dda38e` | Target |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Decode, geometric mean (tokens/s) | 96.506 | 96.147 | 96.834 | 96.471 | 95.709 | 95.981 | 96.332 | 95.791 | ≥100 |
+| Cold 32K prefill (tokens/s) | 5,202.028 | 5,459.499 | 5,737.733 | 5,842.544 | 5,840.681 | 5,850.007 | 5,901.726 | **6,160.306** | >7,500 |
+| Eight clients, aggregate (tokens/s) | 186.076 | 186.426 | 186.736 | 186.391 | 196.484 | **206.032** | 205.987 | 205.703 | 220–240 |
+| Quality | 10/12 | 10/12 | 10/12 | 10/12 | 10/12 | 10/12 | 10/12 | 10/12 | 12/12 |
+| SparkIndex 2.1, historical snapshot `830aff7`, separate projections | 86.8 | 87.1 | 87.4 | 87.5 | 87.7 | 88.0 | 88.2 | 88.1 | >90 |
 
 SparkIndex uses relative references. Scoring the first four together gives
 86.7, 87.0, 87.3 and 87.5. The first three together scored 86.8, 87.0
-and 87.4. The December 19 snapshot `3876718` gives **87.9 → 88.1 → 88.4 → 88.5**
-for `36631e0`, `30c3c4c`, `af1e4e0` and `2cc50bf`, adding each run separately
+and 87.4. The December 19 snapshot `3876718` gives **87.9 → 88.1 → 88.4 → 88.5 → 88.7**
+for `36631e0`, `30c3c4c`, `af1e4e0`, `2cc50bf` and `2dda38e`, adding each run separately
 after reproducing the public board byte for byte. Holding the public references
-fixed gives 87.8 → 88.0 → 88.3 → 88.4. All scores are local estimates.
+fixed gives 87.8 → 88.0 → 88.3 → 88.4 → 88.6. All scores are local estimates.
 No result was submitted.
+
+### Cold prefill qualification: `2dda38e`
+
+Packing MXFP4 expert outputs in panels and prefetching two GDP steps
+saved **233.058 ms** on the median 32K request. At each length even the
+slowest of three trials beat the fastest previous trial. The runs used
+the same checkpoint, suite, request settings, MTP policy and DSA selection.
+
+| Cold tokens | Tokens/s, `2cc50bf` → `2dda38e` | Rate change | Median TTFT (s) | Time saved (ms) |
+|---:|---:|---:|---:|---:|
+| 8,192 | 6,035.267 → 6,218.682 | +3.04% | 1.317321 | 40.034 |
+| 32,768 | 5,901.726 → 6,160.306 | +4.38% | 5.319216 | 233.058 |
+| 65,536 | 5,351.709 → 5,479.856 | +2.39% | 11.959439 | 286.369 |
+| 131,072 | 4,614.225 → 4,681.030 | +1.45% | 28.000677 | 405.391 |
+| 262,144 | 3,560.446 → 3,602.141 | +1.17% | 72.774504 | 852.229 |
+
+The three cold 32K trials measured 6,160.306, 6,171.798 and 6,153.082
+tokens/s. The TTFT ranges were 226.053 ms apart. Exceeding 7,500 requires
+another 950.149 ms off the median (17.86%). All 15 cold outputs and all
+15 cached replays matched. Median replay TTFT went from 2.815 to 2.666 ms
+at 32K and from 11.048 to 11.721 ms at 256K.
+
+Decode fell 0.56%. Only two of 15 trials were faster. The medians for
+code, prose and structured output were 88.688, 84.180 and 117.735 tokens/s.
+All 15 passed and matched across 40,539 tokens. Aggregate throughput at
+1, 2, 4 and 8 clients was 76.464, 104.745, 144.420 and 205.703 tokens/s.
+The eight-client rounds reached 205.703, 206.213 and 201.863. All 45
+streams matched and used 256 reasoning tokens each with no visible text.
+At eight, even subtracting median TTFT from each round would give at most
+217.38 tokens/s. The median round took 9.956103 s, 647 ms over the
+budget for 220 tokens/s.
+
+C4 completed 3/3 in a median 25.120 s, up from 24.947 s. The largest
+visible gap was 0.822 s. Needles passed 24/24. NLL matched on all 47
+segments (52,384 tokens). Quality finished all 12 tasks and passed ten.
+`payment-recovery` failed `reported` and `statement-redact` failed
+`other_text_preserved` on both hidden cases. In the two passing Go tasks
+the first differences were test times returned by `run_tests`. Subsequent
+prompts included those times. `go-worker-pool` took three fewer turns and
+changed `pool.go`, accounting for 55 versus 58 Quality requests.
+
+All 232 requests completed without error, cancellation or rejection. The
+suite recorded 49,291 accepted MTP proposals out of 73,349, ten grouped
+prefills and 304 wide verification steps. Peak temperature was 87 °C.
+None of the 777 samples reported throttling. The original 512K × 4
+vision service was healthy again after 28 min 16 s.
+
+#### Private controls for `2dda38e`
+
+Before qualification, both engines matched bitwise on 4,718,592 finite
+FP32 logits. All 576 token IDs and 264 MTP decisions matched. Each
+engine produced 18 captures including five checkpoint resumes and five
+edited suffixes. Every edit changed the logits.
+
+| Engine prefill | `2cc50bf` (s) | `2dda38e` (s) | Time change | Repeats |
+|---:|---:|---:|---:|---:|
+| 8K | 1.687059 | 1.652264 | −2.06% | 1 |
+| 32K | 5.519657 | 5.348288 | −3.10% | 5 |
+| 64K | 12.031885 | 11.668695 | −3.02% | 1 |
+| 128K | 27.201968 | 26.664278 | −1.98% | 1 |
+
+The reference ran first. All five 32K trials were faster on `2dda38e`.
+On a separate HTTP workload, median TTFT fell from 5.612697 to 5.395160 s
+over three trials (5,838.191 → 6,073.592 tokens/s). A short request arriving
+during 32K prefill completed in 642 → 616 ms. Warm eight-client throughput
+with 96 visible tokens each was 177.931 → 178.489 tokens/s. All 41 text
+responses matched. Both images passed the vision tests, including Chat,
+Responses, SSE, tools and structured output, completing 58 requests each.
+
+Standard `raw/result.json` SHA-256:
+`b69ddb82b086e485e658962925954b8b6005123662b179b55065035babf6df72`.
+Reproduce the local comparisons offline on the measurement host:
+
+```sh
+python3 -B receipts/join_standard_result_15.py verify
+python3 -B receipts/join_details_15.py verify
+python3 -B receipts/join_budget_15.py verify
+python3 -B receipts/join_model_15.py verify
+python3 -B receipts/join_archive_15.py verify
+```
 
 ### Cold prefill qualification: `2cc50bf`
 
