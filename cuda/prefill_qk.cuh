@@ -19,7 +19,7 @@ __global__ void pack(const BF *query, const BF *kv, BF *queries, BF *keys, int r
 
 // Neighboring queries often reuse keys at similar ranks in their sorted
 // selections. Visit a band of queries at each rank without permuting the dots.
-template <int Band = 1>
+template <int Band = 1, bool PairHeads = false>
 __global__ void packed_score(const uint4 *__restrict__ queries, const uint4 *__restrict__ keys,
                              const int *__restrict__ selected, float *__restrict__ scores) {
     static_assert(ATTN_TILE % Band == 0);
@@ -43,9 +43,19 @@ __global__ void packed_score(const uint4 *__restrict__ queries, const uint4 *__r
                      : "+f"(v[0]), "+f"(v[1]), "+f"(v[2]), "+f"(v[3])
                      : "r"(a.z), "r"(b.z), "r"(a.w), "r"(b.w), "r"(c.z), "r"(c.w));
     }
-    scores += (row * 16 + head) * WINDOW + j + 2 * lane;
-    *reinterpret_cast<float2 *>(scores) = make_float2(v[0] * .0625f, v[1] * .0625f);
-    *reinterpret_cast<float2 *>(scores + 8 * WINDOW) = make_float2(v[2] * .0625f, v[3] * .0625f);
+    if constexpr (PairHeads) {
+        // The lane owns two adjacent keys for heads h and h + 8. Keep the
+        // four scores together for the two independent softmax reductions.
+        static_assert((offsetof(Prompt, rows) + offsetof(Rows<CHUNK>, q)) % 16 == 0);
+        int first = head * (2 * WINDOW) + j * 2;
+        auto *dst = scores + row * (16 * WINDOW) + first + lane * 4;
+        float4 pair = make_float4(v[0] * .0625f, v[1] * .0625f, v[2] * .0625f, v[3] * .0625f);
+        memcpy(__builtin_assume_aligned(dst, 16), &pair, sizeof(pair));
+    } else {
+        scores += (row * 16 + head) * WINDOW + j + 2 * lane;
+        *reinterpret_cast<float2 *>(scores) = make_float2(v[0] * .0625f, v[1] * .0625f);
+        *reinterpret_cast<float2 *>(scores + 8 * WINDOW) = make_float2(v[2] * .0625f, v[3] * .0625f);
+    }
 }
 
 // The projection buffer alone holds 64K keys. Cold double-buffered passes

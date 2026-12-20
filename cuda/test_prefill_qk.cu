@@ -51,9 +51,10 @@ __global__ void compare(const unsigned *expected, const unsigned *actual, int *b
             atomicExch(bad, 1);
 }
 
-// Output parity alone cannot distinguish the two softmax and PV paths.
-void check_kernels(cudaGraph_t graph, int rows, bool projection = false) {
+// Output parity alone cannot distinguish the softmax and PV paths.
+void check_kernels(cudaGraph_t graph, int rows, bool projection = false, bool paired = false) {
     int heads = rows * 16;
+    int paired_rows = paired ? rows : 0;
     size_t count = 0;
     assert(!cudaGraphGetNodes(graph, nullptr, &count) && count);
     std::vector<cudaGraphNode_t> nodes(count);
@@ -73,13 +74,38 @@ void check_kernels(cudaGraph_t graph, int rows, bool projection = false) {
             rows -= int(params.gridDim.y);
             assert(rows >= 0);
         }
-        if (params.func == reinterpret_cast<void *>(sparse_softmax)) {
+        if (params.func == reinterpret_cast<void *>(prefill_qk::packed_score<16, true>) ||
+            params.func == reinterpret_cast<void *>(prefill_qk::packed_score<64, true>)) {
+            assert(paired && params.gridDim.y == 128 && params.gridDim.x == WINDOW / 32);
+            paired_rows -= int(params.gridDim.y);
+        }
+        bool two = params.func == reinterpret_cast<void *>(paired_softmax);
+        bool warped = params.func == reinterpret_cast<void *>(sparse_softmax<true>);
+        if (two || warped || params.func == reinterpret_cast<void *>(sparse_softmax<false>)) {
+            assert(two == paired && (two || warped) == projection);
             assert(params.blockDim.x == 128 && params.gridDim.y == 1);
-            heads -= int(params.gridDim.x);
+            int count = int(params.gridDim.x) * (two ? 2 : 1);
+            if (projection)
+                assert(count == 128 * 16);
+            heads -= count;
             assert(heads >= 0);
         }
     }
-    assert(rows == 0 && heads == 0);
+    assert(rows == 0 && heads == 0 && paired_rows == 0);
+}
+
+void check_paired_scores(const float *expected, const float *last) {
+    // Compare the final 64 rows against the unpermuted FP32 reference.
+    constexpr int n = ATTN_TILE * 16 * WINDOW;
+    std::vector<uint32_t> reference(n), pairs(n);
+    assert(!cudaMemcpy(reference.data(), expected, n * sizeof(float), cudaMemcpyDeviceToHost));
+    assert(!cudaMemcpy(pairs.data(), last, n * sizeof(float), cudaMemcpyDeviceToHost));
+    for (int i = 0; i < n; ++i) {
+        int head = i / WINDOW % 16;
+        int j = i % WINDOW;
+        int base = (i / (16 * WINDOW) * 8 + head % 8) * (2 * WINDOW);
+        assert(reference[i] == pairs[base + (j / 2) * 4 + (head / 8) * 2 + j % 2]);
+    }
 }
 
 void check(Gemm g, BF *kv, int *ids, int start, int phase, bool time, bool double_buffer = true) {
@@ -165,7 +191,7 @@ void check(Gemm g, BF *kv, int *ids, int start, int phase, bool time, bool doubl
         assert(!cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeThreadLocal));
         project();
         assert(!cudaStreamEndCapture(cudaStreamPerThread, &graph));
-        check_kernels(graph, pack_v ? g.n : 0, pack_v);
+        check_kernels(graph, pack_v ? g.n : 0, pack_v, pack_v && pack_qk);
         assert(!cudaGraphDestroy(graph));
         assert(!cudaMemset(p->input, 255, g.n * 4096 * sizeof(BF)));
         assert(!cudaMemset(p->low, 255, size));
@@ -174,6 +200,11 @@ void check(Gemm g, BF *kv, int *ids, int start, int phase, bool time, bool doubl
         if (pack_v) {
             assert(low.values == p->low && low.scales == p->low + g.n * 2048);
             assert(equal(packed, low.values, size / 4));
+            auto *tail = p->rows.q + ATTN_TILE * 16 * WINDOW;
+            if (pack_qk)
+                check_paired_scores(scores, tail);
+            else
+                assert(equal(scores, tail, ATTN_TILE * 16 * WINDOW));
         } else {
             assert(!low.values && !low.scales);
             assert(equal(output, p->input, g.n * 4096 / 2));
@@ -212,16 +243,16 @@ void check_probabilities(Prompt *p) {
     auto *scores = allocate<float>(heads * WINDOW);
     auto *expected = allocate<BF>(heads * WINDOW);
     auto *bad = allocate<int>(1);
-    float data[heads * WINDOW];
+    std::vector<float> data(heads * WINDOW);
     for (int i = 0; i < heads * WINDOW; ++i) {
         int row = i / WINDOW;
         int x = (i * 13 + i / 3) % 317;
         data[i] = row ? ldexpf(float(x - 100), row % 20 - 14) : 0.f;
     }
-    assert(!cudaMemcpy(scores, data, sizeof(data), cudaMemcpyHostToDevice));
+    assert(!cudaMemcpy(scores, data.data(), data.size() * sizeof(float), cudaMemcpyHostToDevice));
     causal_softmax<<<heads, 256>>>(scores, expected, WINDOW, WINDOW);
     assert(!cudaMemset(p->probabilities, 255, heads * WINDOW * sizeof(BF) + 4));
-    sparse_softmax<<<heads, 128>>>(scores, p->probabilities);
+    sparse_softmax<false><<<heads, 128>>>(scores, p->probabilities);
     unsigned guard;
     assert(!cudaMemcpy(&guard, p->probabilities + heads * WINDOW, sizeof(guard),
                        cudaMemcpyDeviceToHost));
@@ -232,6 +263,46 @@ void check_probabilities(Prompt *p) {
     int mismatch;
     assert(!cudaMemcpy(&mismatch, bad, sizeof(int), cudaMemcpyDeviceToHost));
     assert(!mismatch);
+
+    // Read each physical MMA fragment in register order. For one group of 16
+    // keys the warp needs both halves of the heads, then the next eight keys.
+    auto *packed = p->rows.intermediate;
+    constexpr int bytes = heads * WINDOW * sizeof(BF);
+    std::vector<uint16_t> reference(heads * WINDOW), actual(heads * WINDOW);
+    assert(!cudaMemcpy(reference.data(), expected, bytes, cudaMemcpyDeviceToHost));
+    auto verify = [&] {
+        assert(!cudaMemcpy(actual.data(), packed, bytes, cudaMemcpyDeviceToHost));
+        assert(!cudaMemcpy(&guard, packed + heads * WINDOW, sizeof(guard), cudaMemcpyDeviceToHost));
+        assert(guard == ~0u);
+        int i = 0;
+        for (int row = 0; row < heads / 16; ++row)
+            for (int k = 0; k < WINDOW; k += 16)
+                for (int lane = 0; lane < 32; ++lane)
+                    for (int reg = 0; reg < 4; ++reg) {
+                        int h = row * 16 + lane / 4 + 8 * (reg % 2);
+                        int j = k + 2 * (lane % 4) + 8 * (reg / 2);
+                        for (int b = 0; b < 2; ++b)
+                            assert(actual[i++] == reference[h * WINDOW + j + b]);
+                    }
+        assert(i == heads * WINDOW);
+    };
+    assert(!cudaMemset(packed, 255, bytes + 4));
+    sparse_softmax<true><<<heads, 128>>>(scores, packed);
+    verify();
+
+    std::vector<float> pairs;
+    pairs.reserve(data.size());
+    for (int row = 0; row < heads; row += 16)
+        for (int h = 0; h < 8; ++h)
+            for (int j = 0; j < WINDOW; j += 2)
+                for (int half : {0, 8})
+                    for (int b : {0, 1})
+                        pairs.push_back(data[(row + h + half) * WINDOW + j + b]);
+    assert(pairs.size() == heads * WINDOW);
+    assert(!cudaMemcpy(scores, pairs.data(), pairs.size() * sizeof(float), cudaMemcpyHostToDevice));
+    assert(!cudaMemset(packed, 255, bytes + 4));
+    paired_softmax<<<heads / 2, 128>>>(scores, packed);
+    verify();
     assert(!cudaFree(scores) && !cudaFree(expected) && !cudaFree(bad));
 }
 } // namespace

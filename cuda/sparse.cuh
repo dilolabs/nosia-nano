@@ -75,14 +75,23 @@ template <bool Max> __device__ float window_reduce(float x, float y) {
     return x;
 }
 
+// For each group of 16 keys, store the four BF16 pairs of a PV lane
+// consecutively: (h, h + 8) at k, then (h, h + 8) at k + 8.
+__device__ inline unsigned projection_pair(unsigned vec, unsigned t) {
+    unsigned first = (vec & ~15u) * WINDOW + (t & 3) * 8 + (t & 4) + (vec & 8) / 4;
+    return first + ((vec & 7) * 32 + (t / 8) * 256);
+}
+
 // Each selected window is full and causal. Process neighboring scores in
 // pairs, preserving the eight FP32 additions at stride 256 in each lane.
+template <bool Projection>
 __global__ void sparse_softmax(const float *__restrict__ scores, BF *__restrict__ p) {
     static_assert(WINDOW == 2048);
     static_assert(offsetof(Prompt, scores) % 8 == 0 && offsetof(Prompt, probabilities) % 4 == 0);
     static_assert((offsetof(Prompt, rows) + offsetof(Rows<CHUNK>, q)) % 8 == 0);
     static_assert((offsetof(Prompt, rows) + offsetof(Rows<CHUNK>, intermediate)) % 4 == 0);
     int index = blockIdx.x * WINDOW + threadIdx.x * 2;
+    unsigned first = projection_pair(blockIdx.x, threadIdx.x);
     float2 v[8];
     float x = -INFINITY, y = -INFINITY;
 #pragma unroll
@@ -105,8 +114,78 @@ __global__ void sparse_softmax(const float *__restrict__ scores, BF *__restrict_
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
         auto *dst = p + index + j * 256;
+        if constexpr (Projection)
+            dst = p + first + j * 4096;
         alignas(4) BF values[2] = {BF(v[j].x * inv), BF(v[j].y * inv)};
         memcpy(__builtin_assume_aligned(dst, 4), values, sizeof(values));
+    }
+}
+
+// Reduce heads h and h + 8 in parallel, using the same two barriers and
+// addition order as window_reduce. Each float2 in shared memory holds one
+// partial result per head.
+template <bool Max> __device__ __forceinline__ float2 reduce_heads(float4 v) {
+    __shared__ float2 partial[8];
+    auto combine = [](float a, float b) { return Max ? fmaxf(a, b) : a + b; };
+    int t = threadIdx.x;
+#pragma unroll
+    for (int d = 8; d; d >>= 1) {
+        v.x = combine(v.x, __shfl_xor_sync(0xffffffff, v.x, d));
+        v.y = combine(v.y, __shfl_xor_sync(0xffffffff, v.y, d));
+        v.z = combine(v.z, __shfl_xor_sync(0xffffffff, v.z, d));
+        v.w = combine(v.w, __shfl_xor_sync(0xffffffff, v.w, d));
+    }
+    if (!(t % 16))
+        partial[t / 16] = make_float2(combine(v.x, v.y), combine(v.z, v.w));
+    __syncthreads();
+    float2 s = partial[t % 8];
+#pragma unroll
+    for (int d = 4; d; d >>= 1) {
+        s.x = combine(s.x, __shfl_xor_sync(0xffffffff, s.x, d));
+        s.y = combine(s.y, __shfl_xor_sync(0xffffffff, s.y, d));
+    }
+    return s;
+}
+
+// packed_score writes a float4 per key pair. One block normalizes the
+// two heads and writes both pairs directly into the PV fragment.
+__global__ void paired_softmax(const float *__restrict__ scores, BF *__restrict__ p) {
+    static_assert(WINDOW == 2048);
+    static_assert((offsetof(Prompt, rows) + offsetof(Rows<CHUNK>, q)) % 16 == 0);
+    static_assert((offsetof(Prompt, rows) + offsetof(Rows<CHUNK>, intermediate)) % 16 == 0);
+    unsigned row = blockIdx.x / 8, h = blockIdx.x % 8, t = threadIdx.x;
+    scores += row * (16 * WINDOW) + (h * (2 * WINDOW) + t * 4);
+    // Same fragment as projection_pair, writing both heads at once.
+    p += row * (16 * WINDOW) + (t / 8) * 256 + h * 32 + (t % 4) * 8 + (t & 4);
+    float4 v[8];
+    float4 peak = make_float4(-INFINITY, -INFINITY, -INFINITY, -INFINITY);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        memcpy(&v[j], __builtin_assume_aligned(scores + j * 512, 16), sizeof(float4));
+        peak.x = fmaxf(peak.x, v[j].x);
+        peak.y = fmaxf(peak.y, v[j].y);
+        peak.z = fmaxf(peak.z, v[j].z);
+        peak.w = fmaxf(peak.w, v[j].w);
+    }
+    float2 high = reduce_heads<true>(peak);
+    float4 sum = {};
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        v[j].x = expf(v[j].x - high.x);
+        v[j].y = expf(v[j].y - high.x);
+        v[j].z = expf(v[j].z - high.y);
+        v[j].w = expf(v[j].w - high.y);
+        sum.x += v[j].x;
+        sum.y += v[j].y;
+        sum.z += v[j].z;
+        sum.w += v[j].w;
+    }
+    float2 total = reduce_heads<false>(sum);
+    float x = 1.f / total.x, y = 1.f / total.y;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        alignas(8) BF values[4] = {BF(v[j].x * x), BF(v[j].y * x), BF(v[j].z * y), BF(v[j].w * y)};
+        memcpy(__builtin_assume_aligned(p + j * 4096, 8), values, sizeof(values));
     }
 }
 
@@ -166,13 +245,19 @@ inline Nvfp4 fast_attend(Gemm &g, const BF *kv, const int *selected, bool double
     auto *probabilities = expand ? p->rows.intermediate : p->probabilities;
     for (int i = 0; i < g.n; i += tile) {
         int count = std::min(g.n - i, tile);
+        bool paired = low.values && packed && count % ATTN_TILE == 0;
         if (packed) {
             auto *q = reinterpret_cast<const uint4 *>(queries + i * 4096);
             auto *k = reinterpret_cast<const uint4 *>(keys);
             dim3 grid(WINDOW / 32, count);
-            if (!cold || count % ATTN_TILE)
+            bool narrow = end > 20480 && end <= prefill_qk::key_limit;
+            if (paired) {
+                auto score = narrow ? prefill_qk::packed_score<16, true>
+                                    : prefill_qk::packed_score<64, true>;
+                score<<<grid, 128>>>(q, k, selected + i * WINDOW, scores);
+            } else if (!cold || count % ATTN_TILE)
                 prefill_qk::packed_score<<<grid, 128>>>(q, k, selected + i * WINDOW, scores);
-            else if (end > 20480 && end <= prefill_qk::key_limit)
+            else if (narrow)
                 prefill_qk::packed_score<16><<<grid, 128>>>(q, k, selected + i * WINDOW, scores);
             else
                 prefill_qk::packed_score<64><<<grid, 128>>>(q, k, selected + i * WINDOW, scores);
@@ -182,15 +267,21 @@ inline Nvfp4 fast_attend(Gemm &g, const BF *kv, const int *selected, bool double
         else
             sparse_qk<<<dim3(WINDOW / 32, count), 128>>>(query + i * 4096, kv,
                                                          selected + i * WINDOW, scores);
+        if (low.values) {
+            if (paired)
+                paired_softmax<<<count * 8, 128>>>(scores, probabilities);
+            else
+                sparse_softmax<true><<<count * 16, 128>>>(scores, probabilities);
+            prefill_pv::packed_projection<<<dim3(4, count), 64>>>(
+                probabilities, values, selected + i * WINDOW, low, offset + i);
+            continue;
+        }
         if (cold)
-            sparse_softmax<<<count * 16, 128>>>(scores, probabilities);
+            sparse_softmax<false><<<count * 16, 128>>>(scores, probabilities);
         else
             causal_softmax<<<count * 16, 256>>>(scores, probabilities, WINDOW, WINDOW);
         auto *out = p->rows.mixed + i * 4096;
-        if (low.values)
-            prefill_pv::packed_projection<<<dim3(4, count), 64>>>(
-                probabilities, values, selected + i * WINDOW, low, offset + i);
-        else if (values)
+        if (values)
             prefill_pv::launch_packed(count, probabilities, values, selected + i * WINDOW, out);
         else if (double_buffer)
             prefill_pv::launch(4, count, probabilities, kv, selected + i * WINDOW, out);

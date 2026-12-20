@@ -83,20 +83,34 @@ __device__ inline void accumulate(float (&c)[4], uint4 a, unsigned lo, unsigned 
                  : "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w), "r"(transpose(lo)), "r"(transpose(hi)));
 }
 
+// Each group of 16 keys holds all 32 lanes in MMA register order.
+__device__ __forceinline__ uint4 probability_fragment(const BF *p, int k, int head, int lane) {
+    int start = k * 16 + head * 32;
+    return packed_values(p + start + 8 * lane);
+}
+
 // One warp owns 16 heads by 32 output columns. The QK packing permutation
 // puts four pairs eight columns apart in one load. Transpose each 8x8 block
 // in registers, keeping the same 128 products in selected-key order as WMMA.
+template <bool Projection>
 __device__ __forceinline__ void packed_tile(const BF *p, const BF *v, const int *selected,
                                            int h, int d, int lane, float (&c)[4][4]) {
     int row = blockIdx.y;
-    p += (row * 16 + h) * WINDOW + 2 * lane;
+    if constexpr (Projection)
+        p += row * 16 * WINDOW;
+    else
+        p += (row * 16 + h) * WINDOW + 2 * lane;
     selected += row * WINDOW + h;
 #pragma unroll 4
     for (int k = 0; k < WINDOW; k += 16) {
         uint4 lo = packed_values(v + selected[k] * 256 + d + 8 * lane);
         uint4 hi = packed_values(v + selected[k + 8] * 256 + d + 8 * lane);
-        uint4 a = make_uint4(probability_pair(p + k), probability_pair(p + 8 * WINDOW + k),
-                             probability_pair(p + k + 8), probability_pair(p + 8 * WINDOW + k + 8));
+        uint4 a;
+        if constexpr (Projection)
+            a = probability_fragment(p, k, h, lane);
+        else
+            a = make_uint4(probability_pair(p + k), probability_pair(p + 8 * WINDOW + k),
+                           probability_pair(p + k + 8), probability_pair(p + 8 * WINDOW + k + 8));
         accumulate(c[0], a, lo.x, hi.x);
         accumulate(c[1], a, lo.y, hi.y);
         accumulate(c[2], a, lo.z, hi.z);
@@ -109,7 +123,7 @@ __global__ void packed_product(const BF *__restrict__ p, const BF *__restrict__ 
     int warp = threadIdx.x / 32, h = threadIdx.x % 32 / 4, lane = threadIdx.x % 4;
     int row = blockIdx.y, d = blockIdx.x * blockDim.x + warp * 32;
     float c[4][4] = {};
-    packed_tile(p, v, selected, h, d, lane, c);
+    packed_tile<false>(p, v, selected, h, d, lane, c);
     float *dst = out + (row * 16 + h) * 256 + d + 2 * lane;
 #pragma unroll
     for (int j = 0; j < 4; j++) {
@@ -163,7 +177,7 @@ __global__ void packed_projection(const BF *__restrict__ p, const BF *__restrict
     int warp = threadIdx.x / 32, h = threadIdx.x % 32 / 4, lane = threadIdx.x % 4;
     int row = blockIdx.y, d = blockIdx.x * blockDim.x + warp * 32;
     float c[4][4] = {};
-    packed_tile(p, v, selected, h, d, lane, c);
+    packed_tile<true>(p, v, selected, h, d, lane, c);
 #pragma unroll
     for (int half = 0; half < 2; ++half)
         pack_head(c, half, row + base, (h + 8 * half) * 256 + d, lane, low);
