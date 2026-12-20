@@ -804,6 +804,8 @@ enum WidePhase {
     FirstPair,
     Pairs,
     Refresh,
+    Watching,
+    Confirm,
     Disabled,
 }
 
@@ -838,7 +840,7 @@ impl WideTrial {
                 self.phase = Pairs;
                 return;
             }
-            Baseline | Refresh => self.baseline_ns += nanos,
+            Baseline | Refresh | Watching | Confirm => self.baseline_ns += nanos,
             Pairs => {
                 self.trial_ns += nanos;
                 self.committed += tokens;
@@ -851,17 +853,26 @@ impl WideTrial {
         self.steps = 0;
         if self.phase == Baseline {
             self.phase = FirstPair;
-        } else if self.trial_ns * ((Self::WINDOW * SLOTS) as u128)
-            < self.baseline_ns * self.committed as u128
-        {
-            self.phase = Pairs;
+            return;
+        }
+
+        // After a confirmed loss, only retry on a sustained change in
+        // ordinary cost. Keep the last pair measurements across these windows.
+        let ordinary_tokens = Self::WINDOW * SLOTS;
+        let cheaper =
+            self.trial_ns * (ordinary_tokens as u128) < self.baseline_ns * self.committed as u128;
+        self.phase = match (self.phase, cheaper) {
+            (Watching, true) => Confirm,
+            (_, true) => Pairs,
+            (Pairs, false) => Refresh,
+            (_, false) if self.committed == ordinary_tokens => Disabled,
+            (_, false) => Watching,
+        };
+        if self.phase == Pairs {
             self.trial_ns = 0;
             self.committed = 0;
-        } else if self.phase == Pairs {
-            self.phase = Refresh;
-            self.baseline_ns = 0;
         } else {
-            self.phase = Disabled;
+            self.baseline_ns = 0;
         }
     }
 }
@@ -2446,8 +2457,8 @@ mod tests {
             (true, 66, 12),  // 44 now wins against 46
             (true, 72, 12),  // 48 loses
             (false, 48, 8),  // a tie confirms fallback
-            (false, 100, 8), // never try again for this batch
-            (false, 100, 8),
+            (false, 100, 8), // one expensive window is insufficient
+            (false, 48, 8),
         ] {
             for _ in 0..8 {
                 assert_eq!(cost.enabled(), wide);
@@ -2455,6 +2466,55 @@ mod tests {
             }
         }
         assert!(!cost.enabled());
+    }
+
+    #[test]
+    fn concurrency_trial_retries_only_after_two_consecutive_cost_increases() {
+        let mut cost = WideTrial::default();
+        for _ in 0..9 {
+            cost.record(30, SLOTS);
+        }
+        for _ in 0..9 {
+            cost.record(51, 12); // 34 per eight
+        }
+        for (wide, elapsed, committed) in [
+            (false, 31, 8), // loss confirmed
+            (false, 37, 8), // transient increase
+            (false, 34, 8), // tie resets the streak
+            (false, 36, 8),
+            (false, 42, 8),
+            (true, 60, 12), // 40 beats the latest 42
+            (true, 75, 12), // new losing price is 50
+            (false, 42, 8),
+            (false, 46, 8),
+            (false, 48, 8),
+            (false, 55, 8),
+            (false, 51, 8),
+        ] {
+            for _ in 0..8 {
+                assert_eq!(cost.enabled(), wide);
+                cost.record(elapsed, committed);
+            }
+        }
+        assert!(cost.enabled());
+    }
+
+    #[test]
+    fn concurrency_trial_leaves_an_unproductive_verifier_off() {
+        let mut cost = WideTrial::default();
+        for _ in 0..9 {
+            cost.record(30, SLOTS);
+        }
+        for _ in 0..9 {
+            cost.record(50, SLOTS);
+        }
+        for _ in 0..8 {
+            cost.record(30, SLOTS);
+        }
+        for _ in 0..64 {
+            cost.record(60, SLOTS);
+            assert!(!cost.enabled());
+        }
     }
 
     #[test]

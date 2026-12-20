@@ -2,7 +2,7 @@
 
 ## SparkModelBench v2 with vision (2026-12-19)
 
-The latest measured candidate is **`30c3c4cccfe0`**. All five standard runs used a
+The latest standard qualification is **`30c3c4cccfe0`**. All five standard runs used a
 single GB10, 270,336 positions × 8 sessions, FP4 + MTP, six snapshots,
 `throughput-attention-sparse` and low reasoning effort. `30c3c4c` also enabled
 `NANO_GROUP_PREFILL=1` and `NANO_WIDE_MTP=1`, with `NANO_SPLIT_MTP=0`.
@@ -94,6 +94,32 @@ Standard `raw/result.json` SHA-256:
 `d5e020086504091567e69f89b98f6cb22b0c69d974780f126f539ced4d56cfa2`.
 On the measurement host, `python3 -B receipts/segments_report.py verify`
 replays the comparison and verifies the local evidence offline.
+
+### Private eight-client comparison: `8ebebe1` (2026-12-20)
+
+The in-process scheduler test queued all eight requests before the first
+step and used grouped prefill. Four visible batches used 96 tokens per
+stream. The three archived reasoning batches used 256 tokens per stream
+and ran twice in opposite mode order. There were eight warm-ups and 40
+timed batches. All 384 streams matched their reference hashes and token
+IDs across modes. Cold and replay checks matched 37,748,736 FP32 logits.
+
+| Median aggregate tokens/s | Ordinary at eight | Original fallback | Refreshed baseline | Forced native (test only) |
+|---|---:|---:|---:|---:|
+| Visible | 173.084 | 175.123 | 182.422 | 184.358 |
+| Reasoning | 200.752 | 199.952 | 199.973 | 211.348 |
+
+After a losing eight-step speculative window, `8ebebe1` immediately
+returned to ordinary decoding and measured eight fresh calls. On visible
+text it resumed speculative decoding in all four batches and gained 3.59%
+in the median paired comparison with the original policy. On reasoning,
+both policies ran nine wide calls per batch. At call 26 the refreshed
+ordinary cost was 30.91–32.41 ms per eight tokens, still below the
+33.08–33.65 ms speculative cost. Ordinary work later became more expensive.
+Forced native won all six comparisons against the refreshed policy. These
+results exclude HTTP and arrival jitter. Only the standard suite measures
+the end-to-end target. The original vision container was restored after
+8 min 40 s. Private evidence: `python3 -B receipts/refresh_result.py verify`.
 
 ### Third candidate: `36631e0`
 

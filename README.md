@@ -574,11 +574,14 @@ target positions left inside each dense window and at least two tokens
 remaining. The scheduler times eight ordinary steps and eight speculative
 steps on the same batch, excluding the first call of each shape for graph
 capture. It compares elapsed time per committed token, including corrections.
-On a tie or loss it returns to ordinary decoding for eight steps. It resumes
-speculation only if the previous speculative window beats this fresh baseline;
-otherwise it stays in ordinary mode. While winning it checks every eight
-speculative steps. A departing session resets the trial. Smaller groups keep the
-existing decoding policy. The 270K binary reserves the extra verification
+On a tie or loss it returns to ordinary decoding for eight steps. If the
+previous speculative window beats this fresh baseline, speculation resumes.
+After a confirmed loss, two consecutive eight-step ordinary windows must
+both exceed the last speculative cost per token before another trial.
+If the losing window accepted no proposals, speculation stays off for the
+batch. While winning it checks every eight speculative steps. A departing
+session resets the trial. Smaller groups keep the existing decoding policy.
+The 270K binary reserves the extra verification
 scratch even with the flag off. The number of sessions stays at eight.
 
 Authenticated metrics expose `nosia_group_prefill_enabled` and
