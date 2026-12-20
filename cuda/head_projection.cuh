@@ -43,9 +43,8 @@ __global__ void score(const BF *__restrict__ weight, const float *__restrict__ h
         memcpy(x, __builtin_assume_aligned(hidden + row * D + i, 16), sizeof(x));
 #pragma unroll
         for (int k = 0; k < Tile; ++k) {
-            uint4 raw = __ldcs(reinterpret_cast<const uint4 *>(weight + size_t(token[k]) * D + i));
-            BF w[8];
-            memcpy(w, &raw, sizeof(w));
+            alignas(16) BF w[8];
+            memcpy(w, __builtin_assume_aligned(weight + token[k] * D + i, 16), sizeof(w));
 #pragma unroll
             for (int j = 0; j < 8; ++j)
                 acc[k] = fmaf(float(w[j]), x[j], acc[k]);

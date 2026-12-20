@@ -96,6 +96,65 @@ __global__ void matvec(const BF *w, const float *x, float *out, int rows, int co
         out[r] = Full ? acc : bf(acc);
 }
 
+// Fused parallel BF16 K+V projection (256 + 256 rows) sharing the input row
+// and launching across blockIdx.y = 0..n-1 so all batch rows hit L2 in parallel.
+__global__ void matvec_kv(const BF *__restrict__ wk, const BF *__restrict__ wv,
+                          const float *__restrict__ x, float *__restrict__ out_k,
+                          float *__restrict__ out_v, int cols) {
+    int r = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x & 31;
+    bool is_v = r >= 256;
+    if (is_v)
+        r -= 256;
+    const BF *wr = (is_v ? wv : wk) + size_t(r) * cols;
+    x += blockIdx.y * cols;
+    float acc = 0.f;
+#pragma unroll 2
+    for (int i = lane * 8; i < cols; i += 256) {
+        alignas(16) BF p[8];
+        alignas(16) float in[8];
+        memcpy(p, __builtin_assume_aligned(wr + i, 16), sizeof(p));
+        memcpy(in, __builtin_assume_aligned(x + i, 16), sizeof(in));
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+            acc = fmaf(float(p[j]), in[j], acc);
+    }
+    acc = warp_sum(acc);
+    if (!lane)
+        (is_v ? out_v : out_k)[blockIdx.y * 256 + r] = bf(acc);
+}
+
+// Fused parallel BF16 DSA key (128 floats) + DSA weights (4 BFs) projection
+// sharing the same pre-MX normalized input row r->ff.
+__global__ void matvec_idx_kw(const BF *__restrict__ wk, const BF *__restrict__ ww,
+                              const float *__restrict__ x, float *__restrict__ out_k,
+                              BF *__restrict__ out_w, int cols) {
+    int r = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x & 31;
+    if (r >= 132)
+        return;
+    bool is_w = r >= 128;
+    int idx = is_w ? r - 128 : r;
+    const BF *wr = (is_w ? ww : wk) + size_t(idx) * cols;
+    x += blockIdx.y * cols;
+    float acc = 0.f;
+#pragma unroll 2
+    for (int i = lane * 8; i < cols; i += 256) {
+        alignas(16) BF p[8];
+        alignas(16) float in[8];
+        memcpy(p, __builtin_assume_aligned(wr + i, 16), sizeof(p));
+        memcpy(in, __builtin_assume_aligned(x + i, 16), sizeof(in));
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+            acc = fmaf(float(p[j]), in[j], acc);
+    }
+    acc = warp_sum(acc);
+    if (!lane) {
+        if (is_w)
+            out_w[blockIdx.y * 4 + idx] = BF(bf(acc));
+        else
+            out_k[blockIdx.y * 128 + idx] = bf(acc);
+    }
+}
+
 __device__ inline float fp8(float v, float scale) {
     return scale == 0 ? 0.f : float(__nv_fp8_e4m3(v / scale)) * scale;
 }
@@ -201,7 +260,8 @@ __global__ void write_stream(T *streams, const BF *write, const BF *keep, const 
 // Fused decode boundary kernel: optionally updates the 3 residual streams,
 // computes the next layer's RMSNorm (plus optional shortcut norm and raw pre-MX
 // output for attention indexers), and quantizes the main norm directly to Q8.
-// Bitwise identical to write_stream -> norm / norm_pair -> quant_q8.
+// Uses 1024 threads (4 groups of 256) while preserving exact 256-thread j=0..11
+// FMA reduction order. Bitwise identical to write_stream -> norm / norm_pair -> quant_q8.
 template <bool DoWrite, bool HasExtra, bool HasShortcut, bool MX, bool DoQ8, bool WriteX,
           bool WriteRaw>
 __global__ void decode_stream_norm(float *__restrict__ streams, const BF *__restrict__ w_write,
@@ -212,9 +272,14 @@ __global__ void decode_stream_norm(float *__restrict__ streams, const BF *__rest
                                    const BF *__restrict__ route_weight,
                                    float *__restrict__ dst_shortcut, int8_t *__restrict__ q_out,
                                    float *__restrict__ q_scales) {
+    constexpr int Stripes = D / 256;
+    constexpr int PerGroup = Stripes / 4;
+    static_assert(Stripes == 12 && PerGroup == 3);
     const int row = blockIdx.x;
     const int t = threadIdx.x;
-    const int warp = t >> 5, lane = t & 31;
+    const int grp = t >> 8;
+    const int tid = t & 255;
+    const int warp = tid >> 5, lane = tid & 31;
     streams += row * 3 * D;
 
     float a[3], b[3], r_coef[3], s_coef[3];
@@ -234,11 +299,16 @@ __global__ void decode_stream_norm(float *__restrict__ streams, const BF *__rest
             s_coef[s] = bf(sigmoid(float(route_read[s])));
     }
 
-    float x[D / 256], y[D / 256];
-    float sum = 0.f, rsum = 0.f;
+    __shared__ float xs[Stripes][256];
+    __shared__ float ys[HasShortcut ? Stripes : 1][256];
+    __shared__ float partial[2][8];
+    __shared__ float inv_s[2];
+
+    float x_loc[PerGroup], y_loc[PerGroup];
 #pragma unroll
-    for (int j = 0; j < D / 256; ++j) {
-        int i = t + 256 * j;
+    for (int k = 0; k < PerGroup; ++k) {
+        int j = grp * PerGroup + k;
+        int i = tid + 256 * j;
         float u = 0.f;
         if constexpr (DoWrite)
             u = update[row * D + i] + (HasExtra ? extra[row * D + i] : 0.f);
@@ -254,32 +324,49 @@ __global__ void decode_stream_norm(float *__restrict__ streams, const BF *__rest
             if constexpr (HasShortcut)
                 vy = fmaf(s_coef[s], sv, vy);
         }
-        x[j] = bf(vx);
-        sum = fmaf(x[j], x[j], sum);
+        x_loc[k] = bf(vx);
+        xs[j][tid] = x_loc[k];
         if constexpr (HasShortcut) {
-            y[j] = bf(vy);
-            rsum = fmaf(y[j], y[j], rsum);
+            y_loc[k] = bf(vy);
+            ys[j][tid] = y_loc[k];
         }
     }
+    __syncthreads();
 
-    __shared__ float partial[2][8];
-    __shared__ float inv_s[2];
-    sum = warp_sum(sum);
-    if (!lane)
-        partial[0][warp] = sum;
-    if constexpr (HasShortcut) {
-        rsum = warp_sum(rsum);
+    if (grp == 0) {
+        float sum = 0.f;
+#pragma unroll
+        for (int j = 0; j < Stripes; ++j) {
+            float xv = xs[j][tid];
+            sum = fmaf(xv, xv, sum);
+        }
+        sum = warp_sum(sum);
         if (!lane)
-            partial[1][warp] = rsum;
+            partial[0][warp] = sum;
+    } else if constexpr (HasShortcut) {
+        if (grp == 1) {
+            float rsum = 0.f;
+#pragma unroll
+            for (int j = 0; j < Stripes; ++j) {
+                float yv = ys[j][tid];
+                rsum = fmaf(yv, yv, rsum);
+            }
+            rsum = warp_sum(rsum);
+            if (!lane)
+                partial[1][warp] = rsum;
+        }
     }
     __syncthreads();
+
     if (t < 32) {
         float v0 = warp_sum(t < 8 ? partial[0][t] : 0.f);
         if (!t)
             inv_s[0] = rsqrtf(v0 / D + 1.e-5f);
-        if constexpr (HasShortcut) {
-            float v1 = warp_sum(t < 8 ? partial[1][t] : 0.f);
-            if (!t)
+    } else if constexpr (HasShortcut) {
+        if (t < 64) {
+            int l = t - 32;
+            float v1 = warp_sum(l < 8 ? partial[1][l] : 0.f);
+            if (!l)
                 inv_s[1] = rsqrtf(v1 / D + 1.e-5f);
         }
     }
@@ -287,16 +374,17 @@ __global__ void decode_stream_norm(float *__restrict__ streams, const BF *__rest
     float inv = inv_s[0];
     float rinv = HasShortcut ? inv_s[1] : 0.f;
 
-    __shared__ unsigned wmax[D / 256][8];
-    float out_v[D / 256];
+    __shared__ unsigned wmax[Stripes][8];
+    float out_v[PerGroup];
 #pragma unroll
-    for (int j = 0; j < D / 256; ++j) {
-        int i = t + 256 * j;
-        float raw = bf(x[j] * inv * float(weight[i]));
+    for (int k = 0; k < PerGroup; ++k) {
+        int j = grp * PerGroup + k;
+        int i = tid + 256 * j;
+        float raw = bf(x_loc[k] * inv * float(weight[i]));
         if constexpr (WriteRaw)
             dst_raw[row * D + i] = raw;
         float res = MX ? warp_mx(raw) : raw;
-        out_v[j] = res;
+        out_v[k] = res;
         if constexpr (WriteX)
             dst_x[row * D + i] = res;
         if constexpr (DoQ8) {
@@ -305,21 +393,93 @@ __global__ void decode_stream_norm(float *__restrict__ streams, const BF *__rest
                 wmax[j][warp] = m;
         }
         if constexpr (HasShortcut)
-            dst_shortcut[row * D + i] = bf(y[j] * rinv * float(route_weight[i]));
+            dst_shortcut[row * D + i] = bf(y_loc[k] * rinv * float(route_weight[i]));
     }
     if constexpr (DoQ8) {
         __syncthreads();
         const int pair = warp >> 1;
 #pragma unroll
-        for (int j = 0; j < D / 256; ++j) {
-            int i = t + 256 * j;
+        for (int k = 0; k < PerGroup; ++k) {
+            int j = grp * PerGroup + k;
+            int i = tid + 256 * j;
             unsigned m = max(wmax[j][pair * 2], wmax[j][pair * 2 + 1]);
             float scale = __uint_as_float(m) / 127.f;
-            if (!(t & 63))
+            if (!(tid & 63))
                 q_scales[row * (D / 64) + j * 4 + pair] = scale;
-            int q = scale != 0.f ? max(-127, min(127, __float2int_rn(out_v[j] / scale))) : 0;
+            int q = scale != 0.f ? max(-127, min(127, __float2int_rn(out_v[k] / scale))) : 0;
             q_out[row * D + i] = int8_t(q);
         }
+    }
+}
+
+template <bool MX = false, class In, class Out>
+__global__ void norm_wide(const In *__restrict__ src, const BF *__restrict__ read,
+                          const BF *__restrict__ weight, Out *__restrict__ dst) {
+    constexpr int Stripes = D / 256;
+    constexpr int PerGroup = Stripes / 4;
+    static_assert(Stripes == 12 && PerGroup == 3);
+    const int t = threadIdx.x;
+    const int grp = t >> 8;
+    const int tid = t & 255;
+    const int warp = tid >> 5, lane = tid & 31;
+    src += blockIdx.x * (read ? 3 * D : D);
+    dst += blockIdx.x * D;
+
+    float r_coef[3];
+    if (read) {
+#pragma unroll
+        for (int s = 0; s < 3; ++s)
+            r_coef[s] = bf(sigmoid(float(read[s])));
+    }
+
+    __shared__ float xs[Stripes][256];
+    __shared__ float partial[8];
+    __shared__ float inv_s;
+
+    float x_loc[PerGroup];
+#pragma unroll
+    for (int k = 0; k < PerGroup; ++k) {
+        int j = grp * PerGroup + k;
+        int i = tid + 256 * j;
+        float v = float(src[i]);
+        if (read) {
+            v = 0.f;
+#pragma unroll
+            for (int s = 0; s < 3; ++s)
+                v = fmaf(r_coef[s], float(src[s * D + i]), v);
+        }
+        x_loc[k] = bf(v);
+        xs[j][tid] = x_loc[k];
+    }
+    __syncthreads();
+
+    if (grp == 0) {
+        float sum = 0.f;
+#pragma unroll
+        for (int j = 0; j < Stripes; ++j) {
+            float xv = xs[j][tid];
+            sum = fmaf(xv, xv, sum);
+        }
+        sum = warp_sum(sum);
+        if (!lane)
+            partial[warp] = sum;
+    }
+    __syncthreads();
+
+    if (t < 32) {
+        float v0 = warp_sum(t < 8 ? partial[t] : 0.f);
+        if (!t)
+            inv_s = rsqrtf(v0 / D + 1.e-5f);
+    }
+    __syncthreads();
+
+    float inv = inv_s;
+#pragma unroll
+    for (int k = 0; k < PerGroup; ++k) {
+        int j = grp * PerGroup + k;
+        int i = tid + 256 * j;
+        float result = bf(x_loc[k] * inv * float(weight[i]));
+        dst[i] = Out(MX ? warp_mx(result) : result);
     }
 }
 
@@ -336,11 +496,11 @@ inline void launch_decode_stream_norm(int n, float *streams, const BF *w_write, 
         constexpr bool Q = decltype(q8_t)::value;
         constexpr bool WX = decltype(wx_t)::value;
         if (dst_raw)
-            decode_stream_norm<DoWrite, HasExtra, S, M, Q, WX, true><<<n, 256>>>(
+            decode_stream_norm<DoWrite, HasExtra, S, M, Q, WX, true><<<n, 1024>>>(
                 streams, w_write, w_keep, update, extra, read, weight, dst_x, dst_raw, route_read,
                 route_weight, dst_shortcut, q_out, q_scales);
         else
-            decode_stream_norm<DoWrite, HasExtra, S, M, Q, WX, false><<<n, 256>>>(
+            decode_stream_norm<DoWrite, HasExtra, S, M, Q, WX, false><<<n, 1024>>>(
                 streams, w_write, w_keep, update, extra, read, weight, dst_x, dst_raw, route_read,
                 route_weight, dst_shortcut, q_out, q_scales);
     };
@@ -646,6 +806,20 @@ __global__ void cache_rows(const float *k, const float *v, T *kv, int start, con
     kv[((position ? *position : start) + blockIdx.y) * 512 + i] = fp8(value, scale);
 }
 
+// All E2M1 values, including signed zeros, are exactly representable in half.
+__device__ inline float2 native_pair(uint8_t pair) {
+    __half2 h = __nv_cvt_fp4x2_to_halfraw2(pair, __NV_E2M1);
+    return __half22float2(h);
+}
+
+// Clear negative-zero E2M1 nibbles (0x8 -> 0x0) in 8 packed nibbles so hardware
+// cvt.rn.f16x2.e2m1x2 matches the reference kvalues_mxfp4 (+0) bit-for-bit.
+__device__ __forceinline__ uint32_t sanitize_e2m1x8(uint32_t w) {
+    uint32_t nz = w & 0x77777777u;
+    uint32_t any = (nz | (nz >> 1) | (nz >> 2)) & 0x11111111u;
+    return w & (0x77777777u | (any << 3));
+}
+
 // One element of a 288-byte NVFP4 K/V row, rounded to BF16 like the
 // reference kernel's BF16 cache values.
 __device__ __forceinline__ float nvfp4_kv_element(const uint8_t *row, int elem) {
@@ -656,47 +830,108 @@ __device__ __forceinline__ float nvfp4_kv_element(const uint8_t *row, int elem) 
 
 // Eight contiguous K/V elements. The element offset must be a multiple of 8,
 // so all eight codes share one 16-element sub-block scale.
-__device__ __forceinline__ void nvfp4_kv_load8(const uint8_t *row, int elem, BF out[8]) {
+__device__ __forceinline__ uint4 nvfp4_kv_load8_u4(const uint8_t *row, int elem) {
     const uint8_t *blk = row + (elem / ::nvfp4::QK) * ::nvfp4::BLOCK_BYTES;
     const int sub = (elem % ::nvfp4::QK) / ::nvfp4::SUB;
     const bool high = (elem % ::nvfp4::SUB) >= ::nvfp4::SUB / 2;
-    const float d = ::nvfp4::ue4m3_to_fp32(blk[sub]);
+    const float sc = ::nvfp4::ue4m3_full(blk[sub]);
     const uint8_t *qs = blk + ::nvfp4::SUB_BLOCKS + sub * (::nvfp4::SUB / 2);
-#pragma unroll
-    for (int j = 0; j < 8; ++j) {
-        uint8_t code = high ? (qs[j] >> 4) : (qs[j] & 0x0F);
-        out[j] = BF(d * static_cast<float>(::nvfp4::e2m1_value(code)));
+    uint32_t q0, q1;
+    memcpy(&q0, qs, 4);
+    memcpy(&q1, qs + 4, 4);
+    if (high) {
+        q0 >>= 4;
+        q1 >>= 4;
     }
+    q0 = sanitize_e2m1x8(q0 & 0x0f0f0f0fu);
+    q1 = sanitize_e2m1x8(q1 & 0x0f0f0f0fu);
+    float2 f0 = native_pair(uint8_t(q0 | (q0 >> 4)));
+    float2 f1 = native_pair(uint8_t((q0 >> 16) | (q0 >> 20)));
+    float2 f2 = native_pair(uint8_t(q1 | (q1 >> 4)));
+    float2 f3 = native_pair(uint8_t((q1 >> 16) | (q1 >> 20)));
+    __nv_bfloat162 p[4] = {
+        __floats2bfloat162_rn(sc * f0.x, sc * f0.y),
+        __floats2bfloat162_rn(sc * f1.x, sc * f1.y),
+        __floats2bfloat162_rn(sc * f2.x, sc * f2.y),
+        __floats2bfloat162_rn(sc * f3.x, sc * f3.y),
+    };
+    uint4 v;
+    memcpy(&v, p, sizeof(v));
+    return v;
 }
 
-__device__ __forceinline__ uint4 nvfp4_kv_load8_u4(const uint8_t *row, int elem) {
-    BF values[8];
-    nvfp4_kv_load8(row, elem, values);
-    uint4 v;
-    memcpy(&v, values, sizeof(v));
-    return v;
+__device__ __forceinline__ void nvfp4_kv_load8(const uint8_t *row, int elem, BF out[8]) {
+    uint4 v = nvfp4_kv_load8_u4(row, elem);
+    memcpy(out, &v, sizeof(v));
 }
 
 // Two contiguous BF16 values packed as one 32-bit word, matching the
 // unsigned* view of a legacy BF16 cache row.
 __device__ __forceinline__ unsigned nvfp4_kv_pair(const uint8_t *row, int elem) {
-    BF values[2] = {BF(nvfp4_kv_element(row, elem)),
-                    BF(nvfp4_kv_element(row, elem + 1))};
+    const uint8_t *blk = row + (elem / ::nvfp4::QK) * ::nvfp4::BLOCK_BYTES;
+    const int sub = (elem % ::nvfp4::QK) / ::nvfp4::SUB;
+    const int in_sub = elem % ::nvfp4::SUB;
+    const bool high = in_sub >= ::nvfp4::SUB / 2;
+    const int j = in_sub % (::nvfp4::SUB / 2);
+    const float sc = ::nvfp4::ue4m3_full(blk[sub]);
+    const uint8_t *qs = blk + ::nvfp4::SUB_BLOCKS + sub * (::nvfp4::SUB / 2) + j;
+    uint32_t raw = uint32_t(qs[0]) | (uint32_t(qs[1]) << 8);
+    if (high)
+        raw >>= 4;
+    raw = sanitize_e2m1x8(raw & 0x0f0fu);
+    float2 f = native_pair(uint8_t(raw | (raw >> 4)));
+    __nv_bfloat162 p = __floats2bfloat162_rn(sc * f.x, sc * f.y);
     unsigned bits;
-    memcpy(&bits, values, sizeof(bits));
+    memcpy(&bits, &p, sizeof(bits));
     return bits;
 }
 
+// Decode two pairs (elem, elem+1) and (elem+8, elem+9) from the same
+// 16-element NVFP4 sub-block (elem % 16 in {0, 2, 4, 6}) in one 16-bit load.
+__device__ __forceinline__ void nvfp4_kv_pair_lo_hi(const uint8_t *row, int elem, unsigned &b0,
+                                                    unsigned &b4) {
+    const uint8_t *blk = row + (elem / ::nvfp4::QK) * ::nvfp4::BLOCK_BYTES;
+    const int sub = (elem % ::nvfp4::QK) / ::nvfp4::SUB;
+    const int j = elem % (::nvfp4::SUB / 2);
+    const float sc = ::nvfp4::ue4m3_full(blk[sub]);
+    const uint8_t *qs = blk + ::nvfp4::SUB_BLOCKS + sub * (::nvfp4::SUB / 2) + j;
+    uint16_t raw;
+    memcpy(&raw, qs, 2);
+    uint32_t clean = sanitize_e2m1x8(raw);
+    float2 f0 = native_pair(uint8_t(clean));
+    float2 f1 = native_pair(uint8_t(clean >> 8));
+    __nv_bfloat162 p0 = __floats2bfloat162_rn(sc * f0.x, sc * f1.x);
+    __nv_bfloat162 p4 = __floats2bfloat162_rn(sc * f0.y, sc * f1.y);
+    memcpy(&b0, &p0, sizeof(b0));
+    memcpy(&b4, &p4, sizeof(b4));
+}
+
 // K/V row writer for NVFP4: four K blocks then four V blocks in 288 bytes.
+// One thread per element (512 threads/row, 16 threads per 16-element sub-block).
 __global__ void cache_rows_nvfp4(const float *k, const float *v, uint8_t *kv_layer, int rows_n,
                                  int start, const int *position, const Lane *lanes, int layer) {
-    int t = blockIdx.x * blockDim.x + threadIdx.x;
-    int row = t / ::nvfp4::KV_ROW_BLOCKS, block = t % ::nvfp4::KV_ROW_BLOCKS;
+    int row = blockIdx.x;
     if (row >= rows_n)
         return;
-    const float *src = block < ::nvfp4::KV_BLOCKS
-                           ? k + size_t(row) * 256 + block * ::nvfp4::QK
-                           : v + size_t(row) * 256 + (block - ::nvfp4::KV_BLOCKS) * ::nvfp4::QK;
+    int t = threadIdx.x;
+    int block = t >> 6;
+    int sub = (t >> 4) & 3;
+    int in_sub = t & 15;
+    float x = block < ::nvfp4::KV_BLOCKS
+                  ? k[size_t(row) * 256 + block * ::nvfp4::QK + (t & 63)]
+                  : v[size_t(row) * 256 + (block - ::nvfp4::KV_BLOCKS) * ::nvfp4::QK + (t & 63)];
+    unsigned mask = (t & 16) ? 0xffff0000u : 0x0000ffffu;
+    float amax = fabsf(x);
+    if (!(amax >= 0.f))
+        amax = 0.f;
+#pragma unroll
+    for (int d = 8; d; d >>= 1)
+        amax = fmaxf(amax, __shfl_xor_sync(mask, amax, d));
+    uint8_t ue = ::nvfp4::fp32_to_ue4m3(amax / 6.0f);
+    float scale = ::nvfp4::ue4m3_to_fp32(ue);
+    uint8_t code = ::nvfp4::e2m1_index(x, scale);
+    uint8_t hi = __shfl_xor_sync(mask, code, 8);
+
     uint8_t *dst;
     if (lanes) {
         const auto &l = lanes[row];
@@ -707,16 +942,19 @@ __global__ void cache_rows_nvfp4(const float *k, const float *v, uint8_t *kv_lay
         int lrow = (position ? *position : start) + row;
         dst = kv_layer + size_t(lrow) * ::nvfp4::KV_ROW_BYTES;
     }
-    ::nvfp4::quantize_block(src,
-                            reinterpret_cast<::nvfp4::Block *>(dst + block * ::nvfp4::BLOCK_BYTES));
+    auto *blk = reinterpret_cast<::nvfp4::Block *>(dst + block * ::nvfp4::BLOCK_BYTES);
+    if (!in_sub)
+        blk->d[sub] = ue;
+    if (in_sub < 8)
+        blk->qs[sub * 8 + in_sub] = uint8_t(code | (hi << 4));
 }
 
 inline void write_cache_rows_nvfp4(const float *k, const float *v, uint8_t *kv_layer, int n,
                                    int start, const int *position, const Lane *lanes = nullptr,
                                    int layer = 0) {
-    int total = n * ::nvfp4::KV_ROW_BLOCKS;
-    cache_rows_nvfp4<<<(total + 127) / 128, 128>>>(k, v, kv_layer, n, start, position, lanes,
-                                                   layer);
+    if (n <= 0)
+        return;
+    cache_rows_nvfp4<<<n, 512>>>(k, v, kv_layer, n, start, position, lanes, layer);
 }
 
 // Up to WINDOW positions the DSA top-k includes the whole causal prefix.
@@ -1121,11 +1359,6 @@ template <int Cols> __global__ void pack_experts(uint8_t *w, uint8_t *scales) {
         memcpy(__builtin_assume_aligned(scales + 4 * t, 4), &factors[(t % 8) * stripes + t / 8], 4);
 }
 
-// All E2M1 values, including signed zeros, are exactly representable in half.
-__device__ inline float2 native_pair(uint8_t pair) {
-    __half2 h = __nv_cvt_fp4x2_to_halfraw2(pair, __NV_E2M1);
-    return __half22float2(h);
-}
 template <bool Routed> __device__ inline float activation(float x);
 
 // The expert id selects a matrix on device. No expansion of the 512 banks
@@ -1267,26 +1500,16 @@ __global__ void project(const uint8_t *__restrict__ packed, const uint8_t *__res
 #pragma unroll
         for (int h = 0; h < 2; h++) {
             int k = base + (warp + 16 * h) * 8;
-            alignas(16) float act[8];
-            memcpy(act, __builtin_assume_aligned(x + k, 16), sizeof(act));
-            uint32_t u[8];
-            memcpy(u, act, sizeof(u));
-            if (((u[0] | u[1] | u[2] | u[3] | u[4] | u[5] | u[6] | u[7]) & 0x7fffffffu) == 0u)
-                continue;
             int scale = k / 128 * 32 + k / 32 % 4 + row % 8 * 4;
             float lo = ue8m0(factors[row / 8][scale]), hi = ue8m0(factors[row / 8 + 1][scale]);
-            uint8_t wb[8];
-#pragma unroll
-            for (int j = 0; j < 8; j++) {
-                if (act[j] != 0.f)
-                    wb[j] = __ldcs(w + k * 4 + j * panel_bytes);
-            }
+            alignas(16) float act[8];
+            memcpy(act, __builtin_assume_aligned(x + k, 16), sizeof(act));
             float2 dot = {};
 #pragma unroll
             for (int j = 0; j < 8; j++) {
                 float a = act[j];
                 if (a != 0.f) {
-                    float2 f = native_pair(wb[j]);
+                    float2 f = native_pair(w[k * 4 + j * panel_bytes]);
                     dot.x = fmaf(f.x, a, dot.x);
                     dot.y = fmaf(f.y, a, dot.y);
                 }

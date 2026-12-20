@@ -596,6 +596,19 @@ inline void project(int v, int n, const uint8_t *w1, const uint8_t *s1, const ui
     else
         pair(on, normal, off, off);
 }
+
+// GB10 default: keep W1 at L2-friendly grid (4, tiles, 16) while enabling
+// fixed dimensions, expert-ordered intermediate packing, and vectorized W2 stores.
+template <bool Columns = false>
+inline void project_gb10(int n, const uint8_t *w1, const uint8_t *s1, const uint8_t *w2,
+                         const uint8_t *s2, const uint8_t *x, const Groups *groups, uint8_t *mid,
+                         BF *y) {
+    int tiles = group_limit(n, 16);
+    grouped_fp4<false, true, 16, true><<<dim3(4, tiles, 16), 128>>>(w1, s1, x, groups, mid, 4096,
+                                                                    768);
+    grouped_fp4<true, true, 16, true, true, Columns><<<dim3(12, tiles), 128>>>(w2, s2, mid, groups,
+                                                                               y, 768, 4096);
+}
 } // namespace prefill_trial
 
 template <int N> struct alignas(16) Rows {

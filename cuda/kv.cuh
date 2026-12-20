@@ -107,6 +107,18 @@ __host__ __device__ inline float ue4m3_to_fp32(uint8_t x) {
 #endif
 }
 
+// Full-scale UE4M3 decode (2x ue4m3_to_fp32) for pairing with hardware E2M1
+// conversion (which returns exact half-valued FP4 codes instead of doubled ints).
+__host__ __device__ inline float ue4m3_full(uint8_t x) {
+#ifdef __CUDA_ARCH__
+    unsigned bits = x & 127;
+    float normal = __uint_as_float((120u << 23) + (bits << 20));
+    return x == 0x7f ? 0.f : bits < 8 ? float(bits) * 0x1p-9f : normal;
+#else
+    return ue4m3_to_fp32(x) * 2.0f;
+#endif
+}
+
 // ggml-impl.h:573-610: scalar UE4M3 rounding and saturation. The scalar
 // reference uses half-up scaling in the subnormal range and bit-directed
 // rounding for normal values, so the CUDA path mirrors those exact steps.
@@ -144,13 +156,18 @@ __host__ __device__ inline uint8_t fp32_to_ue4m3(float x) {
 
 // ggml-quants.c:334-345 best_index_mxfp4: choose the code minimizing
 // |kvalues[i] * d - x|, keeping the first index on ties.
+// Since d >= 0, opposite-sign codes have |k*d - x| = k*d + |x| >= |0*d - x|,
+// so only index 0 and the 7 same-sign nonzero codes can ever strictly beat 0.
 __host__ __device__ inline uint8_t e2m1_index(float x, float d) {
     int best_index = 0;
-    float best_err = fabsf(static_cast<float>(e2m1_value(0)) * d - x);
-    for (int i = 1; i < 16; i++) {
-        float err = fabsf(static_cast<float>(e2m1_value(i)) * d - x);
+    float best_err = fabsf(x);
+    int base = x < 0.0f ? 8 : 0;
+#pragma unroll
+    for (int i = 1; i < 8; i++) {
+        int code = base + i;
+        float err = fabsf(static_cast<float>(e2m1_value(code)) * d - x);
         if (err < best_err) {
-            best_index = i;
+            best_index = code;
             best_err = err;
         }
     }

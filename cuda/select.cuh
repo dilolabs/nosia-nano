@@ -79,70 +79,78 @@ __global__ void score(const BF *__restrict__ query, const BF *__restrict__ keys,
     int t = threadIdx.x, warp = t / 32, r = t / 4 % 8, sub = t % 4;
     // Sweep the small query panel first, reusing a key tile from L2.
     int first = Decode ? 0 : blockIdx.x * 16;
-    int base = Decode ? (blockIdx.x * 4 + warp) * 32 : blockIdx.y * 64;
-    if (length <= WINDOW || base >= min(length, start + first + 16))
+    int key_limit = min(length, start + first + 16);
+    if (length <= WINDOW)
         return;
     if (lanes)
         keys = lanes[dest].keys + layer * lanes[dest].capacity * 128;
     __shared__ uint4 cache[Decode ? 1 : 128 * 16];
-    if constexpr (!Decode) {
-#pragma unroll
-        for (int i = t; i < 128 * 16; i += 128) {
-            int row = i / 16, col = i % 16;
-            int q = first + row / 32 * 8 + row % 8;
-            int head = min(q, n - 1) * 4 + row / 8 % 4;
-            const BF *src =
-                row < 64 ? query + head * 128 : keys + min(base + row - 64, length - 1) * 128;
-            cache[slot(row, col)] = load8(src + col * 8);
-        }
-        __syncthreads();
-    }
     int row = first + (Decode ? 0 : warp / 2 * 8) + r;
-    int key = base + (Decode ? 0 : warp % 2 * 32);
-    float acc[2][4][4] = {};
+    float w[4];
+    bool active_row = row < n && start + row >= WINDOW;
+    if (active_row) {
 #pragma unroll
-    for (int p = 0; p < 4; p++) {
-        int col = p * 4 + sub;
-        uint4 q[4], k[4];
+        for (int h = 0; h < 4; h++)
+            w[h] = float(weights[row * 4 + h]);
+    }
+    int base_start = Decode ? (blockIdx.x * 4 + warp) * 32 : blockIdx.y * 64;
+    int base_step = Decode ? gridDim.x * 128 : key_limit;
+    for (int base = base_start; base < key_limit; base += base_step) {
+        if constexpr (!Decode) {
 #pragma unroll
-        for (int i = 0; i < 4; i++) {
-            if constexpr (Decode) {
-                q[i] = load8(query + (min(row, n - 1) * 4 + i) * 128 + col * 8);
-                k[i] = load8(keys + min(key + i * 8 + r, length - 1) * 128 + col * 8);
-            } else {
-                q[i] = cache[slot(warp / 2 * 32 + r + i * 8, col)];
-                k[i] = cache[slot(64 + warp % 2 * 32 + r + i * 8, col)];
+            for (int i = t; i < 128 * 16; i += 128) {
+                int c_row = i / 16, col = i % 16;
+                int q = first + c_row / 32 * 8 + c_row % 8;
+                int head = min(q, n - 1) * 4 + c_row / 8 % 4;
+                const BF *src =
+                    c_row < 64 ? query + head * 128
+                               : keys + min(base + c_row - 64, length - 1) * 128;
+                cache[slot(c_row, col)] = load8(src + col * 8);
             }
+            __syncthreads();
         }
+        int key = base + (Decode ? 0 : warp % 2 * 32);
+        float acc[2][4][4] = {};
 #pragma unroll
-        for (int h = 0; h < 2; h++) {
-            uint4 a = q[2 * h], b = q[2 * h + 1];
+        for (int p = 0; p < 4; p++) {
+            int col = p * 4 + sub;
+            uint4 q[4], k[4];
 #pragma unroll
             for (int i = 0; i < 4; i++) {
-                mma(acc[h][i], a.x, b.x, a.y, b.y, k[i].x, k[i].y);
-                mma(acc[h][i], a.z, b.z, a.w, b.w, k[i].z, k[i].w);
+                if constexpr (Decode) {
+                    q[i] = load8(query + (min(row, n - 1) * 4 + i) * 128 + col * 8);
+                    k[i] = load8(keys + min(key + i * 8 + r, length - 1) * 128 + col * 8);
+                } else {
+                    q[i] = cache[slot(warp / 2 * 32 + r + i * 8, col)];
+                    k[i] = cache[slot(64 + warp % 2 * 32 + r + i * 8, col)];
+                }
+            }
+#pragma unroll
+            for (int h = 0; h < 2; h++) {
+                uint4 a = q[2 * h], b = q[2 * h + 1];
+#pragma unroll
+                for (int i = 0; i < 4; i++) {
+                    mma(acc[h][i], a.x, b.x, a.y, b.y, k[i].x, k[i].y);
+                    mma(acc[h][i], a.z, b.z, a.w, b.w, k[i].z, k[i].w);
+                }
             }
         }
-    }
-    if (row >= n || start + row < WINDOW)
-        return;
-    float w[4];
+        if (active_row) {
 #pragma unroll
-    for (int h = 0; h < 4; h++)
-        w[h] = float(weights[row * 4 + h]);
+            for (int i = 0; i < 4; i++) {
+                unsigned pair[2];
 #pragma unroll
-    for (int i = 0; i < 4; i++) {
-        unsigned pair[2];
+                for (int j = 0; j < 2; j++) {
+                    float s = 0;
 #pragma unroll
-        for (int j = 0; j < 2; j++) {
-            float s = 0;
-#pragma unroll
-            for (int h = 0; h < 4; h++)
-                s = fmaf(w[h], fmaxf(acc[h / 2][i][2 * (h % 2) + j], 0.f), s);
-            pair[j] = ordered(s);
+                    for (int h = 0; h < 4; h++)
+                        s = fmaf(w[h], fmaxf(acc[h / 2][i][2 * (h % 2) + j], 0.f), s);
+                    pair[j] = ordered(s);
+                }
+                auto *dst = ws->scores[dest + row] + key + i * 8 + sub * 2;
+                memcpy(__builtin_assume_aligned(dst, 8), pair, 8);
+            }
         }
-        auto *dst = ws->scores[dest + row] + key + i * 8 + sub * 2;
-        memcpy(__builtin_assume_aligned(dst, 8), pair, 8);
     }
 }
 
@@ -166,71 +174,78 @@ __global__ void score_nvfp4(const BF *__restrict__ query, const uint8_t *__restr
     int length = start + n;
     int t = threadIdx.x, warp = t / 32, r = t / 4 % 8, sub = t % 4;
     int first = Decode ? 0 : blockIdx.x * 16;
-    int base = Decode ? (blockIdx.x * 4 + warp) * 32 : blockIdx.y * 64;
-    if (length <= WINDOW || base >= min(length, start + first + 16))
+    int key_limit = min(length, start + first + 16);
+    if (length <= WINDOW)
         return;
     __shared__ uint4 cache[Decode ? 1 : 128 * 16];
-    if constexpr (!Decode) {
-#pragma unroll
-        for (int i = t; i < 128 * 16; i += 128) {
-            int row = i / 16, col = i % 16;
-            int q = first + row / 32 * 8 + row % 8;
-            int head = min(q, n - 1) * 4 + row / 8 % 4;
-            if (row < 64)
-                cache[slot(row, col)] = load8(query + head * 128 + col * 8);
-            else
-                cache[slot(row, col)] = nvfp4_kv_load8_u4(
-                    keys + min(base + row - 64, length - 1) * ::nvfp4::KEY_STRIDE, col * 8);
-        }
-        __syncthreads();
-    }
     int row = first + (Decode ? 0 : warp / 2 * 8) + r;
-    int key = base + (Decode ? 0 : warp % 2 * 32);
-    float acc[2][4][4] = {};
+    float w[4];
+    bool active_row = row < n && start + row >= WINDOW;
+    if (active_row) {
 #pragma unroll
-    for (int p = 0; p < 4; p++) {
-        int col = p * 4 + sub;
-        uint4 q[4], k[4];
+        for (int h = 0; h < 4; h++)
+            w[h] = float(weights[row * 4 + h]);
+    }
+    int base_start = Decode ? (blockIdx.x * 4 + warp) * 32 : blockIdx.y * 64;
+    int base_step = Decode ? gridDim.x * 128 : key_limit;
+    for (int base = base_start; base < key_limit; base += base_step) {
+        if constexpr (!Decode) {
 #pragma unroll
-        for (int i = 0; i < 4; i++) {
-            if constexpr (Decode) {
-                q[i] = load8(query + (min(row, n - 1) * 4 + i) * 128 + col * 8);
-                k[i] = nvfp4_kv_load8_u4(
-                    keys + min(key + i * 8 + r, length - 1) * ::nvfp4::KEY_STRIDE, col * 8);
-            } else {
-                q[i] = cache[slot(warp / 2 * 32 + r + i * 8, col)];
-                k[i] = cache[slot(64 + warp % 2 * 32 + r + i * 8, col)];
+            for (int i = t; i < 128 * 16; i += 128) {
+                int c_row = i / 16, col = i % 16;
+                int q = first + c_row / 32 * 8 + c_row % 8;
+                int head = min(q, n - 1) * 4 + c_row / 8 % 4;
+                if (c_row < 64)
+                    cache[slot(c_row, col)] = load8(query + head * 128 + col * 8);
+                else
+                    cache[slot(c_row, col)] = nvfp4_kv_load8_u4(
+                        keys + min(base + c_row - 64, length - 1) * ::nvfp4::KEY_STRIDE, col * 8);
             }
+            __syncthreads();
         }
+        int key = base + (Decode ? 0 : warp % 2 * 32);
+        float acc[2][4][4] = {};
 #pragma unroll
-        for (int h = 0; h < 2; h++) {
-            uint4 a = q[2 * h], b = q[2 * h + 1];
+        for (int p = 0; p < 4; p++) {
+            int col = p * 4 + sub;
+            uint4 q[4], k[4];
 #pragma unroll
             for (int i = 0; i < 4; i++) {
-                mma(acc[h][i], a.x, b.x, a.y, b.y, k[i].x, k[i].y);
-                mma(acc[h][i], a.z, b.z, a.w, b.w, k[i].z, k[i].w);
+                if constexpr (Decode) {
+                    q[i] = load8(query + (min(row, n - 1) * 4 + i) * 128 + col * 8);
+                    k[i] = nvfp4_kv_load8_u4(
+                        keys + min(key + i * 8 + r, length - 1) * ::nvfp4::KEY_STRIDE, col * 8);
+                } else {
+                    q[i] = cache[slot(warp / 2 * 32 + r + i * 8, col)];
+                    k[i] = cache[slot(64 + warp % 2 * 32 + r + i * 8, col)];
+                }
+            }
+#pragma unroll
+            for (int h = 0; h < 2; h++) {
+                uint4 a = q[2 * h], b = q[2 * h + 1];
+#pragma unroll
+                for (int i = 0; i < 4; i++) {
+                    mma(acc[h][i], a.x, b.x, a.y, b.y, k[i].x, k[i].y);
+                    mma(acc[h][i], a.z, b.z, a.w, b.w, k[i].z, k[i].w);
+                }
             }
         }
-    }
-    if (row >= n || start + row < WINDOW)
-        return;
-    float w[4];
+        if (active_row) {
 #pragma unroll
-    for (int h = 0; h < 4; h++)
-        w[h] = float(weights[row * 4 + h]);
+            for (int i = 0; i < 4; i++) {
+                unsigned pair[2];
 #pragma unroll
-    for (int i = 0; i < 4; i++) {
-        unsigned pair[2];
+                for (int j = 0; j < 2; j++) {
+                    float s = 0;
 #pragma unroll
-        for (int j = 0; j < 2; j++) {
-            float s = 0;
-#pragma unroll
-            for (int h = 0; h < 4; h++)
-                s = fmaf(w[h], fmaxf(acc[h / 2][i][2 * (h % 2) + j], 0.f), s);
-            pair[j] = ordered(s);
+                    for (int h = 0; h < 4; h++)
+                        s = fmaf(w[h], fmaxf(acc[h / 2][i][2 * (h % 2) + j], 0.f), s);
+                    pair[j] = ordered(s);
+                }
+                auto *dst = ws->scores[dest + row] + key + i * 8 + sub * 2;
+                memcpy(__builtin_assume_aligned(dst, 8), pair, 8);
+            }
         }
-        auto *dst = ws->scores[dest + row] + key + i * 8 + sub * 2;
-        memcpy(__builtin_assume_aligned(dst, 8), pair, 8);
     }
 }
 
@@ -433,15 +448,71 @@ __device__ inline int row_length(int start, const int *position, int row, const 
     return lanes ? lanes[row].position + 1 : (position ? *position : start) + row + 1;
 }
 
+__device__ inline void histogram_strided(const unsigned *scores, int length, int part, int stride,
+                                         int shift, Cut cut, int *hist) {
+    int t = threadIdx.x;
+    for (int i = t; i < bins; i += threads)
+        hist[i] = 0;
+    __syncthreads();
+    unsigned mask = shift == 21 ? 0 : shift == 10 ? ~0u << 21 : ~0u << 10;
+#pragma unroll 4
+    for (int i = t + part * threads; i < length; i += threads * stride) {
+        unsigned value = scores[i];
+        if ((value & mask) == cut.value)
+            atomicAdd(&hist[(value >> shift) & (bins - 1)], 1);
+    }
+    __syncthreads();
+}
+
+__device__ __forceinline__ int decode_active_parts(int length, int max_parts) {
+    if (length <= 8192)
+        return 1;
+    int want = length <= 16384 ? 4 : length <= 65536 ? 8 : length <= 262144 ? 16 : max_parts;
+    return min(want, max_parts);
+}
+
+__global__ void decode_single_cut(Workspace *ws, int start, const int *position,
+                                  const Lane *lanes) {
+    __shared__ int hist[bins];
+    int row = blockIdx.x, length = row_length(start, position, row, lanes);
+    if (length <= WINDOW)
+        return;
+    Cut cut{0, WINDOW};
+    for (int digit = 0; digit < 3; digit++) {
+        int shift = digit == 0 ? 21 : digit == 1 ? 10 : 0;
+        histogram<1>(ws->scores[row], length, 0, shift, cut, hist);
+        cut = choose(hist, shift, cut);
+    }
+    if (!threadIdx.x)
+        ws->cuts[row] = cut;
+}
+
 template <int Parts>
 __global__ void decode_hist(Workspace *ws, int start, const int *position, int shift,
                             const Lane *lanes) {
-    __shared__ int hist[bins];
     int row = blockIdx.y, length = row_length(start, position, row, lanes);
     if (length <= WINDOW)
         return;
+    int active = decode_active_parts(length, Parts);
+    if (active == 1) {
+        if (blockIdx.x != 0 || shift != 21)
+            return;
+        __shared__ int hist[bins];
+        Cut cut{0, WINDOW};
+        for (int digit = 0; digit < 3; digit++) {
+            int sh = digit == 0 ? 21 : digit == 1 ? 10 : 0;
+            histogram<1>(ws->scores[row], length, 0, sh, cut, hist);
+            cut = choose(hist, sh, cut);
+        }
+        if (!threadIdx.x)
+            ws->cuts[row] = cut;
+        return;
+    }
+    if (blockIdx.x >= active)
+        return;
+    __shared__ int hist[bins];
     Cut cut = shift == 21 ? Cut{0, WINDOW} : ws->cuts[row];
-    histogram<Parts>(ws->scores[row], length, blockIdx.x, shift, cut, hist);
+    histogram_strided(ws->scores[row], length, blockIdx.x, active, shift, cut, hist);
     for (int i = threadIdx.x; i < bins; i += threads)
         ws->hist[row][blockIdx.x][i] = hist[i];
 }
@@ -449,15 +520,17 @@ __global__ void decode_hist(Workspace *ws, int start, const int *position, int s
 template <int Parts>
 __global__ void decode_cut(Workspace *ws, int start, const int *position, int shift,
                            const Lane *lanes) {
-    __shared__ int hist[bins];
-    int row = blockIdx.x;
-    if (row_length(start, position, row, lanes) <= WINDOW)
+    int row = blockIdx.x, length = row_length(start, position, row, lanes);
+    if (length <= WINDOW)
         return;
+    int active = decode_active_parts(length, Parts);
+    if (active == 1)
+        return;
+    __shared__ int hist[bins];
     Cut cut = shift == 21 ? Cut{0, WINDOW} : ws->cuts[row];
     for (int i = threadIdx.x; i < bins; i += threads) {
         int total = 0;
-#pragma unroll
-        for (int p = 0; p < Parts; p++)
+        for (int p = 0; p < active; p++)
             total += ws->hist[row][p][i];
         hist[i] = total;
     }
@@ -556,15 +629,16 @@ inline void select_dsa(const BF *query, const void *keys, const BF *weights, int
         int first = start + offset;
         bool prune = rows > 8 && first >= dsa::prune_start;
         if (rows <= 8) {
+            int score_blocks = std::min((length + 127) / 128, 192);
             if (nvfp4)
-                dsa::score_nvfp4<true><<<dim3((length + 127) / 128, lanes ? rows : 1), 128>>>(
+                dsa::score_nvfp4<true><<<dim3(score_blocks, lanes ? rows : 1), 128>>>(
                     q, static_cast<const uint8_t *>(keys), w, ws, rows, first, position, lanes,
                     layer);
             else
-                dsa::score<true><<<dim3((length + 127) / 128, lanes ? rows : 1), 128>>>(
+                dsa::score<true><<<dim3(score_blocks, lanes ? rows : 1), 128>>>(
                     q, static_cast<const BF *>(keys), w, ws, rows, first, position, lanes, layer);
             if (limit == dsa::compact)
-                dsa::decode_threshold<8>(ws, rows, first, position, lanes);
+                dsa::decode_single_cut<<<rows, dsa::threads>>>(ws, first, position, lanes);
             else
                 dsa::decode_threshold<dsa::parts>(ws, rows, first, position, lanes);
         } else {

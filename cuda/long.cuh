@@ -39,6 +39,81 @@ __global__ void index_norm(const T *src, const BF *weight, const BF *bias, T *ou
     }
 }
 
+// 1024-thread LayerNorm for decode (Width == D == 3072), bitwise identical to
+// index_norm<D><<<n, 256>>>.
+template <class T>
+__global__ void index_norm_wide(const T *__restrict__ src, const BF *__restrict__ weight,
+                                const BF *__restrict__ bias, T *__restrict__ out) {
+    constexpr int Stripes = D / 256;
+    constexpr int PerGroup = Stripes / 4;
+    static_assert(Stripes == 12 && PerGroup == 3);
+    const int t = threadIdx.x;
+    const int grp = t >> 8;
+    const int tid = t & 255;
+    const int warp = tid >> 5, lane = tid & 31;
+    src += blockIdx.x * D;
+    out += blockIdx.x * D;
+
+    __shared__ float xs[Stripes][256];
+    __shared__ float partial[8];
+    __shared__ float mean_s, inv_s;
+
+    float v_loc[PerGroup];
+#pragma unroll
+    for (int k = 0; k < PerGroup; ++k) {
+        int j = grp * PerGroup + k;
+        v_loc[k] = float(src[tid + 256 * j]);
+        xs[j][tid] = v_loc[k];
+    }
+    __syncthreads();
+
+    if (grp == 0) {
+        float sum = 0.f;
+#pragma unroll
+        for (int j = 0; j < Stripes; ++j)
+            sum += xs[j][tid];
+        sum = warp_sum(sum);
+        if (!lane)
+            partial[warp] = sum;
+    }
+    __syncthreads();
+    if (t < 32) {
+        float total = warp_sum(t < 8 ? partial[t] : 0.f);
+        if (!t)
+            mean_s = total / D;
+    }
+    __syncthreads();
+
+    float mean = mean_s;
+    if (grp == 0) {
+        float sum = 0.f;
+#pragma unroll
+        for (int j = 0; j < Stripes; ++j) {
+            float v = xs[j][tid] - mean;
+            sum = fmaf(v, v, sum);
+        }
+        sum = warp_sum(sum);
+        if (!lane)
+            partial[warp] = sum;
+    }
+    __syncthreads();
+    if (t < 32) {
+        float total = warp_sum(t < 8 ? partial[t] : 0.f);
+        if (!t)
+            inv_s = rsqrtf(total / D + 1.e-6f);
+    }
+    __syncthreads();
+
+    float inv = inv_s;
+#pragma unroll
+    for (int k = 0; k < PerGroup; ++k) {
+        int j = grp * PerGroup + k;
+        int i = tid + 256 * j;
+        float x = bf(fmaf((v_loc[k] - mean) * inv, float(weight[i]), float(bias[i])));
+        out[i] = T(warp_mx(x));
+    }
+}
+
 template <class T>
 __global__ void index_fp8(const T *src, BF *out, int start, const int *position,
                           const Lane *lanes = nullptr, int layer = 0) {
@@ -57,14 +132,30 @@ __global__ void index_fp8(const T *src, BF *out, int start, const int *position,
 
 // DSA index key writer for NVFP4: two 64-element blocks in 72 bytes, with
 // an 80-byte row stride whose eight trailing padding bytes are cleared.
+// One thread per element (128 threads/row, 16 threads per 16-element sub-block).
 template <class T>
 __global__ void index_nvfp4(const T *src, uint8_t *out, int rows_n, int start,
                             const int *position, const Lane *lanes, int layer) {
-    int t = blockIdx.x * blockDim.x + threadIdx.x;
-    int row = t / ::nvfp4::KEY_BLOCKS, part = t % ::nvfp4::KEY_BLOCKS;
+    int row = blockIdx.x;
     if (row >= rows_n)
         return;
-    const T *values = src + size_t(row) * 128 + part * ::nvfp4::QK;
+    int t = threadIdx.x;
+    int part = t >> 6;
+    int sub = (t >> 4) & 3;
+    int in_sub = t & 15;
+    float x = float(src[size_t(row) * 128 + t]);
+    unsigned mask = (t & 16) ? 0xffff0000u : 0x0000ffffu;
+    float amax = fabsf(x);
+    if (!(amax >= 0.f))
+        amax = 0.f;
+#pragma unroll
+    for (int d = 8; d; d >>= 1)
+        amax = fmaxf(amax, __shfl_xor_sync(mask, amax, d));
+    uint8_t ue = ::nvfp4::fp32_to_ue4m3(amax / 6.0f);
+    float scale = ::nvfp4::ue4m3_to_fp32(ue);
+    uint8_t code = ::nvfp4::e2m1_index(x, scale);
+    uint8_t hi = __shfl_xor_sync(mask, code, 8);
+
     uint8_t *dst;
     if (lanes) {
         const auto &l = lanes[row];
@@ -75,27 +166,21 @@ __global__ void index_nvfp4(const T *src, uint8_t *out, int rows_n, int start,
         int lrow = (position ? *position : start) + row;
         dst = out + size_t(lrow) * ::nvfp4::KEY_STRIDE;
     }
-    auto *block = reinterpret_cast<::nvfp4::Block *>(dst + part * ::nvfp4::BLOCK_BYTES);
-    if constexpr (std::is_same_v<T, float>) {
-        ::nvfp4::quantize_block(values, block);
-    } else {
-        float x[::nvfp4::QK];
-#pragma unroll
-        for (int j = 0; j < ::nvfp4::QK; ++j)
-            x[j] = float(values[j]);
-        ::nvfp4::quantize_block(x, block);
-    }
-    if (!part) {
-        for (int j = ::nvfp4::KEY_ROW_BYTES; j < ::nvfp4::KEY_STRIDE; ++j)
-            dst[j] = 0;
-    }
+    auto *blk = reinterpret_cast<::nvfp4::Block *>(dst + part * ::nvfp4::BLOCK_BYTES);
+    if (!in_sub)
+        blk->d[sub] = ue;
+    if (in_sub < 8)
+        blk->qs[sub * 8 + in_sub] = uint8_t(code | (hi << 4));
+    if (t < int(::nvfp4::KEY_STRIDE - ::nvfp4::KEY_ROW_BYTES))
+        dst[::nvfp4::KEY_ROW_BYTES + t] = 0;
 }
 
 template <class T>
 inline void write_index_nvfp4(const T *src, uint8_t *out, int n, int start,
                               const int *position, const Lane *lanes = nullptr, int layer = 0) {
-    int total = n * ::nvfp4::KEY_BLOCKS;
-    index_nvfp4<T><<<(total + 127) / 128, 128>>>(src, out, n, start, position, lanes, layer);
+    if (n <= 0)
+        return;
+    index_nvfp4<T><<<n, 128>>>(src, out, n, start, position, lanes, layer);
 }
 
 #ifdef CHECK_SPARSE_REFERENCE

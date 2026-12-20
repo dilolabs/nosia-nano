@@ -60,8 +60,8 @@ __global__ void score_nvfp4(const BF *__restrict__ q, const uint8_t *__restrict_
     for (int i = 0; i < 128; i += 8) {
         unsigned a0 = query[i], a1 = query[i + 8 * stride], a2 = query[i + 4],
                  a3 = query[i + 8 * stride + 4];
-        unsigned b0 = nvfp4_kv_pair(kr, d + 2 * i);
-        unsigned b4 = nvfp4_kv_pair(kr, d + 2 * i + 8);
+        unsigned b0, b4;
+        nvfp4_kv_pair_lo_hi(kr, d + 2 * i, b0, b4);
         asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
                      "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
                      : "+f"(v[0]), "+f"(v[1]), "+f"(v[2]), "+f"(v[3])

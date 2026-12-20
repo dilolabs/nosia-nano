@@ -112,36 +112,54 @@ inline void launch(int mode, bool dense, const float *q, const BF *kv, float *ou
 }
 
 // NVFP4 cache variants with the same reduction and accumulation order.
+// Keep 8 query heads in registers per warp (4 warps/CTA, 2 head-groups),
+// halving K loads vs Heads=4 while using hardware E2M1 pair conversion.
 template <bool Dense, int Heads>
-__global__ void score_nvfp4(const float *__restrict__ q, const uint8_t *kv,
+__global__ void score_nvfp4(const float *__restrict__ q, const uint8_t *__restrict__ kv,
                             float *__restrict__ scores, const int *position,
-                            const int *selected, const Lane *lanes, int layer) {
-    int row = blockIdx.y;
+                            const int *__restrict__ selected, const Lane *lanes, int layer) {
+    const int row = blockIdx.y;
     int length = lanes ? lanes[row].position + 1 : *position + row + 1;
+    const int limit = min(length, WINDOW);
+    int key = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    if (key >= limit)
+        return;
     const uint8_t *base = kv;
     if (lanes)
         base = reinterpret_cast<const uint8_t *>(lanes[row].kv) +
                size_t(layer) * lanes[row].capacity * ::nvfp4::KV_ROW_BYTES;
-    int lane = threadIdx.x % 32, first = row * 16 + blockIdx.z * Heads;
-    int key = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
-    if (key >= length)
-        return;
+    const int lane = threadIdx.x & 31;
+    const int first = row * 16 + blockIdx.z * Heads;
     float query[Heads][8];
 #pragma unroll
     for (int h = 0; h < Heads; ++h)
 #pragma unroll
         for (int i = 0; i < 8; ++i)
             query[h][i] = q[(first + h) * 256 + i * 32 + lane];
-    for (; key < min(length, WINDOW); key += gridDim.x * blockDim.x / 32) {
-        int idx = !Dense && length > WINDOW ? selected[row * WINDOW + key] : key;
+    const int sub_bit = lane >> 4;
+    const int high_nib = (lane >> 3) & 1;
+    const int j = lane & 7;
+    const int stride = (gridDim.x * blockDim.x) >> 5;
+    const int *row_sel = selected + row * WINDOW;
+    for (; key < limit; key += stride) {
+        int idx = !Dense && length > WINDOW ? row_sel[key] : key;
         const uint8_t *kr = base + size_t(idx) * ::nvfp4::KV_ROW_BYTES;
         float dot[Heads] = {};
 #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            float k = nvfp4_kv_element(kr, i * 32 + lane);
+        for (int b = 0; b < 4; ++b) {
+            const uint8_t *blk = kr + b * ::nvfp4::BLOCK_BYTES;
 #pragma unroll
-            for (int h = 0; h < Heads; ++h)
-                dot[h] = fmaf(query[h][i], k, dot[h]);
+            for (int p = 0; p < 2; ++p) {
+                int sub = p * 2 + sub_bit;
+                float sc = ::nvfp4::ue4m3_full(blk[sub]);
+                uint8_t byte = uint8_t(sanitize_e2m1x8(blk[::nvfp4::SUB_BLOCKS + sub * 8 + j]));
+                float2 f = native_pair(byte);
+                float k = float(BF(sc * (high_nib ? f.y : f.x)));
+                int idx_i = b * 2 + p;
+#pragma unroll
+                for (int h = 0; h < Heads; ++h)
+                    dot[h] = fmaf(query[h][idx_i], k, dot[h]);
+            }
         }
 #pragma unroll
         for (int h = 0; h < Heads; ++h) {
@@ -150,12 +168,6 @@ __global__ void score_nvfp4(const float *__restrict__ q, const uint8_t *kv,
                 scores[(first + h) * WINDOW + key] = value;
         }
     }
-}
-
-__device__ __forceinline__ float ue4m3_full(uint8_t x) {
-    unsigned bits = x & 127;
-    float normal = __uint_as_float((120u << 23) + (bits << 20));
-    return x == 0x7f ? 0.f : bits < 8 ? float(bits) * 0x1p-9f : normal;
 }
 
 // Exact 256-thread softmax reduction over H=8 heads into shared p[8][WINDOW].
@@ -318,9 +330,10 @@ __global__ void mix_nvfp4_tiled(const float *__restrict__ scores, const uint8_t 
                 144 + blk * ::nvfp4::BLOCK_BYTES + ::nvfp4::SUB_BLOCKS + sub * 8 + half * 4;
             int idx = Dense ? (i0 + k) : (sparse ? row_sel[i0 + k] : (i0 + k));
             const uint8_t *rptr = base + size_t(idx) * ::nvfp4::KV_ROW_BYTES;
-            float sc = ue4m3_full(rptr[scale_off]);
+            float sc = ::nvfp4::ue4m3_full(rptr[scale_off]);
             uint32_t qword;
             memcpy(&qword, rptr + qs_off, 4);
+            qword = sanitize_e2m1x8(qword);
             if constexpr (ChPerThread == 1) {
                 float (*v_tile)[Stride] = reinterpret_cast<float (*)[Stride]>(smem + H * WINDOW);
                 int c0 = sb_loc * 16 + half * 4;
@@ -407,14 +420,14 @@ inline void launch_mix_nvfp4_tiled(const float *scores, const uint8_t *kv, float
 template <bool Dense, int Heads, int Keys, int Unroll, int Parts>
 inline void run_nvfp4(const float *q, const uint8_t *kv, float *out, float *scores, int n,
                       const int *position, const int *selected, const Lane *lanes, int layer) {
-    score_nvfp4<Dense, Heads>
-        <<<dim3(Keys / 8, n, 16 / Heads), 256>>>(q, kv, scores, position, selected, lanes, layer);
+    score_nvfp4<Dense, 8>
+        <<<dim3(Keys / 4, n, 2), 128>>>(q, kv, scores, position, selected, lanes, layer);
     if (n == 1)
-        launch_mix_nvfp4_tiled<Dense, 1, 1, 64>(scores, kv, out, n, position, selected, lanes,
-                                                layer);
+        launch_mix_nvfp4_tiled<Dense, 1, 1, 128>(scores, kv, out, n, position, selected, lanes,
+                                                 layer);
     else if (n <= 3)
-        launch_mix_nvfp4_tiled<Dense, 2, 1, 64>(scores, kv, out, n, position, selected, lanes,
-                                                layer);
+        launch_mix_nvfp4_tiled<Dense, 2, 1, 128>(scores, kv, out, n, position, selected, lanes,
+                                                 layer);
     else if (n <= 6)
         launch_mix_nvfp4_tiled<Dense, 4, 2, 128>(scores, kv, out, n, position, selected, lanes,
                                                  layer);

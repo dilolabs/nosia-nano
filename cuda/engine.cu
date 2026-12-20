@@ -473,11 +473,15 @@ struct Engine {
         return used;
     }
 
-    template <int Batch, bool Multi = false, class T> void head(const T *last, bool compressed) {
+    template <int Batch, bool Multi = false, class T>
+    void head(const T *last, bool compressed, bool pre_normed = false) {
         float *hidden = Batch == 1 ? s->last : s->hidden;
-        norm<D><<<Batch, 256>>>(last, weight(top[1]), weight(top[2]), hidden);
+        if (!pre_normed) {
+            norm_wide<false><<<Batch, 1024>>>(last, weight(top[1]), weight(top[2]), hidden);
+            if (compressed)
+                quant_q8(hidden, s->input, s->scales, Batch * D, cudaStreamPerThread);
+        }
         if (compressed) {
-            quant_q8(hidden, s->input, s->scales, Batch * D, cudaStreamPerThread);
             if (variant & 1) {
                 ::low::gemv<true, Batch>(vocab, s->input, s->scales, s->logits, VOCAB, D);
                 ::head::select<<<dim3(::head::buckets / 128, Batch), 128>>>(
@@ -575,8 +579,12 @@ struct Engine {
             // These scratch rows are dead at attention entry. The main
             // projections still use r->x and their own Q8 scale buffer.
             if (!normed_ff)
-                norm<D><<<n, 256>>>(streams, read, weight(w[1]), r->ff);
-            matvec<<<dim3(16, n), 256>>>(weight(w[12]), r->ff, r->mixed, 128, D);
+                norm_wide<false><<<n, 1024>>>(streams, read, weight(w[1]), r->ff);
+            if (query && !dense_only)
+                matvec_idx_kw<<<dim3(17, n), 256>>>(weight(w[12]), weight(w[19]), r->ff, r->mixed,
+                                                    dsa->weights, D);
+            else
+                matvec<<<dim3(16, n), 256>>>(weight(w[12]), r->ff, r->mixed, 128, D);
             index_norm<128><<<n, 128>>>(r->mixed, weight(w[13]), weight(w[14]), r->mixed);
             if (nvfp4)
                 write_index_nvfp4(r->mixed, bank_bytes, n, position, index, lanes, slot);
@@ -584,9 +592,7 @@ struct Engine {
                 index_fp8<<<n, 128>>>(r->mixed, bank, position, index, lanes, slot);
             if (!query || dense_only)
                 return;
-            matvec<<<dim3(1, n), 256>>>(weight(w[19]), r->ff, r->mixed, 4, D);
-            cast_rows<<<1, 256>>>(r->mixed, dsa->weights, n * 4);
-            index_norm<D><<<n, 256>>>(r->ff, weight(w[15]), weight(w[16]), r->ff);
+            index_norm_wide<<<n, 1024>>>(r->ff, weight(w[15]), weight(w[16]), r->ff);
             matvec<<<dim3(64, n), 256>>>(weight(w[17]), r->ff, r->mixed, 512, D);
             index_fp8<<<4 * n, 128>>>(r->mixed, dsa->query, 0, nullptr);
         }
@@ -634,9 +640,8 @@ struct Engine {
         } else {
             compressed_mv<Batch, true>(fusion, r->ff, r->streams, D, 2 * D);
             index_rows(gemm, r, r->streams, w, 8, index, query, lanes);
-            norm<D, true><<<n, 256>>>(r->streams, nullptr, weight(w[1]), r->x);
-            matvec<<<dim3(32, n), 256>>>(weight(w[5]), r->x, r->k, 256, D);
-            matvec<<<dim3(32, n), 256>>>(weight(w[6]), r->x, r->v, 256, D);
+            norm_wide<true><<<n, 1024>>>(r->streams, nullptr, weight(w[1]), r->x);
+            matvec_kv<<<dim3(64, n), 256>>>(weight(w[5]), weight(w[6]), r->x, r->k, r->v, D);
         }
         if (nvfp4) {
             uint8_t *kv_layer = reinterpret_cast<uint8_t *>(cache) +
@@ -739,9 +744,9 @@ struct Engine {
         compressed_mv<1, true>(packed[72][7], r->mixed, r->update, D, 4096);
 
         auto *w = layer[73].w;
-        norm<D><<<1, 256>>>(r->streams, nullptr, weight(w[9]), r->shortcut);
+        norm_wide<false><<<1, 1024>>>(r->streams, nullptr, weight(w[9]), r->shortcut);
         add_residual<<<D / 256, 256>>>(r->streams, r->update);
-        norm<D><<<1, 256>>>(r->streams, nullptr, weight(w[1]), r->x);
+        norm_wide<false><<<1, 1024>>>(r->streams, nullptr, weight(w[1]), r->x);
         compressed_mv<1, true>(packed[73][4], r->x, r->ff, 4096, D);
         compressed_mv<1, true, true>(packed[73][5], r->ff, r->update, D, 4096);
         decode_route<1>(w, r, &s->errors.draft, gb10_kernels);
@@ -749,7 +754,7 @@ struct Engine {
         decode_latent(r->bank, r->route, weight(w[13]), r->latent, 1, gb10_fusion);
         decode_expand<1>(w, r, gb10_kernels);
         add_residual<<<D / 256, 256>>>(r->streams, r->update, r->extra);
-        norm<D><<<1, 256>>>(r->streams, nullptr, weight(top[8]), s->last);
+        norm_wide<false><<<1, 1024>>>(r->streams, nullptr, weight(top[8]), s->last);
 
         quant_q8(s->last, s->input, s->scales, D, cudaStreamPerThread);
         if (sparse) {
@@ -849,11 +854,22 @@ struct Engine {
         }
         if (fast) {
             auto *bytes = reinterpret_cast<uint8_t *>(r->intermediate);
-            auto project =
-                sparse_w2_enabled ? prefill_trial::project<true> : prefill_trial::project<false>;
-            int trial = group_trial ? group_trial : (gb10_kernels ? 9 : 0);
-            project(trial, n, base + w[15], base + w[16], base + w[17], base + w[18],
-                    prompt->low, g, bytes, prompt->result);
+            if (group_trial) {
+                auto project =
+                    sparse_w2_enabled ? prefill_trial::project<true> : prefill_trial::project<false>;
+                project(group_trial, n, base + w[15], base + w[16], base + w[17], base + w[18],
+                        prompt->low, g, bytes, prompt->result);
+            } else if (gb10_kernels) {
+                auto project = sparse_w2_enabled ? prefill_trial::project_gb10<true>
+                                                 : prefill_trial::project_gb10<false>;
+                project(n, base + w[15], base + w[16], base + w[17], base + w[18], prompt->low, g,
+                        bytes, prompt->result);
+            } else {
+                auto project =
+                    sparse_w2_enabled ? prefill_trial::project<true> : prefill_trial::project<false>;
+                project(0, n, base + w[15], base + w[16], base + w[17], base + w[18], prompt->low,
+                        g, bytes, prompt->result);
+            }
         } else {
             // Visit all groups of the same expert before advancing 64 rows.
             grouped_mv<false><<<dim3(1, group_limit(n), 64), 128>>>(
@@ -1074,8 +1090,18 @@ struct Engine {
                 index_rows(gemm, r, r->streams, w, l.slot, index, true, lanes, fuse_decode);
                 if (!fast)
                     project(4, r->q, 4096);
-                project(5, r->k, 256);
-                project(6, r->v, 256);
+                if constexpr (!block) {
+                    if (!compressed || !packed[i][5].data)
+                        matvec_kv<<<dim3(64, n), 256>>>(weight(w[5]), weight(w[6]), src, r->k,
+                                                        r->v, width);
+                    else {
+                        project(5, r->k, 256);
+                        project(6, r->v, 256);
+                    }
+                } else {
+                    project(5, r->k, 256);
+                    project(6, r->v, 256);
+                }
                 BF *kv = nvfp4 ? nullptr : cache + kv_offset(l.slot, capacity);
                 uint8_t *kv_nv = nvfp4 ? nv_layer(l.slot) : nullptr;
                 if (nvfp4) {
@@ -1209,6 +1235,18 @@ struct Engine {
                             next.kind == '*' ? r->ff : nullptr,
                             route ? weight(route[8]) : nullptr, route ? weight(route[9]) : nullptr,
                             r->shortcut, s->input, s->scales, next.kind != 'M', do_q8, write_x);
+                } else if (fuse_decode && i == 71 && predict && n == Batch) {
+                    float *hidden = Batch == 1 ? s->last : s->hidden;
+                    if (l.kind == 'E')
+                        launch_decode_stream_norm<true, true>(
+                            n, r->streams, weight(w[2]), weight(w[3]), r->update, r->extra,
+                            weight(top[1]), weight(top[2]), hidden, nullptr, nullptr, nullptr,
+                            nullptr, s->input, s->scales, false, compressed, true);
+                    else
+                        launch_decode_stream_norm<true, false>(
+                            n, r->streams, weight(w[2]), weight(w[3]), r->update, nullptr,
+                            weight(top[1]), weight(top[2]), hidden, nullptr, nullptr, nullptr,
+                            nullptr, s->input, s->scales, false, compressed, true);
                 } else {
                     write_stream<<<dim3(D / 256, 3, n), 256>>>(r->streams, weight(w[2]),
                                                                weight(w[3]), r->update,
@@ -1217,7 +1255,8 @@ struct Engine {
             }
         }
         if (predict) {
-            head<Batch, Multi>(r->streams + 3 * D * (n - Batch), compressed);
+            head<Batch, Multi>(r->streams + 3 * D * (n - Batch), compressed,
+                               !block && fuse_decode && n == Batch);
             sampling_error = sample<Batch, Multi>(s, scratch, filter);
             if (sampling_error != cudaSuccess)
                 return CUBLAS_STATUS_EXECUTION_FAILED;

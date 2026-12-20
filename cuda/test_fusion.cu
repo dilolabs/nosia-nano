@@ -1,5 +1,6 @@
 #include "route_tiles.cuh"
 #include "gate_packing.cuh"
+#include "long.cuh"
 #include "q8.cuh"
 #include <cassert>
 #include <cstdio>
@@ -180,4 +181,80 @@ int main() {
                                        raw_opt, sc_ref, sc_opt, q_ref, q_opt, qs_ref, qs_opt, w})
         assert(!cudaFree(p));
     printf("Fused decode_stream_norm: %d configurations bitwise exact\n", cases);
+
+    // Verify 1024-thread norm_wide and index_norm_wide against 256-thread references.
+    {
+        auto *src = allocate<float>(8 * 3 * D);
+        auto *ref = allocate<float>(8 * D);
+        auto *opt = allocate<float>(8 * D);
+        auto *wt = allocate<BF>(2 * D + 4);
+        for (int i = 0; i < 8 * 3 * D; ++i) {
+            unsigned word = (i + 777u) * 2654435761u;
+            word ^= word >> 13;
+            src[i] = float(BF((int(word % 4099) - 2049) / 257.f));
+        }
+        for (int i = 0; i < 2 * D + 4; ++i)
+            wt[i] = BF((i % 73 - 36) * 0.071f);
+        for (int n : {1, 3, 8}) {
+            for (bool has_read : {false, true}) {
+                for (bool mx : {false, true}) {
+                    const BF *rd = has_read ? wt + 2 * D : nullptr;
+                    if (mx) {
+                        norm<D, true><<<n, 256>>>(src, rd, wt, ref);
+                        norm_wide<true><<<n, 1024>>>(src, rd, wt, opt);
+                    } else {
+                        norm<D><<<n, 256>>>(src, rd, wt, ref);
+                        norm_wide<false><<<n, 1024>>>(src, rd, wt, opt);
+                    }
+                    assert(!cudaDeviceSynchronize());
+                    assert(!memcmp(ref, opt, size_t(n) * D * sizeof(float)));
+                }
+            }
+            index_norm<D><<<n, 256>>>(src, wt, wt + D, ref);
+            index_norm_wide<<<n, 1024>>>(src, wt, wt + D, opt);
+            assert(!cudaDeviceSynchronize());
+            assert(!memcmp(ref, opt, size_t(n) * D * sizeof(float)));
+        }
+        for (void *p : std::vector<void *>{src, ref, opt, wt})
+            assert(!cudaFree(p));
+        puts("Wide 1024-thread norm_wide and index_norm_wide: bitwise exact");
+    }
+
+    // Verify fused matvec_kv and matvec_idx_kw against matvec + cast_rows.
+    {
+        auto *w = allocate<BF>(512 * D);
+        auto *x = allocate<float>(8 * D);
+        auto *ref = allocate<float>(8 * 512);
+        auto *opt = allocate<float>(8 * 512);
+        auto *ref_bf = allocate<BF>(8 * 4);
+        auto *opt_bf = allocate<BF>(8 * 4);
+        for (int i = 0; i < 512 * D; ++i) {
+            unsigned word = (i + 551u) * 2654435761u;
+            word ^= word >> 13;
+            w[i] = BF((int(word % 1021) - 510) / 512.f);
+        }
+        for (int i = 0; i < 8 * D; ++i) {
+            unsigned word = (i + 2027u) * 2654435761u;
+            word ^= word >> 13;
+            x[i] = float(BF((int(word % 4099) - 2049) / 257.f));
+        }
+        for (int n : {1, 2, 3, 4, 6, 8}) {
+            matvec<false><<<dim3(32, n), 256>>>(w, x, ref, 256, D);
+            matvec<false><<<dim3(32, n), 256>>>(w + 256 * D, x, ref + n * 256, 256, D);
+            matvec_kv<<<dim3(64, n), 256>>>(w, w + 256 * D, x, opt, opt + n * 256, D);
+            assert(!cudaDeviceSynchronize());
+            assert(!memcmp(ref, opt, size_t(n) * 512 * sizeof(float)));
+
+            matvec<false><<<dim3(16, n), 256>>>(w, x, ref, 128, D);
+            matvec<false><<<dim3(1, n), 256>>>(w + 128 * D, x, ref + n * 128, 4, D);
+            cast_rows<<<1, 256>>>(ref + n * 128, ref_bf, n * 4);
+            matvec_idx_kw<<<dim3(17, n), 256>>>(w, w + 128 * D, x, opt, opt_bf, D);
+            assert(!cudaDeviceSynchronize());
+            assert(!memcmp(ref, opt, size_t(n) * 128 * sizeof(float)));
+            assert(!memcmp(ref_bf, opt_bf, size_t(n) * 4 * sizeof(BF)));
+        }
+        for (void *p : std::vector<void *>{w, x, ref, opt, ref_bf, opt_bf})
+            assert(!cudaFree(p));
+        puts("Fused matvec_kv and matvec_idx_kw: bitwise exact");
+    }
 }
