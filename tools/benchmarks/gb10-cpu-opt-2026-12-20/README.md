@@ -89,11 +89,13 @@ Sweeping thread counts on the shared-`Regex` UTF-8 path showed peak throughput a
 - `TEKKEN_JSON="$MODEL_DIR/tekken.json" cargo test --release --locked --features paged-context tokenizer::tests:: -- --include-ignored --nocapture`: **6 passed, 0 failed** (including `v15_safe_cuts_preserve_exact_regex_segmentation`, `v15_ascii_scanner_matches_regex_exhaustively` with 2,000 randomized ASCII fuzz strings, and `parallel_encode_matches_serial_exactly`)
 - `NANO_TEST_DIR="$MODEL_DIR" cargo test --release --locked --features paged-context weights::tests:: -- --nocapture`: **3 passed, 0 failed** (including `pipelined_upload_matches_serial_byte_for_byte` and error-propagation deadlock test)
 - `TEKKEN_JSON="$MODEL_DIR/tekken.json" cargo test --release --locked --features paged-context generation::tests::tekken_grammar_masks_cuda_even_when_eos_dominates -- --exact --ignored --nocapture`: **passed** (live GB10 CUDA sampler fixture)
+- A second `bash tools/check-cpu-opt.sh --trials 11 --upload-mib 512` run on `d67877b` reproduced all exactness checks (`tokenizer`, `grammar_masks`, `read_bench` all `True`) with `ascii_code_512k` 14.17x, `utf8_code_64k` 2.00x, `utf8_code_512k` 2.66x, `utf8_prose_256k` 2.39x and `minified_json_128k` 11.32x tokenizer speedups, MaskPool 1.98-2.71x over scoped threads, and batched 2-reader reads at 30.04 GiB/s versus 18.59 GiB/s serial.
 
 ## Notes & pending full-model GPU checks
 
 - GB10 shares one LPDDR5X memory bus (~238 GB/s practical peak) across the 20 ARM64 cores and 48 Blackwell SMs. These optimizations target host-side bottlenecks (prompt tokenization, parallel grammar masks, checkpoint loading/DMA overlap, and pinned host staging) without competing with GPU kernels for DRAM bandwidth.
 - Full-model GPU cold-load timing (`nc_upload_*` pinned ring) and decode A/B (`HostStage` async transfers) were not yet measured on an idle GPU because a live server remained active during CPU benchmarking.
+- The tools for those checks are ready: `tools/bench_load.py` compares cold HTTP serve startup (spawn to `/health` and the logged `Loaded FP4 + MTP in ... s` line) between a baseline and optimized binary with alternating trials and switch capture, and `python3 tools/cuda_diag.py ab --base BASELINE --opt OPT --require-exact` compares the full-model CLI decode workloads with exact token/draft parity. Both tools have offline self-tests included in `scripts/check-cpu.sh`.
 
 ## Reproducing
 

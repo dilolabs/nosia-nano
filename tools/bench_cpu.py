@@ -5,6 +5,7 @@ and pipelined checkpoint weight reading) without allocating GPU memory."""
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import os
 import subprocess
@@ -105,6 +106,55 @@ def assert_exact(report: dict) -> None:
         raise SystemExit("FAIL: weight read fingerprint mismatch")
 
 
+def self_test() -> None:
+    report = {
+        "available_parallelism": 20,
+        "threads": 8,
+        "trials": 1,
+        "tokenizer": [{
+            "workload": "ascii_code_512k", "bytes": 10, "tokens": 3,
+            "serial_ms": 1.0, "parallel_ms": 0.5, "speedup": 2.0,
+            "serial_mb_s": 1.0, "parallel_mb_s": 2.0,
+            "parallel_tok_s": 300.0, "exact": True,
+        }],
+        "grammar_masks": [{
+            "masks": 4, "serial_us": 10.0, "scoped_threads_us": 9.0,
+            "mask_pool_us": 5.0, "speedup_vs_serial": 2.0,
+            "speedup_vs_scoped": 1.8, "exact": True,
+        }],
+        "weights": {
+            "plan_load_ms": 1.0, "total_bytes": 1 << 30, "total_tensors": 3,
+            "read_syscalls": 2, "batches": 1, "dma_spans": 2,
+            "read_bench": {
+                "sample_bytes": 1 << 20, "serial_calls": 4,
+                "serial_ms": 2.0, "serial_gib_s": 0.5,
+                "pipelined_1r_ms": 3.0, "pipelined_1r_gib_s": 0.33,
+                "pipelined_2r_ms": 1.0, "pipelined_2r_gib_s": 1.0,
+                "pipelined_4r_ms": 1.2, "pipelined_4r_gib_s": 0.8,
+                "speedup_4r_vs_serial": 1.67, "batched_calls": 1,
+                "exact": True,
+            },
+        },
+    }
+    assert_exact(report)
+    markdown = render_markdown(report)
+    assert "ascii_code_512k" in markdown and "Pipelined batched" in markdown
+    for mutate in (
+        lambda r: r["tokenizer"][0].__setitem__("exact", False),
+        lambda r: r["grammar_masks"][0].__setitem__("exact", False),
+        lambda r: r["weights"]["read_bench"].__setitem__("exact", False),
+    ):
+        bad = copy.deepcopy(report)
+        mutate(bad)
+        try:
+            assert_exact(bad)
+        except SystemExit:
+            pass
+        else:
+            raise AssertionError("assert_exact accepted a mismatch")
+    print("bench_cpu self-test: ok")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--bin", type=Path, default=DEFAULT_BIN, help="Path to nosia-nano binary")
@@ -114,7 +164,11 @@ def main() -> int:
     ap.add_argument("--upload-mib", type=int, default=512)
     ap.add_argument("--json-out", type=Path, default=None)
     ap.add_argument("--md-out", type=Path, default=None)
+    ap.add_argument("--self-test", action="store_true")
     args = ap.parse_args()
+    if args.self_test:
+        self_test()
+        return 0
 
     if not args.bin.exists():
         print(f"error: binary not found at {args.bin} (run cargo build --release --locked --features paged-context)", file=sys.stderr)

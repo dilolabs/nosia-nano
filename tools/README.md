@@ -19,7 +19,8 @@ server (`NANO_BASE_URL`, `NANO_API_KEY_FILE`, or `--base-url` and
 | `check-spark.sh` | Runs a full Spark runbook: host/library/checkpoint checks, CUDA test binaries, mode-specific decode comparison, optional telemetry (`gpu.csv`), Nsight Systems trace, and Nsight Compute counters under `receipts/spark-<UTC>/`. Modes: default PDL, `--decode`, `--expert-rows`, `--sparse-w2`. | Extracted experiment or checkout with `target/spark/` binaries and `MODEL_DIR` |
 | `cuda_diag.py` | Reusable Nsight Systems profiler, SQLite kernel/timeline analyzer, base-vs-opt family diff, and full-model CLI `batch` A/B comparator across `fp4`/`mtp3` workloads with exact token/draft parity checks. Offline `--self-test`. | Python 3.10+; `nsys` for `profile`; built engines and `MODEL_DIR` for `ab` |
 | `check-cuda-tests.sh` | Compiles and runs all 11 native `sm_121a` CUDA correctness tests using `${CUDA_HOME:-/usr/local/cuda}/bin/nvcc` with the required cuBLAS/CUDA link flags; pass a test name to run one. | CUDA 13 toolkit, GB10 |
-| `bench_cpu.py` | Benchmarks and exactness-checks CPU/host optimizations (`bench-cpu` subcommand): multi-threaded + pure-ASCII Tekken v15 tokenization, persistent `MaskPool` vs serial/scoped grammar masks, and batched multi-reader checkpoint shard reads. Runs with zero GPU allocation. | Python 3.10+, built engine, `MODEL_DIR` |
+| `bench_cpu.py` | Benchmarks and exactness-checks CPU/host optimizations (`bench-cpu` subcommand): multi-threaded + pure-ASCII Tekken v15 tokenization, persistent `MaskPool` vs serial/scoped grammar masks, and batched multi-reader checkpoint shard reads. Runs with zero GPU allocation. Offline `--self-test`. | Python 3.10+, built engine, `MODEL_DIR` |
+| `bench_load.py` | Compares cold HTTP serve startup time (spawn to `/health` and the logged `Loaded FP4 + MTP in ... s` line) between baseline and optimized binaries on an idle GPU, alternating variant order and recording binary hashes, switches and per-trial times. Offline `--self-test` uses fake servers. | Python 3.10+, built engines, idle GB10, `MODEL_DIR` |
 | `check-cpu-opt.sh` | One-command verification runner: release build, full Rust unit suite, real-`tekken.json` tokenizer equivalence tests, checkpoint plan/upload tests, and `bench_cpu.py`. | Rust toolchain, CUDA 13 toolkit, `MODEL_DIR` |
 | `plot_decode.py` | Renders decode and first-token latency graphs from a decode CSV. Standard-library SVG; `--png` adds PNG when Pillow is installed. | Python 3.10+; Pillow only for `--png` |
 | `SPARK.md` | Reproducible runbooks for the five Spark runs, including build commands, CUDA checks, decision thresholds, profiler notes, and receipt requirements. | Read with the tools above |
@@ -282,5 +283,5 @@ bash scripts/check-cpu.sh
 ```
 
 The self-tests of `bench_sweep.py`, `bench_streams.py`, `plot_bench.py`,
-`spark_decode.py`, `spark_pdl.py`, `cuda_diag.py` and `plot_decode.py` require
-no server, model or key.
+`spark_decode.py`, `spark_pdl.py`, `cuda_diag.py`, `plot_decode.py`,
+`bench_cpu.py` and `bench_load.py` require no server, model or key.
