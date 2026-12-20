@@ -17,6 +17,8 @@ server (`NANO_BASE_URL`, `NANO_API_KEY_FILE`, or `--base-url` and
 | `spark_decode.py` | Offline CLI comparison for stock/native/projections/fast/reuse, `--expert-rows` (fast vs rows), or `--sparse-w2` (NVFP4 fast vs prior-sparse vs sparse-w2). Uses `mtp3` fixed depth 3 for the NVFP4-row comparisons and adaptive MTP for the five-profile comparison. Validates greedy IDs, draft counts, timings, mode, and budgets. `--trace` collects Nsight Systems kernel tables; `--w2-counters` profiles the first four-row verifier with 28 W2 launches under Nsight Compute. | Built engine and test binaries, checkpoint, idle GB10; `nsys`/`ncu` for profiler modes |
 | `spark_pdl.py` | Compares `NANO_PDL=0` and `1` in off-on-on-off order with one target-only and one adaptive-MTP tide-log case, checks rewrites and greedy parity, writes `report.md`. | Built engine and checkpoint, idle GB10 |
 | `check-spark.sh` | Runs a full Spark runbook: host/library/checkpoint checks, CUDA test binaries, mode-specific decode comparison, optional telemetry (`gpu.csv`), Nsight Systems trace, and Nsight Compute counters under `receipts/spark-<UTC>/`. Modes: default PDL, `--decode`, `--expert-rows`, `--sparse-w2`. | Extracted experiment or checkout with `target/spark/` binaries and `MODEL_DIR` |
+| `cuda_diag.py` | Reusable Nsight Systems profiler, SQLite kernel/timeline analyzer, base-vs-opt family diff, and full-model CLI `batch` A/B comparator across `fp4`/`mtp3` workloads with exact token/draft parity checks. Offline `--self-test`. | Python 3.10+; `nsys` for `profile`; built engines and `MODEL_DIR` for `ab` |
+| `check-cuda-tests.sh` | Compiles and runs all 11 native `sm_121a` CUDA correctness tests using `${CUDA_HOME:-/usr/local/cuda}/bin/nvcc` with the required cuBLAS/CUDA link flags; pass a test name to run one. | CUDA 13 toolkit, GB10 |
 | `plot_decode.py` | Renders decode and first-token latency graphs from a decode CSV. Standard-library SVG; `--png` adds PNG when Pillow is installed. | Python 3.10+; Pillow only for `--png` |
 | `SPARK.md` | Reproducible runbooks for the five Spark runs, including build commands, CUDA checks, decision thresholds, profiler notes, and receipt requirements. | Read with the tools above |
 
@@ -40,6 +42,12 @@ server (`NANO_BASE_URL`, `NANO_API_KEY_FILE`, or `--base-url` and
   per stream across five groups per concurrency. The first-token median was
   95.32 ms for one stream and 153.06 ms across two streams (range 95.44 to
   209.77 ms). Raw CSV, summary JSON and SVG/PNG graphs are in that directory.
+- `benchmarks/gb10-cuda-wave1-2026-12-20/` records the Wave 1 GB10 CUDA
+  optimization A/B and `nsys` kernel diff (`f4bca25` vs `1bd0926`, paged 1M
+  NVFP4, `best-settings.sh`): `fp4_tide` +6.68% (72.75 to 77.61 tok/s,
+  -100.1 ms), `fp4_4k` +6.76%, `mtp3_tide` +4.24%, with `mix_nvfp4` dropping
+  from 125.88 to 34.81 ms (3.62x) and exact greedy token/draft parity across
+  all seven workloads.
 - `benchmarks/gb10-decode-2026-12-19/` records all five GB10 CLI decode
   experiments on fixed prompts and workloads. The fifth run establishes the
   supported NVFP4 settings: `NANO_KV_CACHE=nvfp4` with the fast switches plus
@@ -192,6 +200,28 @@ token; aggregate decode throughput divides summed decoded tokens by the
 overlap span from earliest first token to latest completion. The tool needs
 at least two server sessions and rejects busy or mismatched servers.
 
+## CUDA kernel diagnostics and A/B
+
+Use `cuda_diag.py` and `check-cuda-tests.sh` when iterating on CUDA kernels:
+
+```sh
+python3 tools/cuda_diag.py --self-test
+bash tools/check-cuda-tests.sh                  # all 11 sm_121a CUDA tests
+bash tools/check-cuda-tests.sh test_fusion      # single test
+
+source tools/benchmarks/gb10-decode-2026-12-19/best-settings.sh
+python3 tools/cuda_diag.py profile --engine target/release/nosia-nano \
+  --model "$MODEL_DIR" --output /tmp/nsys-opt/fp4_tide
+python3 tools/cuda_diag.py summary /tmp/nsys-opt/fp4_tide.sqlite
+python3 tools/cuda_diag.py diff /tmp/nsys-base/fp4_tide.sqlite /tmp/nsys-opt/fp4_tide.sqlite
+python3 tools/cuda_diag.py ab --base /tmp/nosia-nano-baseline \
+  --opt target/release/nosia-nano --model "$MODEL_DIR" --require-exact
+```
+
+`summary` and `diff` isolate one request by its starting non-graph `embed`
+launch (`--embed-index 2` selects the second request of a two-chunk `TIDE`
+prompt).
+
 ## Decode graphs
 
 `plot_decode.py` reads a decode CSV with columns `run`, `profile`, `case`,
@@ -232,5 +262,5 @@ bash scripts/check-cpu.sh
 ```
 
 The self-tests of `bench_sweep.py`, `bench_streams.py`, `plot_bench.py`,
-`spark_decode.py`, `spark_pdl.py` and `plot_decode.py` require no server,
-model or key.
+`spark_decode.py`, `spark_pdl.py`, `cuda_diag.py` and `plot_decode.py` require
+no server, model or key.
