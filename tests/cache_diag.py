@@ -4,12 +4,14 @@
     python3 tests/cache_diag.py --self-test
 
 Use NANO_BASE_URL and NANO_API_KEY_FILE as in nano_http.py. The report covers
-cold prefill, exact replay, an aligned continuation, descending partial edits,
+cold prefill, exact replay, an aligned continuation, a prompt-end continuation
+from a non-window-aligned source checkpoint (883+3), descending partial edits,
 a fresh-salt miss, a prompt_logprobs=0 score miss, an active-source fork and
-the known 883-token short-continuation gap. Every request checks the /metrics
-counter deltas against its usage and attributes the admitted reuse decision
-kind and cold miss reason labels. The server must be idle with at least two
-sessions.
+the cold-vs-resumed parity for the 886-token continuation. The shifted suffix
+starts at the prompt-end checkpoint, so the named FP chunk-boundary caveat
+applies at the kept boundary. Every request checks the /metrics counter deltas
+against its usage and attributes the admitted reuse decision kind and cold
+miss reason labels. The server must be idle with at least two sessions.
 """
 
 import argparse
@@ -206,6 +208,32 @@ def build_prompt(length, filler, task):
     ids = [1, 3] + (filler * (size // len(filler) + 1))[:size] + task
     require(len(ids) == length, "wrong prompt length")
     return ids
+
+
+def check_prompt_end_resume(row, cold, ids):
+    require(row["prompt_tokens"] == len(ids), "resumed prompt length mismatch")
+    require(
+        row["cached"] == SHORT_TOKENS,
+        f"short {SHORT_TOKENS}+{len(ids) - SHORT_TOKENS} continuation "
+        f"cached {row['cached']} != {SHORT_TOKENS}",
+    )
+    require(
+        row["computed"] == len(ids) - SHORT_TOKENS,
+        "prompt-end continuation computed tokens mismatch",
+    )
+    require(row["cached"] + row["computed"] == len(ids), "resumed token sum mismatch")
+    require(cold["prompt_tokens"] == len(ids), "cold control prompt length mismatch")
+    require(cold["cached"] == 0, "fresh-salt continuation control was not cold")
+    require(cold["computed"] == len(ids), "cold control computed tokens mismatch")
+    require(row["model"] == cold["model"], "prompt-end continuation changed model")
+    require(
+        row["completion_tokens"] == cold["completion_tokens"],
+        "prompt-end continuation changed completion length",
+    )
+    require(
+        row["text"] == cold["text"],
+        "prompt-end continuation changed completion text from the cold control",
+    )
 
 
 def validate_usage(usage, prompt_tokens, completion_tokens):
@@ -550,14 +578,19 @@ def run(http, *, prompt_tokens=8192, output_tokens=16, verbose=False):
         short_ids,
         salt_short,
         output_tokens,
+        kinds={"exact": 1},
+        misses={},
+    )
+    salt_short_cold = secrets.token_hex(16)
+    short_cold_control = stream(
+        "short continuation cold control",
+        short_ids,
+        salt_short_cold,
+        output_tokens,
         kinds={"cold": 1},
-        misses={"partial-final-unusable-for-continuation": 1},
+        misses={"salt-or-client-mismatch": 1},
     )
-    require(
-        short_cont["cached"] == 0,
-        "short 883+3 continuation is no longer 0; update cache_diag after prompt-end reuse",
-    )
-    require(short_cont["computed"] == len(short_ids), "short continuation computed mismatch")
+    check_prompt_end_resume(short_cont, short_cold_control, short_ids)
 
     salt_fork = secrets.token_hex(16)
     source_tokens = max(FORK_SOURCE_TOKENS, output_tokens)
@@ -624,10 +657,15 @@ def run(http, *, prompt_tokens=8192, output_tokens=16, verbose=False):
         "short_continuation": {
             **row_report(short_cont),
             "base_tokens": SHORT_TOKENS,
-            "known_gap": True,
+            "appended_tokens": len(short_ids) - SHORT_TOKENS,
+            "expected_cached": SHORT_TOKENS,
+            "identical_text": True,
+            "cold_control": row_report(short_cold_control),
             "note": (
-                f"{SHORT_TOKENS}-token prompt end is not a {BLOCK}-token boundary, "
-                f"so the {SHORT_TOKENS}+3 continuation currently misses"
+                f"{SHORT_TOKENS}-token prompt end resumes the "
+                f"{SHORT_TOKENS}+{len(short_ids) - SHORT_TOKENS} continuation "
+                f"with cached={SHORT_TOKENS} computed={len(short_ids) - SHORT_TOKENS}; "
+                "the shifted suffix changes the FP chunk boundary"
             ),
         },
         "speedup": measured_speedup,
@@ -824,6 +862,35 @@ def self_test():
     result = speedup(cold_row, row)
     test.assertEqual(result["first"], 1.0)
     test.assertEqual(result["total"], 1.0)
+
+    short_ids = [101] * SHORT_TOKENS + [4, 34, 35]
+    cold_short = {
+        **row,
+        "prompt_tokens": len(short_ids),
+        "cached": 0,
+        "computed": len(short_ids),
+    }
+    warm_short = {
+        **cold_short,
+        "cached": SHORT_TOKENS,
+        "computed": len(short_ids) - SHORT_TOKENS,
+    }
+    check_prompt_end_resume(warm_short, cold_short, short_ids)
+    for field, value in (
+        ("cached", SHORT_TOKENS - 1),
+        ("computed", 4),
+        ("text", "different"),
+        ("model", "other"),
+        ("completion_tokens", cold_short["completion_tokens"] + 1),
+    ):
+        broken = dict(warm_short)
+        broken[field] = value
+        with test.assertRaises(ValueError, msg=field):
+            check_prompt_end_resume(broken, cold_short, short_ids)
+    broken_cold = dict(cold_short)
+    broken_cold["cached"] = 1
+    with test.assertRaises(ValueError):
+        check_prompt_end_resume(warm_short, broken_cold, short_ids)
     print("cache_diag self-test passed")
 
 

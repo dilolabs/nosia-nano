@@ -1,6 +1,24 @@
 # Nosia Nano releases
 
 ## 9.0.0 — 270K and 512K candidate
+- Resume text continuations from a non-window-aligned prompt-end checkpoint.
+  `Prompt::token_hit` in `src/scheduler.rs` accepts an unaligned checkpoint
+  only for exact replay or when it is the source prompt's own end
+  (`end == source prompt length`) and the immutable prefix IDs match, while
+  rejecting unprovable or out-of-prefix checkpoints; image, score, salt and
+  client guards and aligned checkpoint behavior are unchanged. Admission
+  records the reused 883 prompt-end state as exact and reports actual cached
+  and computed tokens; the engine's PHASE 20 state validation covers restore
+  and cross-slot clone. Scheduler unit tests cover 883 exact, 883+3
+  continuation, pre-checkpoint mismatches, unaligned non-end rejection and
+  aligned controls, and update existing fixtures that expected the final
+  unaligned checkpoint to be unusable. `tests/cache_diag.py` now requires
+  883+3 cached=883 computed=3 and adds a fresh-salt cold-vs-resumed parity
+  check for the 886-token continuation (temperature 0, seed 42, identical
+  completion text), with the named FP chunk-boundary caveat documented and
+  its `--self-test` extended for the new assertions. README and CHANGELOG
+  describe the enabled behavior.
+
 - Validate resumable non-window-aligned prompt-end checkpoints in the CUDA
   engine. `nc_part` accepts an unaligned resume only with `resume=1`, an
   existing saved bank at the offset, ready or cloned session state,
@@ -23,8 +41,6 @@
   grow/trim around an unaligned start, saved-bank byte lengths, unaligned
   exact replay and failure paths, an ignored full-model token/logit parity
   test, and a host planner unit test. Documented the FP chunk-boundary caveat.
-  The scheduler still fails closed to cold on non-window-aligned prompt-end
-  continuations until the admission phase enables them.
 
 - Classify each admitted request's prefix reuse decision at admission as
   `cold`, `exact`, `partial` or `fork`, and each cold miss as
@@ -37,13 +53,13 @@
   unchanged. `tests/cache_diag.py` now asserts the label deltas for exact
   replay, aligned continuation, partial edits, the active-source fork, the
   fresh-salt miss, the score miss, the no-checkpoint short cold prompt and the
-  883+3 partial-final-unusable-for-continuation miss.
+  883-token prompt-end reuse path (continued in the item above).
 
 - Add `tests/cache_diag.py`, a live prefix cache reuse and miss diagnostic
   over HTTP. It measures cold prefill, exact replay, an aligned continuation,
   descending partial edits, fresh-salt and `prompt_logprobs=0` score misses,
-  active-source fork clone timing and the known 883-token short-continuation
-  gap; it checks `/metrics` counter deltas against every response usage and
+  active-source fork clone timing and the 883-token prompt-end continuation
+  case; it checks `/metrics` counter deltas against every response usage and
   prints a JSON report with cached, computed, first-token and total timings
   plus cold-vs-warm speedup. Run it on an idle two-session server with
   `NANO_BASE_URL`, `NANO_API_KEY_FILE` and

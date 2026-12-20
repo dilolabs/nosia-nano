@@ -82,12 +82,19 @@ impl Prompt {
         self.token_hit(&next.prompt.ids, checkpoints)
     }
 
-    // Check each token at most once. A partial final window is usable
-    // only for an exact replay, never for a continuation.
+    // Check each token at most once. A non-window-aligned checkpoint is
+    // usable only for an exact replay or when it is the source prompt's own
+    // end; the engine validates the resumable prompt-end state on resume.
+    // Reject corrupt or unprovable checkpoints beyond the source prefix.
     fn token_hit(&self, next_ids: &[u32], checkpoints: &Checkpoints) -> usize {
         let mut matched = 0;
         for &end in checkpoints {
-            if (end % BLOCK != 0 && end != next_ids.len())
+            let aligned = end % BLOCK == 0;
+            let exact = end == next_ids.len();
+            let source_end = end == self.ids.len();
+            if end < matched
+                || end > self.ids.len()
+                || (!aligned && !exact && !source_end)
                 || next_ids.get(matched..end) != Some(&self.ids[matched..end])
             {
                 break;
@@ -3072,7 +3079,7 @@ mod tests {
         assert_eq!(old.hit(&next, &saved), 0);
         next.score = false;
         for (len, expected) in [
-            (BLOCK * 3, BLOCK * 2),
+            (BLOCK * 3, BLOCK * 2 + 5),
             (BLOCK * 2, BLOCK * 2),
             (BLOCK * 2 - 1, 0),
             (BLOCK, 0),
@@ -3089,7 +3096,7 @@ mod tests {
         assert_eq!(old.hit(&next, &saved), 0);
         assert_eq!(
             prompt(vec![7; 15], None).hit(&request(7, 16, 1), &[0, 0, 0, 0, 0, 15]),
-            0
+            15
         );
     }
 
@@ -3462,7 +3469,7 @@ mod tests {
         let (mut scheduler, mut model) = (Scheduler::default(), Mock::default());
         for (len, score, cached, calls) in [
             (BLOCK + 2, false, 0, 2),
-            (BLOCK * 3, false, BLOCK, 1),
+            (BLOCK * 3, false, BLOCK + 2, 2),
             (BLOCK * 3, false, BLOCK * 3, 1),
             (BLOCK * 3, true, 0, 2),
         ] {
@@ -3478,15 +3485,17 @@ mod tests {
             assert_eq!(chunk.scores.len(), if score { len } else { 0 });
         }
         assert_eq!(
-            &model.prefills[..4],
+            &model.prefills[..5],
             &[
                 (0, 0, false, 0),
                 (0, BLOCK, false, 0),
-                (0, BLOCK, true, 0),
+                (0, BLOCK + 2, true, 0),
+                (0, 2 * BLOCK + 2, false, 0),
                 (0, BLOCK * 3, true, 0)
             ]
         );
-        assert_eq!(model.prefills[4], (1, 0, false, BLOCK * 3));
+        assert_eq!(model.prefills[5], (1, 0, false, BLOCK * 3));
+        assert_eq!(model.prefills[6], (1, BLOCK, false, BLOCK * 3));
     }
 
     #[test]
@@ -3937,18 +3946,129 @@ mod tests {
                 &mut model,
                 shaped_request(continuation, "e", false, 1)
             )?,
-            0
+            883
         );
         assert_eq!(
             miss_count(&queue, ReuseMiss::PartialFinalUnusableForContinuation),
-            1
+            0
         );
-        assert_eq!(reuse_count(&queue, ReuseKind::Cold), 7);
+        assert_eq!(reuse_count(&queue, ReuseKind::Cold), 6);
         assert_eq!(reuse_count(&queue, ReuseKind::Fork), 0);
         assert_eq!(reuse_count(&queue, ReuseKind::Partial), 1);
-        assert_eq!(reuse_count(&queue, ReuseKind::Exact), 3);
+        assert_eq!(reuse_count(&queue, ReuseKind::Exact), 4);
         assert_eq!(miss_count(&queue, ReuseMiss::NoCheckpoint), 4);
         assert_eq!(miss_count(&queue, ReuseMiss::ImageUncacheable), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn prompt_end_unaligned_checkpoints_require_the_source_end() -> Result<()> {
+        let mut checkpoints = Checkpoints::default();
+        checkpoints[0] = 883;
+        let source = shaped_request(vec![11; 883], "short", false, 1);
+        let exact = shaped_request(vec![11; 883], "short", false, 1);
+        assert_eq!(source.prompt.hit(&exact, &checkpoints), 883);
+        let mut continued = vec![11; 883];
+        continued.extend([4, 34, 35]);
+        let continuation = shaped_request(continued.clone(), "short", false, 1);
+        assert_eq!(source.prompt.hit(&continuation, &checkpoints), 883);
+        let mut changed = vec![11; 883];
+        changed[100] = 10;
+        let mismatch = shaped_request(changed, "short", false, 1);
+        assert_eq!(source.prompt.hit(&mismatch, &checkpoints), 0);
+        let other_salt = shaped_request(vec![11; 883], "other", false, 1);
+        assert_eq!(source.prompt.hit(&other_salt, &checkpoints), 0);
+        let scored = shaped_request(vec![11; 883], "short", true, 1);
+        assert_eq!(source.prompt.hit(&scored, &checkpoints), 0);
+
+        // An unaligned checkpoint that is not the source prompt end can never
+        // continue, even when the new prompt starts with its tokens.
+        let mut middle = Checkpoints::default();
+        middle[0] = 883;
+        let long_source = shaped_request(vec![11; 5000], "long", false, 1);
+        let long_next = shaped_request(vec![11; 886], "long", false, 1);
+        assert_eq!(long_source.prompt.hit(&long_next, &middle), 0);
+
+        // Aligned checkpoints keep their existing exact, continuation and
+        // mismatch behavior.
+        let mut aligned = Checkpoints::default();
+        aligned[0] = BLOCK;
+        aligned[1] = 2 * BLOCK;
+        let aligned_source = shaped_request(vec![9; 2 * BLOCK], "aligned", false, 1);
+        let aligned_exact = shaped_request(vec![9; 2 * BLOCK], "aligned", false, 1);
+        assert_eq!(
+            aligned_source.prompt.hit(&aligned_exact, &aligned),
+            2 * BLOCK
+        );
+        let mut aligned_next = vec![9; 2 * BLOCK];
+        aligned_next.extend([4, 34, 35]);
+        let aligned_cont = shaped_request(aligned_next, "aligned", false, 1);
+        assert_eq!(
+            aligned_source.prompt.hit(&aligned_cont, &aligned),
+            2 * BLOCK
+        );
+        let mut edited = vec![9; 2 * BLOCK];
+        edited[100] = 10;
+        let aligned_edit = shaped_request(edited, "aligned", false, 1);
+        assert_eq!(aligned_source.prompt.hit(&aligned_edit, &aligned), 0);
+
+        // The scheduler resumes 883 exactly and 883+3 from the source end
+        // without copying a second slot, and rejects a pre-checkpoint mismatch.
+        let (queue, rx) = queue_for(2);
+        let (mut scheduler, mut model) = (Scheduler::new(2), Mock::default());
+        let run = |scheduler: &mut Scheduler, model: &mut Mock, req: Request| -> Result<usize> {
+            let output = queue.submit(req)?;
+            for _ in 0..60 {
+                scheduler.step(model, &rx);
+                if let Some(chunk) = output.rx.try_iter().next() {
+                    let chunk = chunk?;
+                    assert!(chunk.finished);
+                    return Ok(chunk.cached_tokens);
+                }
+            }
+            panic!("request did not finish")
+        };
+        assert_eq!(
+            run(
+                &mut scheduler,
+                &mut model,
+                shaped_request(vec![11; 883], "short", false, 1)
+            )?,
+            0
+        );
+        assert_eq!(
+            run(
+                &mut scheduler,
+                &mut model,
+                shaped_request(vec![11; 883], "short", false, 1)
+            )?,
+            883
+        );
+        assert_eq!(
+            run(
+                &mut scheduler,
+                &mut model,
+                shaped_request(continued.clone(), "short", false, 1)
+            )?,
+            883
+        );
+        assert!(model.copies.is_empty());
+        assert!(model.prefills.iter().any(|p| p.1 == 883 && p.2));
+        let mismatch_reuse = reuse_count(&queue, ReuseKind::Cold);
+        let mismatch_miss = miss_count(&queue, ReuseMiss::NoCheckpoint);
+        assert_eq!(
+            run(
+                &mut scheduler,
+                &mut model,
+                shaped_request(mismatch.prompt.ids.to_vec(), "short", false, 1)
+            )?,
+            0
+        );
+        assert_eq!(reuse_count(&queue, ReuseKind::Cold), mismatch_reuse + 1);
+        assert_eq!(
+            miss_count(&queue, ReuseMiss::NoCheckpoint),
+            mismatch_miss + 1
+        );
         Ok(())
     }
 
