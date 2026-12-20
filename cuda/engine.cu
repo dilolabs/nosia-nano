@@ -534,7 +534,8 @@ struct Engine {
     // the MXFP8 activation rounding of the main Q/K/V projections.
     template <int Capacity, class T>
     void index_rows(Gemm &g, Rows<Capacity> *r, const T *streams, const uint64_t *w, int slot,
-                    const int *index, bool query, const Lane *lanes = nullptr) {
+                    const int *index, bool query, const Lane *lanes = nullptr,
+                    bool normed_ff = false) {
         int n = g.n;
         BF *bank = keys + slot * capacity * 128;
         uint8_t *bank_bytes =
@@ -573,7 +574,8 @@ struct Engine {
         } else {
             // These scratch rows are dead at attention entry. The main
             // projections still use r->x and their own Q8 scale buffer.
-            norm<D><<<n, 256>>>(streams, read, weight(w[1]), r->ff);
+            if (!normed_ff)
+                norm<D><<<n, 256>>>(streams, read, weight(w[1]), r->ff);
             matvec<<<dim3(16, n), 256>>>(weight(w[12]), r->ff, r->mixed, 128, D);
             index_norm<128><<<n, 128>>>(r->mixed, weight(w[13]), weight(w[14]), r->mixed);
             if (nvfp4)
@@ -849,8 +851,9 @@ struct Engine {
             auto *bytes = reinterpret_cast<uint8_t *>(r->intermediate);
             auto project =
                 sparse_w2_enabled ? prefill_trial::project<true> : prefill_trial::project<false>;
-            project(group_trial, n, base + w[15], base + w[16], base + w[17],
-                    base + w[18], prompt->low, g, bytes, prompt->result);
+            int trial = group_trial ? group_trial : (gb10_kernels ? 9 : 0);
+            project(trial, n, base + w[15], base + w[16], base + w[17], base + w[18],
+                    prompt->low, g, bytes, prompt->result);
         } else {
             // Visit all groups of the same expert before advancing 64 rows.
             grouped_mv<false><<<dim3(1, group_limit(n), 64), 128>>>(
@@ -883,11 +886,25 @@ struct Engine {
         Gemm gemm{handle, prompt, n};
         const bool fast = block && (mode == Fp4 || mode == Fp4q8);
         const bool fuse = fast && fused_prefill;
+        const bool fuse_decode = !block && compressed && gb10_fusion;
         gemm.lt = lt;
         if (images)
             embed<true><<<dim3(D / 256, n), 256>>>(weight(top[0]), r->streams, ids, images);
         else
             embed<<<dim3(D / 256, n), 256>>>(weight(top[0]), r->streams, ids);
+        if constexpr (!block) {
+            if (fuse_decode) {
+                const auto &first = layer[0];
+                const auto *route0 = layer[1].kind == 'E' ? layer[1].w : nullptr;
+                bool do_q8 = packed[0][4].data != nullptr;
+                bool write_x = !do_q8 || first.kind == 'M' || first.kind == '*';
+                launch_decode_stream_norm<false, false>(
+                    n, r->streams, nullptr, nullptr, nullptr, nullptr, weight(first.w[0]),
+                    weight(first.w[1]), r->x, first.kind == '*' ? r->ff : nullptr,
+                    route0 ? weight(route0[8]) : nullptr, route0 ? weight(route0[9]) : nullptr,
+                    r->shortcut, s->input, s->scales, first.kind != 'M', do_q8, write_x);
+            }
+        }
         for (int i = 0; i < 72; i++) {
             const auto &l = layer[i];
             const auto *w = l.w;
@@ -959,17 +976,22 @@ struct Engine {
                     norm<D><<<n, 256>>>(r->streams, weight(shortcut[8]), weight(shortcut[9]),
                                         prompt->shortcut);
             } else {
-                bool paired = shortcut && compressed && gb10_fusion;
-                if (paired)
-                    norm_pair<<<dim3(n, 2), 256>>>(r->streams, weight(w[0]), weight(w[1]), r->x,
-                                                   l.kind != 'M', weight(shortcut[8]),
-                                                   weight(shortcut[9]), r->shortcut);
-                else
-                    normalize(r->x);
-                input(r->x, D);
-                if (shortcut && !paired)
-                    norm<D><<<n, 256>>>(r->streams, weight(shortcut[8]), weight(shortcut[9]),
-                                        r->shortcut);
+                if (fuse_decode) {
+                    src = r->x;
+                    width = D;
+                } else {
+                    bool paired = shortcut && compressed && gb10_fusion;
+                    if (paired)
+                        norm_pair<<<dim3(n, 2), 256>>>(r->streams, weight(w[0]), weight(w[1]), r->x,
+                                                       l.kind != 'M', weight(shortcut[8]),
+                                                       weight(shortcut[9]), r->shortcut);
+                    else
+                        normalize(r->x);
+                    input(r->x, D);
+                    if (shortcut && !paired)
+                        norm<D><<<n, 256>>>(r->streams, weight(shortcut[8]), weight(shortcut[9]),
+                                            r->shortcut);
+                }
             }
             if (l.kind == 'M') {
                 auto convolve = [&](float *x, int offset, int cols, int slot) {
@@ -1049,7 +1071,7 @@ struct Engine {
                 project(7, r->update, D);
             } else if (l.kind == '*') {
                 const int *index = block || Multi ? nullptr : &s->step.position;
-                index_rows(gemm, r, r->streams, w, l.slot, index, true, lanes);
+                index_rows(gemm, r, r->streams, w, l.slot, index, true, lanes, fuse_decode);
                 if (!fast)
                     project(4, r->q, 4096);
                 project(5, r->k, 256);
@@ -1167,9 +1189,31 @@ struct Engine {
                     route ? weight(route[8]) : nullptr, route ? weight(route[9]) : nullptr,
                     prompt->shortcut, fuse ? prompt->low : nullptr);
             } else {
-                write_stream<<<dim3(D / 256, 3, n), 256>>>(r->streams, weight(w[2]), weight(w[3]),
-                                                           r->update,
-                                                           l.kind == 'E' ? r->extra : nullptr);
+                if (fuse_decode && i < 71) {
+                    const auto &next = layer[i + 1];
+                    const auto *route =
+                        i + 2 < 72 && layer[i + 2].kind == 'E' ? layer[i + 2].w : nullptr;
+                    bool do_q8 = packed[i + 1][4].data != nullptr;
+                    bool write_x = !do_q8 || next.kind == 'M' || next.kind == '*';
+                    if (l.kind == 'E')
+                        launch_decode_stream_norm<true, true>(
+                            n, r->streams, weight(w[2]), weight(w[3]), r->update, r->extra,
+                            weight(next.w[0]), weight(next.w[1]), r->x,
+                            next.kind == '*' ? r->ff : nullptr,
+                            route ? weight(route[8]) : nullptr, route ? weight(route[9]) : nullptr,
+                            r->shortcut, s->input, s->scales, next.kind != 'M', do_q8, write_x);
+                    else
+                        launch_decode_stream_norm<true, false>(
+                            n, r->streams, weight(w[2]), weight(w[3]), r->update, nullptr,
+                            weight(next.w[0]), weight(next.w[1]), r->x,
+                            next.kind == '*' ? r->ff : nullptr,
+                            route ? weight(route[8]) : nullptr, route ? weight(route[9]) : nullptr,
+                            r->shortcut, s->input, s->scales, next.kind != 'M', do_q8, write_x);
+                } else {
+                    write_stream<<<dim3(D / 256, 3, n), 256>>>(r->streams, weight(w[2]),
+                                                               weight(w[3]), r->update,
+                                                               l.kind == 'E' ? r->extra : nullptr);
+                }
             }
         }
         if (predict) {

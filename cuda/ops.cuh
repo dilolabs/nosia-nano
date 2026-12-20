@@ -141,6 +141,12 @@ __device__ __forceinline__ void norm_row(const In *src, const BF *read, const BF
                                          bool mx) {
     src += blockIdx.x * (read ? 3 * N : N);
     dst += blockIdx.x * N;
+    float r_coef[3];
+    if (read) {
+#pragma unroll
+        for (int s = 0; s < 3; s++)
+            r_coef[s] = bf(sigmoid(float(read[s])));
+    }
     float x[N / 256], sum = 0;
 #pragma unroll
     for (int j = 0; j < N / 256; j++) {
@@ -150,7 +156,7 @@ __device__ __forceinline__ void norm_row(const In *src, const BF *read, const BF
             v = 0;
 #pragma unroll
             for (int s = 0; s < 3; s++)
-                v = fmaf(bf(sigmoid(float(read[s]))), float(src[s * N + i]), v);
+                v = fmaf(r_coef[s], float(src[s * N + i]), v);
         }
         x[j] = bf(v);
         sum = fmaf(x[j], x[j], sum);
@@ -190,6 +196,175 @@ __global__ void write_stream(T *streams, const BF *write, const BF *keep, const 
     float a = 2 * sigmoid(float(write[s])), b = 1 - 0.1f * sigmoid(-float(keep[s]));
     float u = update[i] + (extra ? extra[i] : 0.f);
     streams[s * D + i] = T(bf(fmaf(u, a, b * float(streams[s * D + i]))));
+}
+
+// Fused decode boundary kernel: optionally updates the 3 residual streams,
+// computes the next layer's RMSNorm (plus optional shortcut norm and raw pre-MX
+// output for attention indexers), and quantizes the main norm directly to Q8.
+// Bitwise identical to write_stream -> norm / norm_pair -> quant_q8.
+template <bool DoWrite, bool HasExtra, bool HasShortcut, bool MX, bool DoQ8, bool WriteX,
+          bool WriteRaw>
+__global__ void decode_stream_norm(float *__restrict__ streams, const BF *__restrict__ w_write,
+                                   const BF *__restrict__ w_keep, const float *__restrict__ update,
+                                   const float *__restrict__ extra, const BF *__restrict__ read,
+                                   const BF *__restrict__ weight, float *__restrict__ dst_x,
+                                   float *__restrict__ dst_raw, const BF *__restrict__ route_read,
+                                   const BF *__restrict__ route_weight,
+                                   float *__restrict__ dst_shortcut, int8_t *__restrict__ q_out,
+                                   float *__restrict__ q_scales) {
+    const int row = blockIdx.x;
+    const int t = threadIdx.x;
+    const int warp = t >> 5, lane = t & 31;
+    streams += row * 3 * D;
+
+    float a[3], b[3], r_coef[3], s_coef[3];
+    if constexpr (DoWrite) {
+#pragma unroll
+        for (int s = 0; s < 3; ++s) {
+            a[s] = 2.f * sigmoid(float(w_write[s]));
+            b[s] = 1.f - 0.1f * sigmoid(-float(w_keep[s]));
+        }
+    }
+#pragma unroll
+    for (int s = 0; s < 3; ++s)
+        r_coef[s] = bf(sigmoid(float(read[s])));
+    if constexpr (HasShortcut) {
+#pragma unroll
+        for (int s = 0; s < 3; ++s)
+            s_coef[s] = bf(sigmoid(float(route_read[s])));
+    }
+
+    float x[D / 256], y[D / 256];
+    float sum = 0.f, rsum = 0.f;
+#pragma unroll
+    for (int j = 0; j < D / 256; ++j) {
+        int i = t + 256 * j;
+        float u = 0.f;
+        if constexpr (DoWrite)
+            u = update[row * D + i] + (HasExtra ? extra[row * D + i] : 0.f);
+        float vx = 0.f, vy = 0.f;
+#pragma unroll
+        for (int s = 0; s < 3; ++s) {
+            float sv = streams[s * D + i];
+            if constexpr (DoWrite) {
+                sv = bf(fmaf(u, a[s], b[s] * sv));
+                streams[s * D + i] = sv;
+            }
+            vx = fmaf(r_coef[s], sv, vx);
+            if constexpr (HasShortcut)
+                vy = fmaf(s_coef[s], sv, vy);
+        }
+        x[j] = bf(vx);
+        sum = fmaf(x[j], x[j], sum);
+        if constexpr (HasShortcut) {
+            y[j] = bf(vy);
+            rsum = fmaf(y[j], y[j], rsum);
+        }
+    }
+
+    __shared__ float partial[2][8];
+    __shared__ float inv_s[2];
+    sum = warp_sum(sum);
+    if (!lane)
+        partial[0][warp] = sum;
+    if constexpr (HasShortcut) {
+        rsum = warp_sum(rsum);
+        if (!lane)
+            partial[1][warp] = rsum;
+    }
+    __syncthreads();
+    if (t < 32) {
+        float v0 = warp_sum(t < 8 ? partial[0][t] : 0.f);
+        if (!t)
+            inv_s[0] = rsqrtf(v0 / D + 1.e-5f);
+        if constexpr (HasShortcut) {
+            float v1 = warp_sum(t < 8 ? partial[1][t] : 0.f);
+            if (!t)
+                inv_s[1] = rsqrtf(v1 / D + 1.e-5f);
+        }
+    }
+    __syncthreads();
+    float inv = inv_s[0];
+    float rinv = HasShortcut ? inv_s[1] : 0.f;
+
+    __shared__ unsigned wmax[D / 256][8];
+    float out_v[D / 256];
+#pragma unroll
+    for (int j = 0; j < D / 256; ++j) {
+        int i = t + 256 * j;
+        float raw = bf(x[j] * inv * float(weight[i]));
+        if constexpr (WriteRaw)
+            dst_raw[row * D + i] = raw;
+        float res = MX ? warp_mx(raw) : raw;
+        out_v[j] = res;
+        if constexpr (WriteX)
+            dst_x[row * D + i] = res;
+        if constexpr (DoQ8) {
+            unsigned m = __reduce_max_sync(0xffffffff, __float_as_uint(fabsf(res)));
+            if (!lane)
+                wmax[j][warp] = m;
+        }
+        if constexpr (HasShortcut)
+            dst_shortcut[row * D + i] = bf(y[j] * rinv * float(route_weight[i]));
+    }
+    if constexpr (DoQ8) {
+        __syncthreads();
+        const int pair = warp >> 1;
+#pragma unroll
+        for (int j = 0; j < D / 256; ++j) {
+            int i = t + 256 * j;
+            unsigned m = max(wmax[j][pair * 2], wmax[j][pair * 2 + 1]);
+            float scale = __uint_as_float(m) / 127.f;
+            if (!(t & 63))
+                q_scales[row * (D / 64) + j * 4 + pair] = scale;
+            int q = scale != 0.f ? max(-127, min(127, __float2int_rn(out_v[j] / scale))) : 0;
+            q_out[row * D + i] = int8_t(q);
+        }
+    }
+}
+
+template <bool DoWrite, bool HasExtra>
+inline void launch_decode_stream_norm(int n, float *streams, const BF *w_write, const BF *w_keep,
+                                      const float *update, const float *extra, const BF *read,
+                                      const BF *weight, float *dst_x, float *dst_raw,
+                                      const BF *route_read, const BF *route_weight,
+                                      float *dst_shortcut, int8_t *q_out, float *q_scales,
+                                      bool mx, bool do_q8, bool write_x) {
+    auto dispatch_raw = [&](auto shortcut_t, auto mx_t, auto q8_t, auto wx_t) {
+        constexpr bool S = decltype(shortcut_t)::value;
+        constexpr bool M = decltype(mx_t)::value;
+        constexpr bool Q = decltype(q8_t)::value;
+        constexpr bool WX = decltype(wx_t)::value;
+        if (dst_raw)
+            decode_stream_norm<DoWrite, HasExtra, S, M, Q, WX, true><<<n, 256>>>(
+                streams, w_write, w_keep, update, extra, read, weight, dst_x, dst_raw, route_read,
+                route_weight, dst_shortcut, q_out, q_scales);
+        else
+            decode_stream_norm<DoWrite, HasExtra, S, M, Q, WX, false><<<n, 256>>>(
+                streams, w_write, w_keep, update, extra, read, weight, dst_x, dst_raw, route_read,
+                route_weight, dst_shortcut, q_out, q_scales);
+    };
+    auto dispatch_q8 = [&](auto shortcut_t, auto mx_t) {
+        if (do_q8) {
+            if (write_x)
+                dispatch_raw(shortcut_t, mx_t, std::true_type{}, std::true_type{});
+            else
+                dispatch_raw(shortcut_t, mx_t, std::true_type{}, std::false_type{});
+        } else {
+            dispatch_raw(shortcut_t, mx_t, std::false_type{}, std::true_type{});
+        }
+    };
+    if (route_read) {
+        if (mx)
+            dispatch_q8(std::true_type{}, std::true_type{});
+        else
+            dispatch_q8(std::true_type{}, std::false_type{});
+    } else {
+        if (mx)
+            dispatch_q8(std::false_type{}, std::true_type{});
+        else
+            dispatch_q8(std::false_type{}, std::false_type{});
+    }
 }
 
 __global__ void conv(float *proj, float *history, const BF *w, int stride, int n = 1, int width = 0,
@@ -976,10 +1151,10 @@ __device__ __forceinline__ void expert_rows(const uint8_t *w, const uint8_t *sca
         int stripe = (i / 16) * 128;
         int word = stripe + (lane % 4) * 4 + (lane / 4 % 4);
         int scale = stripe / 4 + lane / 4 % 4;
-        uint32_t bits = p[word];
+        uint32_t bits = __ldcs(p + word);
         float coeff = ue8m0(scales[scale]);
         // Four warps cover one eight-row panel, so the adjacent row stays in this stripe.
-        uint32_t bits2 = Dual ? p[word + 16] : 0;
+        uint32_t bits2 = Dual ? __ldcs(p + word + 16) : 0;
         float coeff2 = Dual ? ue8m0(scales[scale + 4]) : coeff;
         // Two vector loads per lane rather than eight strided scalar loads.
         // Both the 768 and 4096 element activation rows are 16-byte aligned.
@@ -1092,16 +1267,26 @@ __global__ void project(const uint8_t *__restrict__ packed, const uint8_t *__res
 #pragma unroll
         for (int h = 0; h < 2; h++) {
             int k = base + (warp + 16 * h) * 8;
-            int scale = k / 128 * 32 + k / 32 % 4 + row % 8 * 4;
-            float lo = ue8m0(factors[row / 8][scale]), hi = ue8m0(factors[row / 8 + 1][scale]);
             alignas(16) float act[8];
             memcpy(act, __builtin_assume_aligned(x + k, 16), sizeof(act));
+            uint32_t u[8];
+            memcpy(u, act, sizeof(u));
+            if (((u[0] | u[1] | u[2] | u[3] | u[4] | u[5] | u[6] | u[7]) & 0x7fffffffu) == 0u)
+                continue;
+            int scale = k / 128 * 32 + k / 32 % 4 + row % 8 * 4;
+            float lo = ue8m0(factors[row / 8][scale]), hi = ue8m0(factors[row / 8 + 1][scale]);
+            uint8_t wb[8];
+#pragma unroll
+            for (int j = 0; j < 8; j++) {
+                if (act[j] != 0.f)
+                    wb[j] = __ldcs(w + k * 4 + j * panel_bytes);
+            }
             float2 dot = {};
 #pragma unroll
             for (int j = 0; j < 8; j++) {
                 float a = act[j];
                 if (a != 0.f) {
-                    float2 f = native_pair(w[k * 4 + j * panel_bytes]);
+                    float2 f = native_pair(wb[j]);
                     dot.x = fmaf(f.x, a, dot.x);
                     dot.y = fmaf(f.y, a, dot.y);
                 }
@@ -1126,7 +1311,9 @@ __global__ void project(const uint8_t *__restrict__ packed, const uint8_t *__res
 } // namespace sparse_w2
 
 template <bool Routed> __device__ inline float activation(float x) {
-    float a = 16.f * tanhf(fmaxf(x, 0.f) / 16.f);
+    if (!(x > 0.f))
+        return 0.f;
+    float a = 16.f * tanhf(x / 16.f);
     if (Routed)
         a = bf(a);
     return bf(a * a);

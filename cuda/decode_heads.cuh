@@ -152,43 +152,256 @@ __global__ void score_nvfp4(const float *__restrict__ q, const uint8_t *kv,
     }
 }
 
-template <bool Dense, int Unroll, int Parts>
-__global__ void mix_nvfp4(const float *scores, const uint8_t *kv, float *out,
-                          const int *position, const int *selected, const Lane *lanes, int layer) {
-    int row = blockIdx.y, head = row * 16 + blockIdx.x, t = threadIdx.x;
+__device__ __forceinline__ float ue4m3_full(uint8_t x) {
+    unsigned bits = x & 127;
+    float normal = __uint_as_float((120u << 23) + (bits << 20));
+    return x == 0x7f ? 0.f : bits < 8 ? float(bits) * 0x1p-9f : normal;
+}
+
+// Exact 256-thread softmax reduction over H=8 heads into shared p[8][WINDOW].
+template <int Threads>
+__device__ __forceinline__ void softmax_nvfp4_8(const float *__restrict__ row_scores, int length,
+                                                float (*p)[WINDOW], float *sum_s) {
+    constexpr int H = 8;
+    constexpr int Stride256 = 256 / Threads;
+    constexpr int Warps = Threads / 32;
+    const int t = threadIdx.x, warp = t >> 5, lane = t & 31;
+    __shared__ float hi_s[H];
+    __shared__ float red[H][8];
+
+    float hi_acc[H][Stride256];
+#pragma unroll
+    for (int h = 0; h < H; ++h)
+#pragma unroll
+        for (int s = 0; s < Stride256; ++s)
+            hi_acc[h][s] = -INFINITY;
+
+    for (int i = t; i < length; i += 256) {
+#pragma unroll
+        for (int s = 0; s < Stride256; ++s) {
+            int idx = i + s * Threads;
+            if (idx < length) {
+#pragma unroll
+                for (int h = 0; h < H; ++h) {
+                    float v = row_scores[h * WINDOW + idx];
+                    p[h][idx] = v;
+                    hi_acc[h][s] = fmaxf(hi_acc[h][s], v);
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int h = 0; h < H; ++h) {
+#pragma unroll
+        for (int s = 0; s < Stride256; ++s) {
+            float v = hi_acc[h][s];
+#pragma unroll
+            for (int d = 16; d; d >>= 1)
+                v = fmaxf(v, __shfl_xor_sync(0xffffffff, v, d));
+            if (!lane)
+                red[h][s * Warps + warp] = v;
+        }
+    }
+    __syncthreads();
+    if (t < 32) {
+#pragma unroll
+        for (int h = 0; h < H; ++h) {
+            float v = t < 8 ? red[h][t] : -INFINITY;
+#pragma unroll
+            for (int d = 16; d; d >>= 1)
+                v = fmaxf(v, __shfl_xor_sync(0xffffffff, v, d));
+            if (!t)
+                hi_s[h] = v;
+        }
+    }
+    __syncthreads();
+
+    float sum_acc[H][Stride256];
+#pragma unroll
+    for (int h = 0; h < H; ++h)
+#pragma unroll
+        for (int s = 0; s < Stride256; ++s)
+            sum_acc[h][s] = 0.f;
+
+    for (int i = t; i < length; i += 256) {
+#pragma unroll
+        for (int s = 0; s < Stride256; ++s) {
+            int idx = i + s * Threads;
+            if (idx < length) {
+#pragma unroll
+                for (int h = 0; h < H; ++h) {
+                    float e = expf(p[h][idx] - hi_s[h]);
+                    p[h][idx] = e;
+                    sum_acc[h][s] += e;
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int h = 0; h < H; ++h) {
+#pragma unroll
+        for (int s = 0; s < Stride256; ++s) {
+            float v = sum_acc[h][s];
+#pragma unroll
+            for (int d = 16; d; d >>= 1)
+                v += __shfl_xor_sync(0xffffffff, v, d);
+            if (!lane)
+                red[h][s * Warps + warp] = v;
+        }
+    }
+    __syncthreads();
+    if (t < 32) {
+#pragma unroll
+        for (int h = 0; h < H; ++h) {
+            float v = t < 8 ? red[h][t] : 0.f;
+#pragma unroll
+            for (int d = 16; d; d >>= 1)
+                v += __shfl_xor_sync(0xffffffff, v, d);
+            if (!t)
+                sum_s[h] = v;
+        }
+    }
+    __syncthreads();
+}
+
+// Share NVFP4 V loads and dequantization across 8 query heads while preserving
+// exact 256-thread softmax reduction and serial FMA accumulation order.
+template <bool Dense, int SubBlocks, int ChPerThread, int Tile>
+__global__ void mix_nvfp4_tiled(const float *__restrict__ scores, const uint8_t *__restrict__ kv,
+                                float *__restrict__ out, const int *position,
+                                const int *__restrict__ selected, const Lane *lanes, int layer) {
+    constexpr int H = 8;
+    constexpr int Ch = SubBlocks * 16;
+    constexpr int Groups = Ch / ChPerThread;
+    constexpr int Threads = H * Groups;
+    static_assert(ChPerThread == 1 || ChPerThread == 2 || ChPerThread == 4);
+    static_assert(Threads <= 256 && 256 % Threads == 0);
+    constexpr int Stride = ChPerThread == 1 ? (Ch + 1) : (Ch / 2 + 1);
+
+    extern __shared__ float smem[];
+    float (*p)[WINDOW] = reinterpret_cast<float (*)[WINDOW]>(smem);
+    __shared__ float sum_s[H];
+
+    const int sb_base = blockIdx.x * SubBlocks;
+    const int row = blockIdx.y;
+    const int h_base = blockIdx.z * H;
+    const int t = threadIdx.x;
+
     int length = lanes ? lanes[row].position + 1 : *position + row + 1;
     const uint8_t *base = kv;
     if (lanes)
         base = reinterpret_cast<const uint8_t *>(lanes[row].kv) +
                size_t(layer) * lanes[row].capacity * ::nvfp4::KV_ROW_BYTES;
-    __shared__ float p[WINDOW];
-    __shared__ int source[Dense ? 1 : WINDOW];
-    bool sparse = length > WINDOW;
+    const bool sparse = length > WINDOW;
     length = min(length, WINDOW);
-    float hi = -INFINITY, sum = 0;
-    for (int i = t; i < length; i += 256) {
-        if constexpr (!Dense)
-            source[i] = sparse ? selected[row * WINDOW + i] : i;
-        p[i] = scores[head * WINDOW + i];
-        hi = fmaxf(hi, p[i]);
+    const int *row_sel = selected + row * WINDOW;
+
+    softmax_nvfp4_8<Threads>(scores + (row * 16 + h_base) * WINDOW, length, p, sum_s);
+
+    const int my_h = t / Groups;
+    const int my_g = t % Groups;
+    const float *my_p = p[my_h];
+    float acc[ChPerThread] = {};
+
+    constexpr int UnitsPerKey = SubBlocks * 2;
+    for (int i0 = 0; i0 < length; i0 += Tile) {
+        const int tlen = min(Tile, length - i0);
+        for (int u = t; u < tlen * UnitsPerKey; u += Threads) {
+            int k = u / UnitsPerKey;
+            int rem = u % UnitsPerKey;
+            int sb_loc = rem >> 1;
+            int half = rem & 1;
+            int sb = sb_base + sb_loc;
+            int blk = sb >> 2, sub = sb & 3;
+            int scale_off = 144 + blk * ::nvfp4::BLOCK_BYTES + sub;
+            int qs_off =
+                144 + blk * ::nvfp4::BLOCK_BYTES + ::nvfp4::SUB_BLOCKS + sub * 8 + half * 4;
+            int idx = Dense ? (i0 + k) : (sparse ? row_sel[i0 + k] : (i0 + k));
+            const uint8_t *rptr = base + size_t(idx) * ::nvfp4::KV_ROW_BYTES;
+            float sc = ue4m3_full(rptr[scale_off]);
+            uint32_t qword;
+            memcpy(&qword, rptr + qs_off, 4);
+            if constexpr (ChPerThread == 1) {
+                float (*v_tile)[Stride] = reinterpret_cast<float (*)[Stride]>(smem + H * WINDOW);
+                int c0 = sb_loc * 16 + half * 4;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float2 f = native_pair((qword >> (8 * j)) & 0xffu);
+                    v_tile[k][c0 + j] = float(BF(sc * f.x));
+                    v_tile[k][c0 + 8 + j] = float(BF(sc * f.y));
+                }
+            } else {
+                __nv_bfloat162 (*v_tile)[Stride] =
+                    reinterpret_cast<__nv_bfloat162 (*)[Stride]>(smem + H * WINDOW);
+                float2 f0 = native_pair(qword & 0xffu);
+                float2 f1 = native_pair((qword >> 8) & 0xffu);
+                float2 f2 = native_pair((qword >> 16) & 0xffu);
+                float2 f3 = native_pair(qword >> 24);
+                int p0 = sb_loc * 8 + half * 2;
+                v_tile[k][p0 + 0] = __floats2bfloat162_rn(sc * f0.x, sc * f1.x);
+                v_tile[k][p0 + 1] = __floats2bfloat162_rn(sc * f2.x, sc * f3.x);
+                v_tile[k][p0 + 4] = __floats2bfloat162_rn(sc * f0.y, sc * f1.y);
+                v_tile[k][p0 + 5] = __floats2bfloat162_rn(sc * f2.y, sc * f3.y);
+            }
+        }
+        __syncthreads();
+        if constexpr (ChPerThread == 1) {
+            float (*v_tile)[Stride] = reinterpret_cast<float (*)[Stride]>(smem + H * WINDOW);
+#pragma unroll 16
+            for (int k = 0; k < tlen; ++k)
+                acc[0] = fmaf(my_p[i0 + k], v_tile[k][my_g], acc[0]);
+        } else if constexpr (ChPerThread == 2) {
+            __nv_bfloat162 (*v_tile)[Stride] =
+                reinterpret_cast<__nv_bfloat162 (*)[Stride]>(smem + H * WINDOW);
+#pragma unroll 16
+            for (int k = 0; k < tlen; ++k) {
+                float prob = my_p[i0 + k];
+                float2 vv = __bfloat1622float2(v_tile[k][my_g]);
+                acc[0] = fmaf(prob, vv.x, acc[0]);
+                acc[1] = fmaf(prob, vv.y, acc[1]);
+            }
+        } else {
+            __nv_bfloat162 (*v_tile)[Stride] =
+                reinterpret_cast<__nv_bfloat162 (*)[Stride]>(smem + H * WINDOW);
+#pragma unroll 16
+            for (int k = 0; k < tlen; ++k) {
+                float prob = my_p[i0 + k];
+                float2 v0 = __bfloat1622float2(v_tile[k][my_g * 2 + 0]);
+                float2 v1 = __bfloat1622float2(v_tile[k][my_g * 2 + 1]);
+                acc[0] = fmaf(prob, v0.x, acc[0]);
+                acc[1] = fmaf(prob, v0.y, acc[1]);
+                acc[2] = fmaf(prob, v1.x, acc[2]);
+                acc[3] = fmaf(prob, v1.y, acc[3]);
+            }
+        }
+        __syncthreads();
     }
-    hi = reduce<true>(hi);
-    for (int i = t; i < length; i += 256) {
-        p[i] = expf(p[i] - hi);
-        sum += p[i];
-    }
-    sum = reduce(sum);
-    if (t >= 256 / Parts)
-        return;
-    int d = blockIdx.z * (256 / Parts) + t;
-    float acc = 0;
-#pragma unroll(Unroll)
-    for (int i = 0; i < length; ++i) {
-        int idx = Dense ? i : source[i];
-        float v = nvfp4_kv_element(base + size_t(idx) * ::nvfp4::KV_ROW_BYTES, 256 + d);
-        acc = fmaf(p[i], v, acc);
-    }
-    out[head * 256 + d] = bf(acc / sum);
+
+    float s = sum_s[my_h];
+    int base_out = (row * 16 + h_base + my_h) * 256 + sb_base * 16 + my_g * ChPerThread;
+#pragma unroll
+    for (int c = 0; c < ChPerThread; ++c)
+        out[base_out + c] = bf(acc[c] / s);
+}
+
+template <bool Dense, int SubBlocks, int ChPerThread, int Tile>
+inline void launch_mix_nvfp4_tiled(const float *scores, const uint8_t *kv, float *out, int n,
+                                   const int *position, const int *selected, const Lane *lanes,
+                                   int layer) {
+    constexpr int Ch = SubBlocks * 16;
+    constexpr int Stride = ChPerThread == 1 ? (Ch + 1) : (Ch / 2 + 1);
+    constexpr int Threads = 8 * (Ch / ChPerThread);
+    constexpr size_t smem = (8 * size_t(WINDOW) + size_t(Tile) * Stride) * sizeof(float);
+    static const bool configured = []() {
+        if constexpr (smem > 48 * 1024)
+            cudaFuncSetAttribute(mix_nvfp4_tiled<Dense, SubBlocks, ChPerThread, Tile>,
+                                 cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+        return true;
+    }();
+    (void)configured;
+    mix_nvfp4_tiled<Dense, SubBlocks, ChPerThread, Tile>
+        <<<dim3(16 / SubBlocks, n, 2), Threads, smem>>>(scores, kv, out, position, selected, lanes,
+                                                        layer);
 }
 
 template <bool Dense, int Heads, int Keys, int Unroll, int Parts>
@@ -196,8 +409,18 @@ inline void run_nvfp4(const float *q, const uint8_t *kv, float *out, float *scor
                       const int *position, const int *selected, const Lane *lanes, int layer) {
     score_nvfp4<Dense, Heads>
         <<<dim3(Keys / 8, n, 16 / Heads), 256>>>(q, kv, scores, position, selected, lanes, layer);
-    mix_nvfp4<Dense, Unroll, Parts>
-        <<<dim3(16, n, Parts), 256>>>(scores, kv, out, position, selected, lanes, layer);
+    if (n == 1)
+        launch_mix_nvfp4_tiled<Dense, 1, 1, 64>(scores, kv, out, n, position, selected, lanes,
+                                                layer);
+    else if (n <= 3)
+        launch_mix_nvfp4_tiled<Dense, 2, 1, 64>(scores, kv, out, n, position, selected, lanes,
+                                                layer);
+    else if (n <= 6)
+        launch_mix_nvfp4_tiled<Dense, 4, 2, 128>(scores, kv, out, n, position, selected, lanes,
+                                                 layer);
+    else
+        launch_mix_nvfp4_tiled<Dense, 8, 4, 64>(scores, kv, out, n, position, selected, lanes,
+                                                layer);
 }
 
 template <bool Dense>

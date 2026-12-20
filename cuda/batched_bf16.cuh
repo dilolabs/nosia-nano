@@ -21,10 +21,15 @@ __global__ void apply(const BF *__restrict__ first, const BF *__restrict__ down,
     if (!Expand && !router)
         row -= 512;
     float acc[Tile] = {};
-#pragma unroll 1
+#pragma unroll (Expand ? 3 : 2)
     for (int i = lane * 8; i < width; i += 256) {
-        alignas(16) BF w[8];
-        memcpy(w, __builtin_assume_aligned(weights + row * width + i, 16), sizeof(w));
+        uint4 raw = __ldcs(reinterpret_cast<const uint4 *>(weights + size_t(row) * width + i));
+        BF w[8];
+        memcpy(w, &raw, sizeof(w));
+        float wf[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+            wf[j] = float(w[j]);
 #pragma unroll
         for (int b = 0; b < Tile; ++b) {
             if (Tail && start + b >= batch)
@@ -33,7 +38,7 @@ __global__ void apply(const BF *__restrict__ first, const BF *__restrict__ down,
             memcpy(in, __builtin_assume_aligned(x + (start + b) * width + i, 16), sizeof(in));
 #pragma unroll
             for (int j = 0; j < 8; ++j)
-                acc[b] = fmaf(float(w[j]), in[j], acc[b]);
+                acc[b] = fmaf(wf[j], in[j], acc[b]);
         }
     }
 #pragma unroll
