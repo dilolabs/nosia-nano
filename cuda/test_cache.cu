@@ -10,6 +10,70 @@ static void check_byte(const void *p, unsigned char expected) {
     assert(b == expected);
 }
 
+// Make the draft K/V depend only on the next embedding. Dense target layers
+// share a zero matrix; MTP fusion and K/V projections read identity columns.
+static void check_image_resume() {
+    auto *e = new Engine{};
+#ifdef NANO_PAGED_CONTEXT
+    for (int i = 0; i < 2; ++i)
+        assert(!init_pages(e->sessions[i]));
+#endif
+    constexpr size_t bytes = size_t(VOCAB) * D * sizeof(BF);
+    constexpr size_t norm = 12288 * D * sizeof(BF), fusion = norm + D * sizeof(BF);
+    constexpr size_t kv = fusion + 2 * D * D * sizeof(BF);
+    assert(!cudaMalloc(&e->base, bytes));
+    assert(!cudaMemset(e->base, 0, bytes));
+    assert(!cudaMalloc(&e->prompt, sizeof(Prompt)));
+    assert(!cudaMalloc(&e->dsa, sizeof(IndexBuffers)));
+    assert(!cublasCreate(&e->handle));
+    assert(!cublasSetStream(e->handle, cudaStreamPerThread));
+    std::array<BF, D> patch;
+    patch.fill(BF(1.f));
+    assert(!cudaMemcpy(e->weight(norm), patch.data(), sizeof(patch), cudaMemcpyHostToDevice));
+    auto diagonal = [&](size_t offset, int width, int rows) {
+        assert(!cudaMemcpy2D(e->weight(offset), (width + 1) * sizeof(BF), patch.data(), sizeof(BF),
+                             sizeof(BF), rows, cudaMemcpyHostToDevice));
+    };
+    diagonal(fusion, 2 * D, D);
+    diagonal(kv, D, 256);
+    e->top[4] = e->top[5] = e->layer[72].w[1] = norm;
+    e->top[6] = fusion;
+    e->layer[72].w[5] = e->layer[72].w[6] = kv;
+    for (int i = 0; i < 72; ++i)
+        e->layer[i].kind = '-';
+
+    constexpr int n = WINDOW + 2;
+    uint32_t ids[n]{}, pos = WINDOW;
+    ids[pos] = 10;
+    ids[pos + 1] = 13;
+    auto prefill = [&](int slot, int start, bool resume, int end) {
+        int out;
+        assert(!nc_part(e, slot, ids, n, 0, start, resume, nullptr, &out, 0, 0, VOCAB, 1, end,
+                        &pos, reinterpret_cast<const uint16_t *>(patch.data()), 1));
+    };
+    auto boundary = [&](int slot) {
+        auto &seq = e->sessions[slot];
+        auto *row = seq.data + kv_offset(8, seq.capacity) + (WINDOW - 1) * 512;
+        std::array<BF, 512> data;
+        assert(!cudaMemcpy(data.data(), row, sizeof(data), cudaMemcpyDeviceToHost));
+        return data;
+    };
+    prefill(0, 0, false, WINDOW); // patch is the lookahead
+    prefill(0, WINDOW, false, n);
+    auto cold = boundary(0);
+    assert(float(cold[0]) > 0.9f);
+    assert(!nc_clone_prefix(e, 0, 1, WINDOW, n));
+    prefill(1, WINDOW, true, n);
+    auto fork = boundary(1);
+    assert(!std::memcmp(cold.data(), fork.data(), sizeof(cold)));
+    patch.fill(BF(-1.f)); // same markers, different image at the first uncached token
+    prefill(0, WINDOW, true, n);
+    auto changed = boundary(0);
+    for (size_t i = 0; i < cold.size(); ++i)
+        assert(float(changed[i]) == -float(cold[i]));
+    nc_close(e);
+}
+
 int main() {
     size_t plan[SNAPSHOTS]{};
     assert(plan_checkpoints(plan, SNAPSHOTS, 0, 500000, 2));
@@ -184,8 +248,9 @@ int main() {
            sizeof(IndexBuffers));
 #endif
     nc_close(e);
+    check_image_resume();
 #ifdef NANO_PAGED_CONTEXT
     assert(nc_paged_bytes() == 0);
 #endif
-    puts("Prefix copies and exact replay passed");
+    puts("Prefix copies, exact replay and image resume passed");
 }

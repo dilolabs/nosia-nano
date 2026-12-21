@@ -1,5 +1,10 @@
 # Nosia Nano releases
 
+## Unreleased
+
+- Reuse verified prompt checkpoints across image and tool turns. Match image
+  bytes and positions, and resume safely inside multi-frame archives ([#4](https://github.com/dilolabs/nosia-nano/issues/4)).
+
 ## 10.0.0 — Native vision and GB10 prefill
 
 - Send up to four PNG, JPEG or WebP images through Chat Completions,

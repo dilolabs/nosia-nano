@@ -728,7 +728,7 @@ mod tests {
         let ids =
             serde_json::from_value::<Chat>(req.clone())?.encode_with_images(&tok, &mut images)?;
         assert_eq!(images.len(), 2);
-        let (a, b) = (images[0].start, images[1].start);
+        let (a, b) = (images[0].key.start, images[1].key.start);
         assert_eq!(&ids[a..a + 3], &[10, 10, 13]);
         assert_eq!(&ids[b..], &[10, 10, 13, 4]);
         let mut after = vec![];

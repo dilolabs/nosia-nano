@@ -126,20 +126,20 @@ pub struct Projected {
 }
 
 impl Projected {
-    fn layout(images: &[Image], ids: &[u32]) -> Result<Self> {
+    pub(crate) fn layout(images: &[Image], ids: &[u32]) -> Result<Self> {
         let mut positions = vec![];
         let mut cursor = 0;
         for im in images {
             ensure!(
-                im.start >= cursor
-                    && im.start < ids.len()
+                im.key.start >= cursor
+                    && im.key.start < ids.len()
                     && [im.width, im.height]
                         .iter()
                         .all(|&x| (GRID..=1540).contains(&x) && x.is_multiple_of(GRID))
                     && im.pixels.len() == im.width * im.height * 3,
                 "invalid image geometry"
             );
-            cursor = im.start;
+            cursor = im.key.start;
             for y in 0..im.height / GRID {
                 let end = cursor + im.width / GRID;
                 ensure!(

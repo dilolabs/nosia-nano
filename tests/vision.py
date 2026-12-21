@@ -6,6 +6,7 @@ import io
 import json
 import re
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from urllib.error import HTTPError
 
@@ -61,11 +62,16 @@ def colors(text):
     return re.findall(r"\b(?:red|green|blue|yellow)\b", text.lower())
 
 
-def answer(body):
+def cached(data):
+    return data["usage"]["prompt_tokens_details"]["cached_tokens"]
+
+
+def answer(body, expected_cached=None):
     start = time.monotonic()
     data = request(CHAT, **body)
     elapsed = time.monotonic() - start
-    assert data["usage"]["prompt_tokens_details"]["cached_tokens"] == 0
+    if expected_cached is not None:
+        assert cached(data) == expected_cached, data["usage"]
     tokens = request(
         "/tokenize",
         messages=body["messages"],
@@ -82,6 +88,67 @@ def check_single(item):
     text, tokens, elapsed = answer(chat(url))
     assert colors(text) == [expected], (expected, text)
     return {"color": expected, "positions": len(tokens), "seconds": round(elapsed, 3)}
+
+
+def archive_frame(page):
+    img = Image.new("RGB", (784, 784), "white")
+    draw = ImageDraw.Draw(img)
+    font = ImageFont.load_default(size=16)
+    for row in range(35):
+        text = f"Page {page} line {row}: assistant read file {row}. Tool returned OK."
+        draw.text((8, 22 * row), text, fill="black", font=font)
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+
+
+def tool_loop(red):
+    # Like omp snapcompact: rebuild text, ordered archive frames and retained
+    # history on both requests. Keep the tool definitions in the prefix.
+    body = chat(
+        archive_frame(1),
+        archive_frame(2),
+        red,
+        question="Call record once with the dominant color of the final image. "
+        "Then reply with the confirmation code returned by the tool.",
+    )
+    parts = body["messages"][0]["content"]
+    parts.insert(0, {"type": "text", "text": "Archived conversation follows."})
+    parts.insert(
+        3,
+        {
+            "type": "text",
+            "text": "End of archive. Retained log:\n"
+            + "".join(f"Read file {i}: OK.\n" for i in range(100))
+            + "Current screenshot:",
+        },
+    )
+    tool = {
+        "type": "function",
+        "function": {"name": "record", "parameters": SCHEMA, "strict": True},
+    }
+    body.update(tools=[tool], parallel_tool_calls=False, cache_salt=uuid.uuid4().hex)
+    first = request(CHAT, **body, tool_choice="required")
+    assert cached(first) == 0 and 2048 < first["usage"]["prompt_tokens"] < 4096
+    reply = first["choices"][0]
+    assert reply["finish_reason"] == "tool_calls"
+    call = reply["message"]["tool_calls"][0]
+    assert call["function"]["name"] == "record"
+    assert json.loads(call["function"]["arguments"]) == {"color": "red"}
+    body["messages"].extend(
+        [
+            reply["message"],
+            {
+                "role": "tool",
+                "tool_call_id": call["id"],
+                "content": "Confirmation: 4827",
+            },
+        ]
+    )
+    followup = request(CHAT, **body)
+    assert cached(followup) == 2048, followup["usage"]
+    answer = followup["choices"][0]
+    assert answer["finish_reason"] == "stop" and "4827" in answer["message"]["content"]
 
 
 def invalid(red):
@@ -122,30 +189,40 @@ def live():
         print(json.dumps(check_single(item)), flush=True)
     with ThreadPoolExecutor(max_workers=4) as pool:
         print("concurrent", list(pool.map(check_single, tests)), flush=True)
+    salt = uuid.uuid4().hex
+    body = dict(chat(red), cache_salt=salt)
+    _, ids, _ = answer(body, 0)
+    text, _, _ = answer(body, len(ids))
+    assert colors(text) == ["red"]
+    text, other, _ = answer(dict(chat(blue), cache_salt=salt), 0)
+    assert ids == other and colors(text) == ["blue"]
+    print("exact replay and same-size image isolation OK", flush=True)
+    ordered = "Give the color of image one and then of image two, in order. Only two English color words."
     previous = None
     for urls, expected in [
         ([red, blue], ["red", "blue"]),
         ([blue, red], ["blue", "red"]),
     ]:
-        text, ids, _ = answer(
-            chat(
-                *urls,
-                question="Give the color of image one and then of image two, in order. Only two English color words.",
-            )
-        )
+        body = chat(*urls, question=ordered)
+        text, ids, _ = answer(dict(body, cache_salt=salt), 0)
         assert colors(text) == expected, (expected, text)
         assert ids.count(13) == 2
         assert previous is None or ids == previous
         previous = ids
     print("ordered attachments and identical marker sequences OK", flush=True)
-    text, ids, elapsed = answer(chat(fixture("yellow", size=1540)))
+    yellow = fixture("yellow", size=1540)
+    text, ids, elapsed = answer(dict(chat(yellow), cache_salt=salt), 0)
     assert colors(text) == ["yellow"] and ids.count(10) == 3025
     assert (
         ids.count(12) == 54
         and ids.count(13) == 1
         and ids.index(10) < 2048 < ids.index(13)
     )
-    print(f"maximum grid / 2048 boundary OK in {elapsed:.3f}s", flush=True)
+    # Resume inside the first frame and supply a new one in the suffix.
+    body = chat(yellow, blue, question=ordered)
+    text, _, _ = answer(dict(body, cache_salt=salt), 2048)
+    assert colors(text) == ["yellow", "blue"]
+    print(f"maximum grid / resume inside image OK (cold {elapsed:.3f}s)", flush=True)
     body = chat(
         blue, question="Return the dominant color of the image as JSON with key color."
     )
@@ -157,18 +234,8 @@ def live():
     assert chunks[-1]["choices"][0]["finish_reason"] == "stop"
     text = "".join(e["choices"][0]["delta"].get("content", "") for e in chunks)
     assert json.loads(text) == {"color": "blue"}
-    body = chat(red, question="Call record with the dominant color of this image.")
-    tool = {
-        "type": "function",
-        "function": {"name": "record", "parameters": SCHEMA, "strict": True},
-    }
-    reply = request(CHAT, **body, tools=[tool], tool_choice="required")["choices"][0]
-    assert reply["finish_reason"] == "tool_calls"
-    call = reply["message"]["tool_calls"][0]["function"]
-    assert call["name"] == "record" and json.loads(call["arguments"]) == {
-        "color": "red"
-    }
-    print("Chat SSE + JSON and tool arguments OK", flush=True)
+    tool_loop(red)
+    print("Chat SSE + JSON and cached multi-frame tool loop OK", flush=True)
     parts = [
         {"type": "input_image", "image_url": blue, "detail": "auto"},
         {"type": "input_text", "text": QUESTION},
@@ -176,17 +243,25 @@ def live():
     resp = {
         "model": MODEL,
         "input": [{"role": "user", "content": parts}],
+        "cache_salt": uuid.uuid4().hex,
         "max_output_tokens": 512,
         "temperature": 0,
         "reasoning": {"effort": "low"},
     }
     data = request("/responses", **resp)
     assert data["status"] == "completed"
+    assert data["usage"]["input_tokens_details"]["cached_tokens"] == 0
     message = next(x for x in data["output"] if x["type"] == "message")
     assert colors(message["content"][0]["text"]) == ["blue"]
+    replay = request("/responses", **resp)
+    assert (
+        replay["usage"]["input_tokens_details"]["cached_tokens"]
+        == data["usage"]["input_tokens"]
+    )
     parts[0]["image_url"] = red
     chunks = events("/responses", **resp)
     assert chunks[-1]["type"] == "response.completed"
+    assert chunks[-1]["response"]["usage"]["input_tokens_details"]["cached_tokens"] == 0
     text = "".join(
         e["delta"] for e in chunks if e["type"] == "response.output_text.delta"
     )
@@ -215,4 +290,5 @@ if __name__ == "__main__":
             url = fixture("white", fmt, 448, label="4827")
             with Image.open(io.BytesIO(base64.b64decode(url.split(",")[1]))) as img:
                 assert img.format == fmt and img.size == (448, 448)
+        assert archive_frame(1) == archive_frame(1) != archive_frame(2)
         print("Vision fixtures OK. Use --live to test an idle server.")

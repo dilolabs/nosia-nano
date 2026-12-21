@@ -326,8 +326,11 @@ attachments are accepted per request, each at most 16 million pixels and
 the longest side to at most 1,540 pixels and rounds each side up to a multiple
 of 28. Each image consumes at most 3,080 prompt tokens including separators.
 `/tokenize` returns positional markers. They carry no pixels: send the original
-attachments on subsequent turns. Image prompts always report zero cached
-tokens. Text-only prompts continue to use the prefix cache.
+attachments on subsequent turns. To reuse a cached prefix, resend the same
+image bytes in the same order and positions. Changing an image invalidates
+checkpoints that include any part of it. Earlier checkpoints remain usable.
+For multi-frame archives such as `omp` snapcompact, each frame counts toward
+the four-image limit, including on cache hits.
 
 The first image loads the checkpoint's 3.11 GiB BF16 vision encoder on the GPU
 thread. Its weights stay resident until shutdown. In addition to the text
@@ -407,16 +410,24 @@ and ends with `response.completed`, `response.incomplete` or `response.failed`.
 
 ### Prefix reuse
 
-The scheduler compares prompt token IDs and `cache_salt` before reusing
-any state. It keeps up to four intermediate recurrent checkpoints in addition
-to the final window and exact prompt. Long prefills distribute these over
-the prompt at prefill boundaries. Reusing an active session copies the
+The scheduler checks the client, `cache_salt`, prompt token IDs and each
+image's position and SHA-256 digest before reusing a prefix. It keeps up to
+four intermediate recurrent checkpoints in addition to the final window and
+exact prompt. Long prefills distribute these checkpoints across the prompt
+at prefill boundaries. Reusing an active session copies the
 verified prefix to another slot so the continuations can diverge.
 The additional snapshot storage is about 125 MiB per allocated slot.
 Inspect `usage.prompt_tokens_details.cached_tokens` to see
 the matched length. A new salt forces a cold request. Prompt scoring also
 requires a fresh prefill. The cache holds model state; generation controls,
 parser state and random draws are specific to each request.
+
+An exact replay can reuse the entire prompt. A continuation, such as a tool
+result, uses the longest matching saved 2,048-token boundary. A shorter
+shared prefix reports zero cached tokens. Images are still decoded on
+receipt. The vision encoder skips fully cached images and reprocesses a
+partly cached image to supply the remaining patches. The prefix cache
+retains neither source files nor decoded pixels.
 
 ### Temperature and seeds
 
@@ -649,7 +660,7 @@ and either scope allows `/version`. Wrong keys return 401; missing scope
 returns 403. Use unique IDs of 1–64 ASCII letters, digits, dots, underscores
 or hyphens. **An ID owns its prefix cache and budget.** Keep it when
 rotating a key, and never recycle it for a different client. Cache reuse
-also requires matching `cache_salt` and token IDs. Leave the optional
+also requires matching `cache_salt`, token IDs and images. Leave the optional
 process-wide grammar cache disabled if schemas contain sensitive literals.
 
 Use Linux `openat2`, no symlinks, and mode 0400 or 0600. The file must

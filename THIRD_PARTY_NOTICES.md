@@ -9,7 +9,9 @@ The following crates are used under the [Apache License 2.0](LICENSE):
 adler2 2.0.1, crc32fast 1.5.6, fdeflate 0.3.7, flate2 1.1.11,
 image 0.25.10, image-webp 0.2.5, miniz_oxide 0.8.9 and 0.9.1, moxcms
 0.8.2, png 0.18.1, pxfm 0.2.2, quick-error 2.0.1, zune-core 0.5.5,
-zune-jpeg 0.5.17.
+zune-jpeg 0.5.17. Image cache keys also use block-buffer 0.12.3, cpufeatures
+0.3.2, crypto-common 0.2.2, digest 0.11.3, hybrid-array 0.4.16, sha2 0.11.3
+and typenum 1.20.1 under the same license.
 
 zlib-rs 0.6.10 (Zlib):
 

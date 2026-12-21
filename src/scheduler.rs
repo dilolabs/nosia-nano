@@ -4,7 +4,9 @@ use crate::{
     chat::EOS,
     engine::{Checkpoints, Decoding, Engine, PrefillMode, SLOTS, Staged, VERIFY},
     generation::{Generation, Selection, SparseDraft},
+    images::{Image, ImageKey},
     metrics::{Metrics, Outcome, Ticket},
+    vision::Projected,
 };
 use anyhow::{Result, anyhow, ensure};
 use std::{
@@ -49,19 +51,24 @@ pub(crate) fn prefill_boundary(start: usize, length: usize, join: bool, wide: bo
 const DECODE_STEPS: usize = 2;
 const OUTPUT_CAPACITY: usize = 64;
 
-// One handle per choice. Dropping the client can release the backing pixels
-// even while the job remains in a full FIFO. The handle still marks the
-// prefix as uncacheable after the engine takes the pixels for projection.
+// One handle per choice. Cancellation and the first prefill both release the
+// pixels. Only the ordered keys are needed for active and idle cache hits.
 #[derive(Clone)]
-pub struct Attachments(Arc<Mutex<Option<Arc<[crate::images::Image]>>>>);
+pub struct Attachments {
+    keys: Arc<[ImageKey]>,
+    pixels: Arc<Mutex<Option<Arc<[Image]>>>>,
+}
 
 impl Attachments {
-    pub fn new(images: Arc<[crate::images::Image]>) -> Self {
-        Self(Arc::new(Mutex::new(Some(images))))
+    pub fn new(images: Arc<[Image]>) -> Self {
+        Self {
+            keys: images.iter().map(|im| im.key).collect(),
+            pixels: Arc::new(Mutex::new(Some(images))),
+        }
     }
 
-    fn take(&self) -> Option<Arc<[crate::images::Image]>> {
-        self.0.lock().unwrap().take()
+    fn take(&self) -> Option<Arc<[Image]>> {
+        self.pixels.lock().unwrap().take()
     }
 }
 
@@ -74,12 +81,17 @@ pub struct Prompt {
 }
 
 impl Prompt {
+    fn image_prefix(&self, end: usize) -> &[ImageKey] {
+        let Some(images) = &self.images else {
+            return &[];
+        };
+        // Even one patch depends on the entire image. A patch at `end` is
+        // the drafter's lookahead, which is rebuilt when resuming.
+        &images.keys[..images.keys.partition_point(|key| key.start < end)]
+    }
+
     fn hit(&self, next: &Request, checkpoints: &Checkpoints) -> usize {
-        // Token IDs encode image geometry, not content. This also covers
-        // active source slots and raw completion IDs equal to image markers.
-        if self.images.is_some()
-            || next.prompt.images.is_some()
-            || next.score
+        if next.score
             || self.client != next.prompt.client
             || self.cache_salt != next.prompt.cache_salt
         {
@@ -91,6 +103,7 @@ impl Prompt {
         for &end in checkpoints {
             if (end % BLOCK != 0 && end != next.prompt.ids.len())
                 || next.prompt.ids.get(matched..end) != Some(&self.ids[matched..end])
+                || self.image_prefix(end) != next.prompt.image_prefix(end)
             {
                 break;
             }
@@ -529,7 +542,7 @@ impl Queue {
 
 struct Active {
     job: Job,
-    visual: Option<crate::vision::Projected>,
+    visual: Option<Projected>,
     source: usize,
     cached: usize,
     start: usize,
@@ -539,6 +552,29 @@ struct Active {
 }
 
 impl Active {
+    fn prefill(
+        &mut self,
+        model: &mut impl Model,
+        slot: usize,
+        end: usize,
+        mode: PrefillMode,
+    ) -> Result<Option<u32>> {
+        if self.start == self.cached
+            && let Some(input) = &self.job.request.prompt.images
+        {
+            let images = input
+                .take()
+                .ok_or_else(|| anyhow!("cancelled image request"))?;
+            // A checkpoint can split a frame. Project it in full; block()
+            // selects only the remaining rows and one-token lookahead.
+            let skip = images.partition_point(|im| im.key.patch_end <= self.start);
+            if skip < images.len() {
+                self.visual = Some(model.project(&images[skip..], &self.job)?);
+            }
+        }
+        model.prefill(slot, self, end, mode)
+    }
+
     fn resume(&self) -> bool {
         self.cached > 0 && self.start == self.cached
     }
@@ -633,6 +669,7 @@ trait Model {
         drafts: &[SparseDraft],
     ) -> Result<Vec<Staged>>;
     fn commit(&mut self, slots: &[usize], counts: &[i32]) -> Result<()>;
+    fn project(&mut self, images: &[Image], job: &Job) -> Result<Projected>;
     fn prefill(
         &mut self,
         slot: usize,
@@ -685,6 +722,11 @@ impl Model for Engine {
         state.select(self, row, original)
     }
 
+    fn project(&mut self, images: &[Image], job: &Job) -> Result<Projected> {
+        self.encoder()
+            .project(images, &job.request.prompt.ids, || job.cancelled())
+    }
+
     fn prefill(
         &mut self,
         slot: usize,
@@ -695,17 +737,6 @@ impl Model for Engine {
         let req = &active.job.request;
         if active.resume() && active.source != slot {
             self.clone_prefix(active.source, slot, active.cached, req.prompt.ids.len())?;
-        }
-        if active.start == 0
-            && let Some(input) = &req.prompt.images
-        {
-            let images = input
-                .take()
-                .ok_or_else(|| anyhow!("cancelled image request"))?;
-            active.visual = Some(
-                self.encoder()
-                    .project(&images, &req.prompt.ids, || active.job.cancelled())?,
-            );
         }
         self.prefill_input(
             slot,
@@ -1060,10 +1091,7 @@ impl Scheduler {
         }
         // The first generated token proves prefill has completed. Do not
         // publish a partial snapshot, even when resuming an existing prompt.
-        if a.job.request.prompt.images.is_none()
-            && a.last.is_some()
-            && !matches!(a.job.ticket.outcome, Outcome::Error)
-        {
+        if a.last.is_some() && !matches!(a.job.ticket.outcome, Outcome::Error) {
             s.cache = Some(a.job.request.prompt);
         }
         self.clock += 1;
@@ -1198,7 +1226,7 @@ impl Scheduler {
             PrefillMode::Standard
         };
         let started = Instant::now();
-        let result = model.prefill(slot, a, end, mode).and_then(|first| {
+        let result = a.prefill(model, slot, end, mode).and_then(|first| {
             a.job.ticket.block(end - a.start, started.elapsed());
             ensure!(
                 first.is_some() == (end == a.job.request.prompt.ids.len()),
@@ -2296,40 +2324,111 @@ mod tests {
     }
 
     #[test]
-    fn image_prefixes_never_match_marker_ids() -> Result<()> {
+    fn image_replay_checks_pixels_client_and_raw_marker_ids() -> Result<()> {
         let (q, rx) = queue_for(4);
         let a = q.for_client(client("a", false));
         let b = q.for_client(client("b", false));
-        let submit = |q: &Queue, visual: bool, limit| {
+        let red = crate::images::colored_fixture(20, 20, [255, 0, 0, 255]);
+        let blue = crate::images::colored_fixture(20, 20, [0, 0, 255, 255]);
+        let submit = |q: &Queue, url: &str, limit| {
             let mut r = request(10, 2, limit);
             let mut ids = vec![];
             let mut images = vec![];
-            crate::images::append(&crate::images::fixture(20, 20), &mut ids, &mut images)?;
+            crate::images::append(url, &mut ids, &mut images)?;
             r.prompt.ids = ids.into();
-            if visual {
-                r.prompt.images = Some(Attachments::new(images.into()));
-            }
-            q.submit(r)
+            let images: Arc<[_]> = images.into();
+            let pixels = Arc::downgrade(&images);
+            r.prompt.images = Some(Attachments::new(images));
+            Ok::<_, anyhow::Error>((q.submit(r)?, pixels))
         };
         let mut s = Scheduler::new(4);
         let mut model = Mock::default();
-        let owner = submit(&a, true, 8)?;
+        let (owner, pixels) = submit(&a, &red, 8)?;
         s.step(&mut model, &rx);
         assert_eq!(owner.rx.try_recv()??.cached_tokens, 0);
-        for (client, visual) in [(&a, true), (&b, true), (&a, false), (&a, true)] {
-            let next = submit(client, visual, 1)?;
+        assert!(pixels.upgrade().is_none());
+        for (client, url, expected) in [(&a, &red, 2), (&b, &red, 0), (&a, &blue, 0), (&a, &red, 2)]
+        {
+            let (next, pixels) = submit(client, url, 1)?;
             s.step(&mut model, &rx);
-            assert_eq!(next.rx.try_recv()??.cached_tokens, 0);
+            assert_eq!(next.rx.try_recv()??.cached_tokens, expected);
+            assert!(pixels.upgrade().is_none());
         }
-        drop(owner);
-        drop((q, a, b));
+        assert_eq!(model.copies, [(0, 1, 2)]);
+        assert_eq!(model.projected, [0, 0, 0]); // owner, other client, different pixels
+        let mut raw = request(10, 2, 1);
+        raw.prompt.ids = [10, 13].into();
+        let markers = a.submit(raw)?;
         s.step(&mut model, &rx);
-        assert!(model.copies.is_empty());
-        assert!(
-            s.slots
-                .iter()
-                .all(|slot| slot.cache.as_ref().is_none_or(|p| p.images.is_none()))
-        );
+        assert_eq!(markers.rx.try_recv()??.cached_tokens, 0);
+        Ok(())
+    }
+
+    fn frames(first: &str, second: &str, pos: usize, len: usize) -> Result<Request> {
+        let mut ids = vec![1];
+        let mut images = vec![];
+        crate::images::append(first, &mut ids, &mut images)?;
+        ids.resize(pos, 77);
+        crate::images::append(second, &mut ids, &mut images)?;
+        ids.resize(len, 77);
+        let mut req = request(1, 0, 1);
+        req.prompt.ids = ids.into();
+        req.prompt.images = Some(Attachments::new(images.into()));
+        Ok(req)
+    }
+
+    #[test]
+    fn image_checkpoints_cover_only_matching_frames_before_the_boundary() -> Result<()> {
+        let red = crate::images::colored_fixture(56, 28, [255, 0, 0, 255]);
+        let blue = crate::images::colored_fixture(56, 28, [0, 0, 255, 255]);
+        let saved = [0, 0, 0, BLOCK, 2 * BLOCK, 2 * BLOCK + 1];
+        for pos in [BLOCK - 1, BLOCK, BLOCK + 1] {
+            let base = frames(&red, &blue, pos, 2 * BLOCK + 1)?.prompt;
+            let mut next = frames(&red, &blue, pos, 2 * BLOCK + 1)?;
+            assert_eq!(base.hit(&next, &saved), 2 * BLOCK + 1);
+            next.prompt.cache_salt = Some("private".into());
+            assert_eq!(base.hit(&next, &saved), 0);
+            let swapped = frames(&blue, &red, pos, 2 * BLOCK + 1)?;
+            assert_eq!(base.ids, swapped.prompt.ids);
+            assert_eq!(base.hit(&swapped, &saved), 0);
+            let edited = frames(&red, &red, pos, 2 * BLOCK + 1)?;
+            assert_eq!(
+                base.hit(&edited, &saved),
+                if pos < BLOCK { 0 } else { BLOCK }
+            );
+            let raw = prompt(base.ids.to_vec(), None);
+            next.prompt.cache_salt = None;
+            assert_eq!(raw.hit(&next, &saved), 0);
+            next.score = true;
+            assert_eq!(base.hit(&next, &saved), 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn image_continuation_projects_only_frames_with_remaining_patches() -> Result<()> {
+        let frame = crate::images::fixture(56, 28); // two patches, then separator
+        for pos in [BLOCK - 3, BLOCK - 2, BLOCK - 1, BLOCK] {
+            let (q, rx) = queue_for(1);
+            let mut s = Scheduler::new(1);
+            let mut model = Mock::default();
+            let first = q.submit(frames(&frame, &frame, pos, BLOCK + 10)?)?;
+            for _ in 0..2 {
+                s.step(&mut model, &rx);
+            }
+            assert_eq!(first.rx.try_recv()??.cached_tokens, 0);
+            assert_eq!(model.projected, [1, pos]);
+            model.projected.clear();
+            let next = q.submit(frames(&frame, &frame, pos, BLOCK + 20)?)?;
+            s.step(&mut model, &rx);
+            assert_eq!(next.rx.try_recv()??.cached_tokens, BLOCK);
+            assert_eq!(model.prefills.last(), Some(&(0, BLOCK, true, 0)));
+            if pos + 2 <= BLOCK {
+                assert!(model.projected.is_empty());
+            } else {
+                assert_eq!(model.projected, [pos]);
+            }
+        }
         Ok(())
     }
 
@@ -2551,11 +2650,9 @@ mod tests {
             match kind {
                 "image" => {
                     let mut images = vec![];
-                    crate::images::append(
-                        &crate::images::fixture(20, 20),
-                        &mut vec![],
-                        &mut images,
-                    )?;
+                    let mut ids = vec![32; 3];
+                    crate::images::append(&crate::images::fixture(20, 20), &mut ids, &mut images)?;
+                    req.prompt.ids = ids.into();
                     req.prompt.images = Some(Attachments::new(images.into()));
                 }
                 "score" => req.score = true,
@@ -2702,6 +2799,7 @@ mod tests {
         staged: Vec<Staged>,
         committed: Vec<i32>,
         prefills: Vec<(usize, usize, bool, usize)>,
+        projected: Vec<usize>,
         cold_pairs: Vec<(usize, usize)>,
         saved: [Checkpoints; SLOTS],
         copies: Vec<(usize, usize, usize)>,
@@ -2746,6 +2844,11 @@ mod tests {
                 return Ok((original, None));
             }
             Ok((original + 1 + row as u32, None))
+        }
+
+        fn project(&mut self, images: &[Image], job: &Job) -> Result<Projected> {
+            self.projected.extend(images.iter().map(|im| im.key.start));
+            Projected::layout(images, &job.request.prompt.ids)
         }
 
         fn prefill(
@@ -3877,7 +3980,9 @@ mod tests {
             let mut first = request(42, 4 * BLOCK, 1);
             if visual {
                 let mut images = vec![];
-                crate::images::append(&crate::images::fixture(20, 20), &mut vec![], &mut images)?;
+                let mut ids = vec![42; 4 * BLOCK - 2];
+                crate::images::append(&crate::images::fixture(20, 20), &mut ids, &mut images)?;
+                first.prompt.ids = ids.into();
                 first.prompt.images = Some(Attachments::new(images.into()));
             }
             let _output = q.submit(first)?;

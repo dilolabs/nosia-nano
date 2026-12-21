@@ -1895,7 +1895,7 @@ __global__ void copy_prefix_rows(uint4 *dst, const uint4 *src, size_t length, si
 }
 #endif
 
-// Called only after the scheduler has checked the salt and prompt IDs. Never
+// Called only after the scheduler has checked cache scope, IDs and images. Never
 // copy mutable decode state or the MTP pair that depends on the next token.
 extern "C" const char *nc_clone_prefix(Engine *e, size_t from, size_t to, size_t length, size_t n,
                                        float *ms = nullptr) {
@@ -2168,7 +2168,7 @@ extern "C" const char *nc_part(Engine *e, size_t slot, const uint32_t *ids, size
     std::unique_ptr<BF, decltype(&cudaFree)> storage(nullptr, cudaFree);
     const BF **images = nullptr;
     if (patches) {
-        if (!positions || !visual || resume || scores || stop == offset ||
+        if (!positions || !visual || scores || stop == offset ||
             stop - offset > PAIR_ROWS || patches > stop - offset + !final)
             return "invalid image block";
         const BF *map[PAIR_ROWS + 1] = {};
@@ -2244,10 +2244,11 @@ extern "C" const char *nc_part(Engine *e, size_t slot, const uint32_t *ids, size
     } else {
         auto *block = s->list.prefix + start;
         if (resume) {
-            // The token immediately after the boundary may have changed.
-            // Rebuild its MTP pair from the saved normalized target state.
+            // Rebuild the boundary pair using the new suffix's first embedding.
+            // Unlike prefill_rows, this pairs s->last with row 0, not row 1.
             e->position = start - 1;
-            auto status = e->draft_cache<1>(&e->prompt->rows, block, s->last, 1, nullptr);
+            auto status = e->draft_cache<1>(&e->prompt->rows, block, s->last, 1, nullptr, false,
+                                             nullptr, images);
             if (status != CUBLAS_STATUS_SUCCESS)
                 return cublasGetStatusString(status);
             e->position = start;

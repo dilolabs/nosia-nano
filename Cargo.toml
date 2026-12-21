@@ -22,4 +22,5 @@ libc = "0.2"
 llguidance = { version = "=1.11.0", default-features = false, features = ["lark", "referencing"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
+sha2 = { version = "0.11", default-features = false }
 subtle = "2.6.1"

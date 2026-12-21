@@ -5,6 +5,7 @@ use image::{
     DynamicImage, ImageDecoder, ImageFormat, Limits,
     codecs::{jpeg::JpegDecoder, png::PngDecoder, webp::WebPDecoder},
 };
+use sha2::{Digest, Sha256};
 use std::{
     io::Cursor,
     sync::{
@@ -21,8 +22,15 @@ static RESIDENT: AtomicUsize = AtomicUsize::new(0);
 // Serialize decompression on HTTP workers. The GPU thread never takes this lock.
 static DECODER: Mutex<()> = Mutex::new(());
 
-pub struct Image {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ImageKey {
     pub start: usize,
+    pub patch_end: usize,
+    digest: [u8; 32],
+}
+
+pub struct Image {
+    pub key: ImageKey,
     pub width: usize,
     pub height: usize,
     pub pixels: Vec<f32>,
@@ -210,25 +218,35 @@ pub fn append(url: &str, ids: &mut Vec<u32>, images: &mut Vec<Image>) -> Result<
     );
     let pixels = normalize(decoded, width, height);
     RESIDENT.fetch_add(charge, Ordering::Relaxed);
+    let start = ids.len();
+    for y in 0..height / GRID {
+        ids.extend(std::iter::repeat_n(10, width / GRID));
+        ids.push(if y + 1 == height / GRID { 13 } else { 12 });
+    }
     images.push(Image {
-        start: ids.len(),
+        key: ImageKey {
+            start,
+            patch_end: ids.len() - 1, // final separator uses a text embedding
+            digest: Sha256::digest(&bytes).into(),
+        },
         width,
         height,
         pixels,
         source_pixels,
     });
-    for y in 0..height / GRID {
-        ids.extend(std::iter::repeat_n(10, width / GRID));
-        ids.push(if y + 1 == height / GRID { 13 } else { 12 });
-    }
     Ok(())
 }
 
 #[cfg(test)]
 pub(crate) fn fixture(w: u32, h: u32) -> String {
+    colored_fixture(w, h, [0; 4])
+}
+
+#[cfg(test)]
+pub(crate) fn colored_fixture(w: u32, h: u32, color: [u8; 4]) -> String {
     use base64::Engine;
     let mut dst = std::io::Cursor::new(Vec::new());
-    image::DynamicImage::new_rgba8(w, h)
+    image::RgbaImage::from_pixel(w, h, image::Rgba(color))
         .write_to(&mut dst, image::ImageFormat::Png)
         .unwrap();
     format!(
@@ -248,7 +266,8 @@ mod tests {
         append(&fixture(29, 57), &mut ids, &mut images).unwrap();
         assert_eq!(ids, [3, 10, 10, 12, 10, 10, 12, 10, 10, 13]);
         let img = &images[0];
-        assert_eq!((img.start, img.width, img.height), (1, 56, 84));
+        assert_eq!((img.key.start, img.key.patch_end), (1, 9));
+        assert_eq!((img.width, img.height), (56, 84));
         assert_eq!(img.pixels.len(), 3 * 56 * 84);
         for (c, x) in img
             .pixels
