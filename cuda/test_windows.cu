@@ -32,13 +32,13 @@ int main() {
     assert(!cublasCreate(&handle));
     assert(!cublasLtCreate(&lt));
     bool exact = true;
-    auto check = [&](int m, int k, bool fp4, bool full = false, int count = CHUNK) {
+    auto check = [&](int m, int k, bool fp4, bool full = false, int count = CHUNK, int split = 0) {
         Nvfp4 packed = fp4 ? pack_fp4<64>(w, weight, m, k) : Nvfp4{};
         auto run = [&](float *out, int n) {
             for (int i = 0; i < count; i += n) {
                 Gemm gemm{handle, p, std::min(n, count - i)};
+                gemm.lt = lt;
                 if (fp4) {
-                    gemm.lt = lt;
                     gemm.low_input = pack_fp4<4>(p->input + i * k, p->low, gemm.n, k);
                     gemm.low_project(packed, out + i * m, m, k, p->result);
                 } else {
@@ -47,7 +47,7 @@ int main() {
                 assert(!gemm.status);
             }
         };
-        run(expected, count == CHUNK ? WINDOW : PAIR_ROWS);
+        run(expected, split ? split : count == CHUNK ? WINDOW : PAIR_ROWS);
         run(actual, count);
         assert(!cudaDeviceSynchronize());
         int diff = 0;
@@ -68,6 +68,13 @@ int main() {
         check(m, D, true);
     for (int k : {1536, 4096, 12288})
         check(D, k, true);
+    // The same rows must project identically at a prompt endpoint, in a
+    // short resumed suffix, and in a single cold pass.
+    for (int m : {4, 24, 72, 128, 256, 512, 768})
+        check(m, D, false, false, 886, 883);
+    check(512, D, false, true, 886, 883);
+    check(D, 2 * D, false, false, 883, 882);
+    check(D, 12288, true, false, WINDOW, 883);
     if (CHUNK > PAIR_ROWS) {
         // The first window has no sparse queries. The last row has no MTP pair.
         check(512, D, false, false, CHUNK - WINDOW);

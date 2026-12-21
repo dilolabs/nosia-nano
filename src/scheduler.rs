@@ -21,10 +21,12 @@ use std::{
 };
 
 const BLOCK: usize = 2048;
-// Mirrors prefill_span in cuda/prefill.cuh. Preserve the final aligned
-// checkpoint even when a short suffix follows a pair of full windows.
+// Mirrors prefill_span in cuda/prefill.cuh. Finish a partial window before
+// pairing full windows so later checkpoints stay on absolute boundaries.
 pub(crate) fn prefill_end(start: usize, length: usize) -> usize {
-    if start > 0 && length - start >= 2 * BLOCK {
+    if !start.is_multiple_of(BLOCK) {
+        start.next_multiple_of(BLOCK).min(length)
+    } else if start > 0 && length - start >= 2 * BLOCK {
         start + 2 * BLOCK
     } else {
         (start + BLOCK).min(length)
@@ -34,7 +36,7 @@ pub(crate) fn prefill_end(start: usize, length: usize) -> usize {
 // the aligned part has an even number of windows. Keep scored prompts on
 // their original GEMM shapes, and leave the final partial window alone.
 pub(crate) fn prefill_boundary(start: usize, length: usize, join: bool, wide: bool) -> usize {
-    let aligned = start != 0 || (length / BLOCK).is_multiple_of(2);
+    let aligned = start.is_multiple_of(BLOCK) && (start != 0 || (length / BLOCK).is_multiple_of(2));
     if !join || !aligned {
         return prefill_end(start, length);
     }
@@ -97,11 +99,11 @@ impl Prompt {
         {
             return 0;
         }
-        // Check each token at most once. A partial final window is usable
-        // only for an exact replay, never for a continuation.
+        // Check each token at most once. Only the completed source prompt
+        // can have a checkpoint inside a window.
         let mut matched = 0;
         for &end in checkpoints {
-            if (end % BLOCK != 0 && end != next.prompt.ids.len())
+            if (end % BLOCK != 0 && end != self.ids.len())
                 || next.prompt.ids.get(matched..end) != Some(&self.ids[matched..end])
                 || self.image_prefix(end) != next.prompt.image_prefix(end)
             {
@@ -1013,19 +1015,18 @@ impl Scheduler {
         let mut best = (usize::MAX, true, usize::MAX);
         for (index, job) in self.pending.iter().enumerate() {
             let choice = self.choose(&job.request)?;
-            // A short prompt being grouped will expose one exact checkpoint.
-            // Rank a duplicate as a hit, but wait for successful prefill before
-            // using it. Otherwise a cold job can take the last free slot.
-            let pending_hit = group.iter().any(|&i| {
+            // Rank continuations of a grouped prompt by the remaining work,
+            // but wait for successful prefill before using its checkpoint.
+            let mut cached = choice.cached;
+            for &i in group {
                 let source = &self.slots[i].active.as_ref().unwrap().job.request.prompt;
-                source.hit(&job.request, &[0, 0, 0, 0, 0, source.ids.len()]) > 0
-            });
-            let cost = if pending_hit {
-                0
-            } else {
-                job.request.prompt.ids.len() - choice.cached
-            };
-            if cost > BLOCK {
+                cached = cached.max(source.hit(&job.request, &[0, 0, 0, 0, 0, source.ids.len()]));
+            }
+            let len = job.request.prompt.ids.len();
+            let cost = len - cached;
+            // Even a two-token suffix can cross a window. Only one partial
+            // prefill can be live, so leave multi-pass jobs to the long queue.
+            if cost > BLOCK || prefill_end(cached, len) != len {
                 continue;
             }
             let running = self
@@ -1039,7 +1040,7 @@ impl Scheduler {
             let priority = (running, !job.interactive, cost);
             if priority < best {
                 best = priority;
-                shortest = (!pending_hit).then_some((index, choice));
+                shortest = (cached == choice.cached).then_some((index, choice));
                 if priority == (0, false, 0) || (cost == 0 && job.request.prompt.client.is_none()) {
                     break;
                 }
@@ -2412,7 +2413,10 @@ mod tests {
             let (q, rx) = queue_for(1);
             let mut s = Scheduler::new(1);
             let mut model = Mock::default();
-            let first = q.submit(frames(&frame, &frame, pos, BLOCK + 10)?)?;
+            let mut original = frames(&frame, &frame, pos, BLOCK + 10)?;
+            // Edit the tail so the last matching bank still splits the image.
+            Arc::make_mut(&mut original.prompt.ids)[BLOCK + 9] = 78;
+            let first = q.submit(original)?;
             for _ in 0..2 {
                 s.step(&mut model, &rx);
             }
@@ -2428,6 +2432,11 @@ mod tests {
             } else {
                 assert_eq!(model.projected, [pos]);
             }
+            model.projected.clear();
+            let appended = q.submit(frames(&frame, &frame, pos, BLOCK + 21)?)?;
+            s.step(&mut model, &rx);
+            assert_eq!(appended.rx.try_recv()??.cached_tokens, BLOCK + 20);
+            assert!(model.projected.is_empty());
         }
         Ok(())
     }
@@ -2639,7 +2648,7 @@ mod tests {
     #[cfg(not(any(feature = "long-context", feature = "paged-context")))]
     fn concurrency_trial_respects_short_boundaries_and_cache_scope() -> Result<()> {
         for kind in [
-            "image", "score", "biased", "sample", "large", "repeat", "salt",
+            "image", "score", "biased", "sample", "large", "repeat", "append", "salt",
         ] {
             let (q, rx) = queue_for(2);
             let mut s = Scheduler::new(2);
@@ -2663,6 +2672,7 @@ mod tests {
                 }
                 "sample" => req.decoding.temperature = 0.7,
                 "large" => req = request(32, BLOCK - 3, 1),
+                "append" => req = request(31, 7, 1),
                 "repeat" | "salt" => {
                     req = request(31, 4, 1);
                     req.prompt.cache_salt = (kind == "salt").then(|| "another".into());
@@ -2678,7 +2688,11 @@ mod tests {
             }
             assert_eq!(
                 b.rx.try_recv()??.cached_tokens,
-                if kind == "repeat" { 4 } else { 0 }
+                if matches!(kind, "repeat" | "append") {
+                    4
+                } else {
+                    0
+                }
             );
             assert_eq!(m.prefills.len(), if kind == "salt" { 0 } else { 2 });
         }
@@ -3711,7 +3725,7 @@ mod tests {
         assert_eq!(old.hit(&next, &saved), 0);
         next.score = false;
         for (len, expected) in [
-            (BLOCK * 3, BLOCK * 2),
+            (BLOCK * 3, old.ids.len()),
             (BLOCK * 2, BLOCK * 2),
             (BLOCK * 2 - 1, 0),
             (BLOCK, 0),
@@ -3728,8 +3742,95 @@ mod tests {
         assert_eq!(old.hit(&next, &saved), 0);
         assert_eq!(
             prompt(vec![7; 15], None).hit(&request(7, 16, 1), &[0, 0, 0, 0, 0, 15]),
+            15
+        );
+        assert_eq!(
+            prompt(vec![7; 16], None).hit(&request(7, 15, 1), &[0, 0, 0, 0, 0, 15]),
             0
         );
+    }
+
+    #[test]
+    fn prompt_end_resume_computes_only_the_suffix() -> Result<()> {
+        for active in [false, true] {
+            let (q, rx) = queue_for(2);
+            let (mut scheduler, mut model) = (Scheduler::new(2), Mock::default());
+            let owner = q.submit(request(7, 883, if active { 8 } else { 1 }))?;
+            scheduler.step(&mut model, &rx);
+            assert_eq!(owner.rx.try_recv()??.cached_tokens, 0);
+            let mut next = request(7, 886, 1);
+            Arc::make_mut(&mut next.prompt.ids)[883..].copy_from_slice(&[8, 9, 10]);
+            let output = q.submit(next)?;
+            scheduler.step(&mut model, &rx);
+            assert_eq!(output.rx.try_recv()??.cached_tokens, 883);
+            let slot = usize::from(active);
+            assert_eq!(model.prefills, [(0, 0, false, 0), (slot, 883, true, 0)]);
+            assert_eq!(
+                model.copies,
+                if active { vec![(0, 1, 883)] } else { vec![] }
+            );
+            assert!(
+                q.metrics
+                    .render()
+                    .contains("nosia_prefill_computed_tokens_total 886\n")
+            );
+            assert_eq!(scheduler.slots[slot].checkpoints, [0, 0, 0, 0, 0, 886]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn prompt_end_resume_crossing_a_window_waits_for_the_running_prefill() -> Result<()> {
+        let (q, rx) = queue_for(2);
+        let (mut scheduler, mut model) = (Scheduler::new(2), Mock::default());
+        let owner = q.submit(request(7, BLOCK - 1, 1))?;
+        scheduler.step(&mut model, &rx);
+        assert!(owner.rx.try_recv()??.finished);
+        let long = q.submit(request(8, 3 * BLOCK, 1))?;
+        scheduler.step(&mut model, &rx);
+        let next = q.submit(request(7, BLOCK + 1, 1))?;
+        scheduler.step(&mut model, &rx);
+        assert!(long.rx.try_recv()??.finished);
+        for _ in 0..2 {
+            scheduler.step(&mut model, &rx);
+        }
+        assert_eq!(next.rx.try_recv()??.cached_tokens, BLOCK - 1);
+        Ok(())
+    }
+
+    #[test]
+    fn prompt_end_resume_realigns_before_paired_windows() -> Result<()> {
+        let (q, rx) = queue_for(1);
+        let (mut scheduler, mut model) = (Scheduler::new(1), Mock::default());
+        scheduler.tuning.gb10_first_pair = true;
+        scheduler.tuning.gb10_fusion = true;
+        for (len, cached, starts) in [
+            (BLOCK - 1, 0, &[0][..]),
+            (BLOCK + 1, BLOCK - 1, &[BLOCK - 1, BLOCK]),
+            (BLOCK + 2, BLOCK + 1, &[BLOCK + 1]),
+            (
+                6 * BLOCK + 1,
+                BLOCK + 2,
+                &[BLOCK + 2, 2 * BLOCK, 4 * BLOCK, 6 * BLOCK],
+            ),
+        ] {
+            model.prefills.clear();
+            let output = q.submit(request(7, len, 1))?;
+            for _ in starts {
+                scheduler.step(&mut model, &rx);
+            }
+            assert_eq!(output.rx.try_recv()??.cached_tokens, cached);
+            assert_eq!(
+                model.prefills.iter().map(|p| p.1).collect::<Vec<_>>(),
+                starts
+            );
+        }
+        assert!(model.cold_pairs.is_empty());
+        assert_eq!(
+            scheduler.slots[0].checkpoints,
+            [0, BLOCK, 2 * BLOCK, 4 * BLOCK, 6 * BLOCK, 6 * BLOCK + 1]
+        );
+        Ok(())
     }
 
     #[test]
@@ -4300,7 +4401,7 @@ mod tests {
         let (mut scheduler, mut model) = (Scheduler::default(), Mock::default());
         for (len, score, cached, calls) in [
             (BLOCK + 2, false, 0, 2),
-            (BLOCK * 3, false, BLOCK, 1),
+            (BLOCK * 3, false, BLOCK + 2, 2),
             (BLOCK * 3, false, BLOCK * 3, 1),
             (BLOCK * 3, true, 0, 2),
         ] {
@@ -4316,15 +4417,16 @@ mod tests {
             assert_eq!(chunk.scores.len(), if score { len } else { 0 });
         }
         assert_eq!(
-            &model.prefills[..4],
+            &model.prefills[..5],
             &[
                 (0, 0, false, 0),
                 (0, BLOCK, false, 0),
-                (0, BLOCK, true, 0),
+                (0, BLOCK + 2, true, 0),
+                (0, BLOCK * 2, false, 0),
                 (0, BLOCK * 3, true, 0)
             ]
         );
-        assert_eq!(model.prefills[4], (1, 0, false, BLOCK * 3));
+        assert_eq!(model.prefills[5], (1, 0, false, BLOCK * 3));
     }
 
     #[test]

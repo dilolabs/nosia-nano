@@ -20,13 +20,17 @@ constexpr bool cold_pass(int n, bool cold_pair) {
 template <class T> using Midpoints = std::array<T *, 3>;
 static_assert(CHUNK / WINDOW <= 1 + Midpoints<float>{}.size());
 constexpr int prefill_span(int start, int left) {
+    // Finish the saved partial window before starting any paired pass.
+    // In particular, never mix a resumed dense suffix with sparse queries.
+    if (start % WINDOW)
+        return std::min(left, WINDOW - start % WINDOW);
     return start && left >= PAIR_ROWS ? PAIR_ROWS : std::min(left, WINDOW);
 }
 
 constexpr bool valid_prefill_end(int start, int n, int end, bool scores, bool wide = true) {
     if (end == start + prefill_span(start, n - start))
         return true;
-    if (scores || end > n || (!start && n / WINDOW % 2 != 0))
+    if (scores || start % WINDOW || end > n || (!start && n / WINDOW % 2 != 0))
         return false;
     return (!start && end == PAIR_ROWS) || (wide && CHUNK > PAIR_ROWS && end - start == CHUNK);
 }
@@ -969,6 +973,66 @@ struct Gemm {
     Nvfp4 low_input;
     bool cold_pair = false;
     const ShortBatch *group = nullptr;
+
+    // A different query count can change cuBLAS's K reduction. For partial
+    // tiles select a workspace-free algorithm at the full tile size, then
+    // execute it on just the requested rows.
+    cublasStatus_t multiply(cublasOperation_t op, int m, int count, int k, float alpha,
+                            const BF *left, int stride, const BF *right, void *out,
+                            cudaDataType_t type, int tile) {
+        float zero = 0;
+        // Full passes already have stable reductions except for the four
+        // DSA weights. Scoring uses a separate, uncached vocabulary GEMM.
+        if (!lt || (count >= tile && m != 4))
+            return cublasGemmEx(handle, op, CUBLAS_OP_N, m, count, k, &alpha, left, CUDA_R_16BF,
+                                stride, right, CUDA_R_16BF, k, &zero, out, type, m,
+                                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+
+        cublasLtMatmulDescOpaque_t desc;
+        cublasLtMatrixLayoutOpaque_t a, b, c;
+        cublasLtMatmulPreferenceOpaque_t pref;
+        auto rc = cublasLtMatmulDescInit(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F);
+        if (!rc)
+            rc = cublasLtMatmulDescSetAttribute(&desc, CUBLASLT_MATMUL_DESC_TRANSA, &op, sizeof(op));
+        if (!rc)
+            rc = cublasLtMatrixLayoutInit(&a, CUDA_R_16BF, op == CUBLAS_OP_T ? k : m,
+                                           op == CUBLAS_OP_T ? m : k, stride);
+        if (!rc)
+            rc = cublasLtMatrixLayoutInit(&b, CUDA_R_16BF, k, tile, k);
+        if (!rc)
+            rc = cublasLtMatrixLayoutInit(&c, type, m, tile, m);
+        if (!rc)
+            rc = cublasLtMatmulPreferenceInit(&pref);
+        // The default assumes 256-byte alignment, but the attention score
+        // and probability buffers are only eight-byte aligned.
+        auto align = [&](cublasLtMatmulPreferenceAttributes_t attr, const void *ptr) {
+            uint32_t bytes = 256;
+            while (uintptr_t(ptr) % bytes)
+                bytes /= 2;
+            if (!rc && bytes < 256)
+                rc = cublasLtMatmulPreferenceSetAttribute(&pref, attr, &bytes, sizeof(bytes));
+        };
+        align(CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_A_BYTES, left);
+        align(CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_B_BYTES, right);
+        align(CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_C_BYTES, out);
+        align(CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_D_BYTES, out);
+        cublasLtMatmulHeuristicResult_t plan;
+        int found = 0;
+        if (!rc)
+            rc = cublasLtMatmulAlgoGetHeuristic(lt, &desc, &a, &b, &c, &c, &pref, 1, &plan, &found);
+        uint64_t cols = count;
+        for (auto *layout : {&b, &c})
+            if (!rc)
+                rc = cublasLtMatrixLayoutSetAttribute(layout, CUBLASLT_MATRIX_LAYOUT_COLS,
+                                                       &cols, sizeof(cols));
+        if (rc)
+            return rc;
+        if (!found)
+            return CUBLAS_STATUS_NOT_SUPPORTED;
+        return cublasLtMatmul(lt, &desc, &alpha, left, &a, right, &b, &zero, out, &c, out, &c,
+                              &plan.algo, nullptr, 0, cudaStreamPerThread);
+    }
+
     void quantize(int k) { low_input = pack_fp4<4>(p->input, p->low, n, k); }
     void low_project(Nvfp4 w, float *out, int rows, int k, BF *dst) {
         if (group) {
@@ -995,23 +1059,32 @@ struct Gemm {
     }
     // Keep only a band of queries live. K and V are already rounded to E4M3;
     // round probabilities to BF16 only after the stable FP32 softmax.
-    template <class T> void attend(const BF *q, const T *kv, BF *mixed) {
+    template <class T> void attend(const BF *q, const T *kv, BF *mixed, int prefix = 0) {
         auto *cache = p->result + CHUNK * 4096;
-        cast_rows<<<n * 2, 256>>>(kv, cache, n * 512);
-        float scale = 0.0625f, one = 1, zero = 0;
-        for (int t = 0; t < n && status == CUBLAS_STATUS_SUCCESS; t += ATTN_TILE) {
-            int width = std::min(n, t + ATTN_TILE), count = (width - t) * 16;
-            status =
-                cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, width, count, 256, &scale, cache,
-                             CUDA_R_16BF, 512, q + t * 4096, CUDA_R_16BF, 256, &zero, p->scores,
-                             CUDA_R_32F, width, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+        const int length = prefix + n;
+        cast_rows<<<length * 2, 256>>>(kv, cache, length * 512);
+        // A shorter final K dimension can change cuBLAS's reduction order
+        // even for earlier queries. Mask and zero-pad the last key tile.
+        int padding = (ATTN_TILE - length % ATTN_TILE) % ATTN_TILE;
+        if (padding && cudaMemsetAsync(cache + length * 512, 0, padding * 512 * sizeof(BF),
+                                       cudaStreamPerThread)) {
+            status = CUBLAS_STATUS_EXECUTION_FAILED;
+            return;
+        }
+        // Queries and output are suffix-local. Preserve the cold pass's
+        // absolute tile ends, key widths and causal mask.
+        for (int t = 0; t < n && status == CUBLAS_STATUS_SUCCESS;) {
+            int first = prefix + t;
+            int rows = std::min(n - t, ATTN_TILE - first % ATTN_TILE);
+            int width = (first / ATTN_TILE + 1) * ATTN_TILE, count = rows * 16;
+            status = multiply(CUBLAS_OP_T, width, count, 256, 0.0625f, cache, 512, q + t * 4096,
+                              p->scores, CUDA_R_32F, ATTN_TILE * 16);
             if (status != CUBLAS_STATUS_SUCCESS)
                 return;
-            causal_softmax<<<count, 256>>>(p->scores, p->probabilities, t, width);
-            status = cublasGemmEx(handle, CUBLAS_OP_N, CUBLAS_OP_N, 256, count, width, &one,
-                                  cache + 256, CUDA_R_16BF, 512, p->probabilities, CUDA_R_16BF,
-                                  width, &zero, mixed + t * 4096, CUDA_R_16BF, 256,
-                                  CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+            causal_softmax<<<count, 256>>>(p->scores, p->probabilities, first, width);
+            status = multiply(CUBLAS_OP_N, 256, count, width, 1, cache + 256, 512,
+                              p->probabilities, mixed + t * 4096, CUDA_R_16BF, ATTN_TILE * 16);
+            t += rows;
         }
     }
     void input(const float *x, int k) {
@@ -1021,7 +1094,6 @@ struct Gemm {
                  const BF *src = nullptr) {
         if (status != CUBLAS_STATUS_SUCCESS)
             return;
-        float alpha = 1, beta = 0;
         // Keep the original cuBLAS reductions for DSA weights, GDP decay
         // and the 128-column index keys (which change at 8192 rows).
         int step = rows <= 24 ? WINDOW : rows == 128 ? PAIR_ROWS : n;
@@ -1032,10 +1104,9 @@ struct Gemm {
                 step = group->lengths[part++];
             void *result = full ? static_cast<void *>(out + i * rows)
                                 : static_cast<void *>((dst ? dst : p->result) + i * rows);
-            status = cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, rows, std::min(n - i, step), k,
-                                  &alpha, w, CUDA_R_16BF, k, (src ? src : p->input) + i * k,
-                                  CUDA_R_16BF, k, &beta, result, full ? CUDA_R_32F : CUDA_R_16BF,
-                                  rows, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+            status = multiply(CUBLAS_OP_T, rows, std::min(n - i, step), k, 1, w, k,
+                              (src ? src : p->input) + i * k, result,
+                              full ? CUDA_R_32F : CUDA_R_16BF, WINDOW);
         }
         if (!full && out && status == CUBLAS_STATUS_SUCCESS)
             cast_rows<<<(rows * n + 255) / 256, 256>>>(p->result, out, n * rows);
@@ -1046,6 +1117,7 @@ inline void ShortBatch::attend(Gemm &g, const BF *q, BF *mixed, int layer) const
     each([&](Lane l, int start, int n) {
         if (g.status == CUBLAS_STATUS_SUCCESS) {
             Gemm part{g.handle, g.p, n};
+            part.lt = g.lt;
             part.attend(q + start * 4096, l.kv + kv_offset(layer, l.capacity), mixed + start * 4096);
             g.status = part.status;
         }

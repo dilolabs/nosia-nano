@@ -78,6 +78,7 @@ void check(cublasHandle_t handle, cublasLtHandle_t lt, Prompt *p, const std::vec
         rows += n;
     }
     Gemm g{handle, p, rows};
+    g.lt = lt;
     g.group = &group;
     auto *w = alloc<BF>(Q * D);
     auto *src = alloc<BF>(rows * D);
@@ -126,6 +127,7 @@ void check(cublasHandle_t handle, cublasLtHandle_t lt, Prompt *p, const std::vec
     for (int i = 0; i < group.count; ++i) {
         int n = lengths[i];
         Gemm part{handle, p, n};
+        part.lt = lt;
         part.project(w, nullptr, Q, D, false, ref + start * Q, src + start * D);
         index_fp8<<<n, 128>>>(indices + start * 128, keys + start * 128, 0, nullptr);
         cache_rows<<<dim3(4, n), 128>>>(r->k + start * 256, r->v + start * 256,
@@ -148,7 +150,6 @@ void check(cublasHandle_t handle, cublasLtHandle_t lt, Prompt *p, const std::vec
     // padded E4M3 scale tiles and its own cuBLASLt algorithm selection.
     auto *data = alloc<uint8_t>(fp4_bytes(Q, D));
     auto matrix = pack_fp4<64>(w, data, Q, D);
-    g.lt = lt;
     g.low_input = pack_fp4<4>(src, p->low, rows, D);
     g.low_project(matrix, nullptr, Q, D, actual);
     assert(g.status == CUBLAS_STATUS_SUCCESS);

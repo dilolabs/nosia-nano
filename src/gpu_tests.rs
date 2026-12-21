@@ -645,15 +645,15 @@ struct PrefillTrace {
     drafts: Vec<(usize, usize)>,
 }
 
-fn prefill_trace(engine: &mut Engine, first: u32) -> Result<PrefillTrace> {
-    let logits = engine.prefill_logits()?;
+fn prefill_trace(engine: &mut Engine, slot: usize, first: u32) -> Result<PrefillTrace> {
+    let logits = engine.slot_logits(slot)?;
     assert_eq!(logits.len(), 262144);
     assert!(logits.iter().all(|v| f32::from_bits(*v).is_finite()));
     let mut ids = vec![first];
     let mut drafts = vec![];
     while ids.len() < 32 {
         let (batch, proposed) =
-            engine.decode_measured(&[0], &[*ids.last().unwrap()], &[32 - ids.len()])?;
+            engine.decode_measured(&[slot], &[*ids.last().unwrap()], &[32 - ids.len()])?;
         drafts.push((proposed, batch[0].len()));
         ids.extend_from_slice(&batch[0]);
     }
@@ -665,6 +665,33 @@ fn prefill_trace(engine: &mut Engine, first: u32) -> Result<PrefillTrace> {
         ids,
         drafts,
     })
+}
+
+#[test]
+#[ignore = "requires exclusive GB10 access; loads the entire model"]
+fn gpu_prompt_end_resume() -> Result<()> {
+    let root = PathBuf::from(std::env::var_os("NANO_TEST_DIR").unwrap());
+    let tok = Tekken::load(&root.join("tekken.json"))?;
+    let mut engine = Engine::load_reserved(&Plan::load(&root)?, 2)?;
+    let prompts = tide_inputs(&tok, [886, 2050, 2053])?;
+    for (prompt, prefix) in prompts.iter().zip([883, 2047, 2051]) {
+        let cold = start(&mut engine, 0, prompt, 0, 32)?;
+        let expected = prefill_trace(&mut engine, 0, cold)?;
+        let first = start(&mut engine, 0, &prompt[..prefix], 0, 32)?;
+        // Advance the live session past its immutable prompt checkpoint.
+        prefill_trace(&mut engine, 0, first)?;
+        engine.clone_prefix(0, 1, prefix, prompt.len())?;
+        for slot in [0, 1] {
+            let first = start(&mut engine, slot, prompt, prefix, 32)?;
+            assert!(
+                prefill_trace(&mut engine, slot, first)? == expected,
+                "logits, tokens or drafts changed at {prefix} in slot {slot}"
+            );
+            assert_eq!(start(&mut engine, slot, prompt, prompt.len(), 32)?, first);
+            assert!(engine.slot_logits(slot)? == expected.logits);
+        }
+    }
+    Ok(())
 }
 
 #[test]
@@ -735,7 +762,7 @@ fn compare_wide_prefill(engine: &mut Engine, prompt: &[u32], widths: &[usize]) -
         }
         let elapsed = begin.elapsed().as_secs_f64();
         assert_eq!(engine.checkpoints(0)?, expected);
-        let actual = prefill_trace(engine, first.unwrap())?;
+        let actual = prefill_trace(engine, 0, first.unwrap())?;
         eprintln!(
             "wide {}",
             serde_json::json!({"length":prompt.len(),"width":width,"blocks":blocks,"run":run,"seconds":elapsed,"ids":actual.ids,"drafts":actual.drafts})
@@ -763,13 +790,13 @@ fn compare_wide_prefill(engine: &mut Engine, prompt: &[u32], widths: &[usize]) -
                 let first = start(engine, 1, input, hit, 32)?;
                 engine.clone_prefix(1, 0, input.len(), input.len())?;
                 assert_eq!(start(engine, 0, input, input.len(), 32)?, first);
-                let resumed = prefill_trace(engine, first)?;
+                let resumed = prefill_trace(engine, 0, first)?;
                 if input == prompt {
                     assert!(resumed == actual, "replayed prefix at {hit}");
                 } else {
                     let cold = start(engine, 0, input, 0, 32)?;
                     assert!(
-                        resumed == prefill_trace(engine, cold)?,
+                        resumed == prefill_trace(engine, 0, cold)?,
                         "edited suffix at {hit}"
                     );
                 }

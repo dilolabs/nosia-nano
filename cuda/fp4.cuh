@@ -96,7 +96,9 @@ inline cublasStatus_t fp4_gemm(cublasLtHandle_t handle, void *workspace, Nvfp4 w
         status = cublasLtMatrixLayoutInit(&c, CUDA_R_16BF, m, n, m);
     if (status != CUBLAS_STATUS_SUCCESS)
         return status;
+    // Exclude split-K on partial windows: it can round the same FFN rows
+    // differently in the saved prefix, the suffix and the cold pass.
     float alpha = 1.f / (64 * 4), beta = 0;
     return cublasLtMatmul(handle, &desc, &alpha, w.values, &a, x.values, &b, &beta, out, &c, out,
-                          &c, nullptr, workspace, LT_WORKSPACE, cudaStreamPerThread);
+                          &c, nullptr, workspace, n < WINDOW ? 0 : LT_WORKSPACE, cudaStreamPerThread);
 }

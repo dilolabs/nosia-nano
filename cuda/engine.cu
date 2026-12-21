@@ -94,7 +94,7 @@ struct Snapshot {
     float state[GDP_BANK], history[TAP_BANK], last[D];
     float logits[VOCAB];
 };
-// Bank zero is for an unaligned exact prompt. The other banks hold up to
+// Bank zero holds the unaligned prompt endpoint. The other banks hold up to
 // four intermediate checkpoints and the last complete window.
 constexpr int SNAPSHOTS = 6;
 static_assert(sizeof(Snapshot) <= (32ULL << 20));
@@ -126,6 +126,9 @@ struct Session {
             if (lengths[i] == length && length)
                 return i;
         return -1;
+    }
+    bool has_checkpoint(size_t length) const {
+        return bank(length) >= 0 && (length % WINDOW == 0 || length == size_t(exact));
     }
     BF *keys() const { return data + kv_offset(9, capacity); }
     Lane lane() const {
@@ -574,7 +577,7 @@ struct Engine {
                 return; // Each segment is inside its own dense first window.
             }
             index_fp8<<<n, 128>>>(dsa->projected, bank, position, index);
-            if (!query || (!position && n <= WINDOW))
+            if (!query || position + n <= WINDOW)
                 return;
             // The first window remains dense. Compute queries and the causal
             // selection only for the subsequent rows, with their real offset.
@@ -636,6 +639,7 @@ struct Engine {
                                const BF *const *images = nullptr) {
         auto *w = layer[72].w;
         Gemm gemm{handle, prompt, n};
+        gemm.lt = lt;
         if (images)
             join_draft<true><<<2 * n, 256>>>(weight(top[0]), ids, hidden, weight(top[4]),
                                              weight(top[5]), r->ff, images);
@@ -1133,14 +1137,14 @@ struct Engine {
                     Nvfp4 attention_input{};
                     if (shorts)
                         shorts->attend(gemm, prompt->result, prompt->input, l.slot);
-                    else if (position)
+                    else if (position >= WINDOW)
                         attention_input = fast_attend(gemm, kv, dsa->selected, gb10_kernels,
                                                       pipeline, position, 0, output);
                     else if (n > WINDOW)
                         attention_input = first_pair_attention(gemm, kv, dsa->selected, gb10_kernels,
                                                                pipeline, output);
                     else
-                        gemm.attend(prompt->result, kv, prompt->input);
+                        gemm.attend(prompt->result, kv, prompt->input, position);
                     width = 4096;
                     if (attention_input.values)
                         gemm.low_input = attention_input;
@@ -1832,7 +1836,7 @@ static int replacement_bank(const size_t *lengths, size_t end) {
 static bool plan_checkpoints(size_t *lengths, size_t count, size_t start, size_t n, int banks,
                              bool tail = false) {
     if (count != SNAPSHOTS || !n || start > n || n > INT32_MAX ||
-        (start != n && start % WINDOW))
+        (start % WINDOW && lengths[0] != start))
         return false;
     for (int i = 0; i < SNAPSHOTS; ++i)
         if (lengths[i] > start)
@@ -1899,12 +1903,12 @@ __global__ void copy_prefix_rows(uint4 *dst, const uint4 *src, size_t length, si
 // copy mutable decode state or the MTP pair that depends on the next token.
 extern "C" const char *nc_clone_prefix(Engine *e, size_t from, size_t to, size_t length, size_t n,
                                        float *ms = nullptr) {
-    if (from >= e->session_limit || to >= e->session_limit || from == to || !length || length > n || n >= CONTEXT ||
-        (length != n && length % WINDOW))
+    if (from >= e->session_limit || to >= e->session_limit || from == to || !length ||
+        length > n || n >= CONTEXT)
         return "invalid prefix copy";
     auto &src = e->sessions[from];
     auto &dst = e->sessions[to];
-    if (!src.ready || src.bank(length) < 0 || length > size_t(src.exact) || src.banks != dst.banks)
+    if (!src.ready || !src.has_checkpoint(length) || length > size_t(src.exact) || src.banks != dst.banks)
         return "unavailable source checkpoint";
 #ifdef NANO_PAGED_CONTEXT
     if (!src.pages.covers(int(length)))
@@ -2152,7 +2156,7 @@ extern "C" const char *nc_part(Engine *e, size_t slot, const uint32_t *ids, size
                                 const uint16_t *visual = nullptr, size_t patches = 0,
                                 bool cold_pair = false) {
     if (slot >= e->session_limit || !n || n >= CONTEXT || minimum > CONTEXT - n || offset > n ||
-        (offset != n && offset % WINDOW) || (resume && (!offset || scores)))
+        (!resume && offset % WINDOW) || (resume && (!offset || scores)))
         return "invalid prefix segment";
     auto &seq = e->sessions[slot];
     const bool wide = e->gb10_fusion && !resume && (!offset || !seq.resumed);
@@ -2194,7 +2198,7 @@ extern "C" const char *nc_part(Engine *e, size_t slot, const uint32_t *ids, size
             return err;
     }
     if (resume) {
-        if ((!seq.ready && seq.cloned != start) || seq.bank(offset) < 0 ||
+        if ((!seq.ready && seq.cloned != start) || !seq.has_checkpoint(offset) ||
             std::memcmp(seq.ids.get(), ids, offset * sizeof(*ids)))
             return "unavailable prefix checkpoint";
     } else if (start && (seq.ready || seq.pos != start || start == end ||

@@ -3,6 +3,7 @@
 //      --default-stream=per-thread cuda/test_cache.cu -lcublas -lcublasLt -o target/cache-test
 #include "engine.cu"
 #include <cassert>
+#include <vector>
 
 static void check_byte(const void *p, unsigned char expected) {
     unsigned char b;
@@ -10,9 +11,96 @@ static void check_byte(const void *p, unsigned char expected) {
     assert(b == expected);
 }
 
-// Make the draft K/V depend only on the next embedding. Dense target layers
-// share a zero matrix; MTP fusion and K/V projections read identity columns.
-static void check_image_resume() {
+// Compare the entire checkpoint and all populated target and draft rows.
+static void check_prompt_end(Engine *e, int prefix, int n, bool fork) {
+    std::vector<uint32_t> ids(n);
+    for (int i = 0; i < n; ++i)
+        ids[i] = 40000 + i % 7;
+    auto run = [&](int slot, int start, int length) {
+        int out = -1;
+        for (int at = start; at < length;) {
+            int end = at + prefill_span(at, length - at);
+            auto *error = nc_part(e, slot, ids.data(), length, 0, at, at && at == start, nullptr,
+                                  &out, 0, 0, VOCAB, 1, end);
+            if (error)
+                fprintf(stderr, "%d..%d: %s\n", at, end, error);
+            assert(!error);
+            at = end;
+        }
+        assert(out >= 0);
+        return out;
+    };
+    int slot = fork ? 1 : 0;
+    run(0, 0, prefix);
+    auto &source = e->sessions[0];
+    int out;
+    assert(nc_part(e, 0, ids.data(), n, 0, prefix, false, nullptr, &out, 0, 0, VOCAB, 1, n));
+    assert(nc_clone_prefix(e, 0, 1, prefix - 1, n));
+    int end = prefix + prefill_span(prefix, n - prefix);
+    ids[0]++;
+    assert(nc_part(e, 0, ids.data(), n, 0, prefix, true, nullptr, &out, 0, 0, VOCAB, 1, end));
+    ids[0]--;
+    if (end != n)
+        assert(nc_part(e, 0, ids.data(), n, 0, prefix, true, nullptr, &out, 0, 0, VOCAB, 1, n));
+    // As after decoding, the live workspace and the final MTP pair are stale.
+    assert(!cudaMemset(source.ws, 0xff, sizeof(Workspace)));
+    assert(!cudaMemset(source.data + kv_offset(8, source.capacity, prefix - 1), 0xff,
+                       512 * sizeof(BF)));
+    assert(!cudaMemset(source.keys() + (8 * source.capacity + prefix - 1) * 128, 0xff,
+                       128 * sizeof(BF)));
+    assert(!cudaMemset(e->dsa->selected, 0xff, sizeof(e->dsa->selected)));
+    if (fork)
+        assert(!nc_clone_prefix(e, 0, 1, prefix, n));
+    int resumed = run(slot, prefix, n);
+    // The test prompts have at most one sparse window. Its selection rows
+    // are scratch, indexed from the first new sparse query in each pass.
+    int skip = std::max(0, prefix - WINDOW);
+    std::vector<int> selected(std::max(0, n - WINDOW - skip) * WINDOW);
+    if (!selected.empty()) {
+        assert(!cudaMemcpy(selected.data(), e->dsa->selected, selected.size() * sizeof(int),
+                           cudaMemcpyDeviceToHost));
+        assert(selected.front() >= 0);
+    }
+    int cold = run(1 - slot, 0, n);
+    assert(resumed == cold);
+    if (!selected.empty()) {
+        std::vector<int> expected(selected.size());
+        assert(!cudaMemcpy(expected.data(), e->dsa->selected + skip * WINDOW,
+                           expected.size() * sizeof(int), cudaMemcpyDeviceToHost));
+        assert(selected == expected);
+    }
+    bool same = true;
+    auto compare = [&](const char *name, const void *a, const void *b, size_t bytes) {
+        std::vector<unsigned char> x(bytes), y(bytes);
+        assert(!cudaMemcpy(x.data(), a, bytes, cudaMemcpyDeviceToHost));
+        assert(!cudaMemcpy(y.data(), b, bytes, cudaMemcpyDeviceToHost));
+        auto diff = std::mismatch(x.begin(), x.end(), y.begin());
+        if (diff.first != x.end()) {
+            fprintf(stderr, "%d -> %d fork=%d: %s differs at byte %zu (%x vs %x)\n", prefix, n,
+                    fork, name, size_t(diff.first - x.begin()), *diff.first, *diff.second);
+            same = false;
+        }
+    };
+    auto &a = e->sessions[slot], &b = e->sessions[1 - slot];
+    assert(a.ready && a.exact == n && a.bank(prefix) < 0);
+    auto &x = a.saved[a.bank(n)], &y = b.saved[b.bank(n)];
+    compare("recurrent", x.state, y.state, sizeof(x.state));
+    compare("history", x.history, y.history, sizeof(x.history));
+    compare("last", x.last, y.last, sizeof(x.last));
+    compare("logits", x.logits, y.logits, sizeof(x.logits));
+    for (int layer : {0, 8}) {
+        int rows = n - (layer == 8);
+        compare(layer ? "draft KV" : "target KV",
+                a.data + kv_offset(layer, a.capacity), b.data + kv_offset(layer, b.capacity),
+                rows * 512 * sizeof(BF));
+        compare(layer ? "draft DSA" : "target DSA",
+                a.keys() + layer * a.capacity * 128, b.keys() + layer * b.capacity * 128,
+                rows * 128 * sizeof(BF));
+    }
+    assert(same);
+}
+
+static void check_resume() {
     auto *e = new Engine{};
 #ifdef NANO_PAGED_CONTEXT
     for (int i = 0; i < 2; ++i)
@@ -26,6 +114,7 @@ static void check_image_resume() {
     assert(!cudaMalloc(&e->prompt, sizeof(Prompt)));
     assert(!cudaMalloc(&e->dsa, sizeof(IndexBuffers)));
     assert(!cublasCreate(&e->handle));
+    assert(!cublasLtCreate(&e->lt));
     assert(!cublasSetStream(e->handle, cudaStreamPerThread));
     std::array<BF, D> patch;
     patch.fill(BF(1.f));
@@ -42,6 +131,8 @@ static void check_image_resume() {
     for (int i = 0; i < 72; ++i)
         e->layer[i].kind = '-';
 
+    // Make the draft K/V depend only on the next embedding. Dense target layers
+    // share a zero matrix; MTP fusion and K/V projections read identity columns.
     constexpr int n = WINDOW + 2;
     uint32_t ids[n]{}, pos = WINDOW;
     ids[pos] = 10;
@@ -71,6 +162,64 @@ static void check_image_resume() {
     auto changed = boundary(0);
     for (size_t i = 0; i < cold.size(); ++i)
         assert(float(changed[i]) == -float(cold[i]));
+
+    // Give one mixer and one attention layer nonzero weights. Use different
+    // embeddings across the cut so missing taps or a suffix-only mask show up.
+    assert(!cudaMalloc(&e->scratch, SCRATCH_BYTES));
+    patch.fill(BF(1.f));
+    diagonal(kv, D, D);
+    diagonal(fusion + D * sizeof(BF), 2 * D, D);
+    constexpr size_t mix = kv + K * D * sizeof(BF), attn = mix + D * 1536 * sizeof(BF);
+    diagonal(mix, 1536, 1536);
+    diagonal(attn, 4096, D);
+    constexpr size_t taps = attn + D * 4096 * sizeof(BF);
+    for (int i = 0; i < 4 * K; i += D)
+        assert(!cudaMemcpy(e->weight(taps) + i, patch.data(), sizeof(patch), cudaMemcpyHostToDevice));
+    e->top[2] = norm;
+    auto &m = e->layer[0], &a = e->layer[1];
+    m.kind = 'M';
+    m.w[1] = m.w[16] = norm;
+    m.w[4] = m.w[5] = m.w[6] = m.w[15] = kv;
+    m.w[7] = mix;
+    m.w[8] = m.w[9] = m.w[10] = taps;
+    a.kind = '*';
+    a.w[1] = a.w[13] = a.w[15] = e->layer[72].w[13] = norm;
+    a.w[4] = a.w[5] = a.w[6] = a.w[12] = a.w[17] = a.w[19] = e->layer[72].w[12] = kv;
+    a.w[7] = attn;
+    for (int i = 0; i < 7; ++i) {
+        for (int j = 0; j < D; ++j)
+            patch[j] = BF(((i * 3 + j) % 11 - 5) * 0.125f);
+        assert(!cudaMemcpy(e->weight(0) + (40000 + i) * D, patch.data(), sizeof(patch),
+                           cudaMemcpyHostToDevice));
+    }
+    // Use the server's FP4 projections. Share the zero FFN matrices across
+    // the remaining layers so the fixture fits alongside a loaded model.
+    constexpr size_t storage = 8 * fp4_bytes(12288, D);
+    assert(!cudaMalloc(&e->low, storage));
+    size_t bytes_used = 0;
+    auto pack = [&](int i, int j, int rows, int cols) {
+        assert(bytes_used + fp4_bytes(rows, cols) <= storage);
+        e->dense[i][j] = pack_fp4<64>(e->weight(e->layer[i].w[j]), e->low + bytes_used, rows, cols);
+        bytes_used += fp4_bytes(rows, cols);
+    };
+    pack(0, 4, Q, D);
+    pack(0, 5, K, D);
+    pack(0, 6, V, D);
+    pack(0, 7, D, 1536);
+    pack(0, 15, 1536, D);
+    pack(1, 4, 4096, D);
+    pack(1, 7, D, 4096);
+    pack(2, 4, 12288, D);
+    pack(2, 5, D, 12288);
+    for (int i = 3; i < 72; ++i) {
+        e->dense[i][4] = e->dense[2][4];
+        e->dense[i][5] = e->dense[2][5];
+    }
+    check_prompt_end(e, 883, 886, false);
+    check_prompt_end(e, 883, 886, true);
+    check_prompt_end(e, 1, 2, true);
+    check_prompt_end(e, WINDOW - 1, WINDOW + 2, true);
+    check_prompt_end(e, WINDOW + 2, WINDOW + 3, false);
     nc_close(e);
 }
 
@@ -82,6 +231,16 @@ int main() {
         assert(!plan[i]);
     assert(plan_checkpoints(plan, SNAPSHOTS, 499712, 501760, 2));
     assert(plan[0] == 0 && plan[1] == 501760);
+    for (bool tail : {false, true}) {
+        for (int banks : {2, SNAPSHOTS}) {
+            assert(plan_checkpoints(plan, SNAPSHOTS, 0, 883, banks, tail));
+            assert(!plan_checkpoints(plan, SNAPSHOTS, 882, 886, banks, tail));
+            assert(plan_checkpoints(plan, SNAPSHOTS, 883, 886, banks, tail));
+            assert(plan[0] == 886 && !plan[1]);
+            assert(plan_checkpoints(plan, SNAPSHOTS, 886, 500000, banks, tail));
+            assert(plan[0] == 500000 && *std::max_element(plan + 1, plan + banks) == 499712);
+        }
+    }
     assert(plan_checkpoints(plan, SNAPSHOTS, 0, 500000, 6));
     assert(std::count_if(plan, plan + SNAPSHOTS, [](size_t v) { return v > 0; }) == 6);
     auto *e = new Engine;
@@ -248,9 +407,9 @@ int main() {
            sizeof(IndexBuffers));
 #endif
     nc_close(e);
-    check_image_resume();
+    check_resume();
 #ifdef NANO_PAGED_CONTEXT
     assert(nc_paged_bytes() == 0);
 #endif
-    puts("Prefix copies, exact replay and image resume passed");
+    puts("Prefix copies, exact replay, image and prompt-end resume passed");
 }

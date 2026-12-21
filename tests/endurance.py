@@ -515,7 +515,7 @@ def check_request(row, expected, last):
     # the model's Tekken vocabulary and the exact non-thinking Chat template.
     if mode in ("fresh", "replay", "edited"):
         require(row["prompt_tokens"] == 45090, "unexpected tokenized long prompt")
-    # Only an exact replay can use the final, possibly unaligned checkpoint.
+    # This workload edits or replays fixed-length prompts; it never appends.
     if row["cached_tokens"] < row["prompt_tokens"]:
         require(row["cached_tokens"] % BLOCK == 0, "unaligned partial cache hit")
     if mode == "edited":

@@ -63,6 +63,15 @@ def run():
         )["tokens"] + [4, 34, 35]
         return [1, 3] + (unit * n)[: n - len(question) - 2] + question
 
+    for prefix, total in [(883, 886), (2047, 2050), (2051, 2053)]:
+        ids = prompt(total, 5)
+        salt = f"append-{prefix}"
+        assert stream(ids[:prefix], salt, count=3)[1] == 0
+        text, cached = stream(ids, salt)
+        assert cached == prefix, (prefix, total, cached)
+        assert stream(ids, f"cold-{prefix}") == (text, 0)
+        assert stream(ids, salt) == (text, total)
+
     ids = prompt(2073, 5)
     ref, cached = stream(ids, "first")
     assert ref and cached == 0

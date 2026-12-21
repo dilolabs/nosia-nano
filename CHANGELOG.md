@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Resume from the saved end of a prompt when appending tokens, including
+  prompts shorter than 2,048 tokens ([#5](https://github.com/dilolabs/nosia-nano/issues/5)).
+  Prefill uses consistent reduction orders across prompt splits. Rounding
+  and generated tokens can differ from previous releases.
 - Reuse verified prompt checkpoints across image and tool turns. Match image
   bytes and positions, and resume safely inside multi-frame archives ([#4](https://github.com/dilolabs/nosia-nano/issues/4)).
 

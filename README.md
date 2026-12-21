@@ -422,12 +422,15 @@ the matched length. A new salt forces a cold request. Prompt scoring also
 requires a fresh prefill. The cache holds model state; generation controls,
 parser state and random draws are specific to each request.
 
-An exact replay can reuse the entire prompt. A continuation, such as a tool
-result, uses the longest matching saved 2,048-token boundary. A shorter
-shared prefix reports zero cached tokens. Images are still decoded on
-receipt. The vision encoder skips fully cached images and reprocesses a
-partly cached image to supply the remaining patches. The prefix cache
-retains neither source files nor decoded pixels.
+An exact replay or a continuation can reuse the entire saved prompt, even
+when it ends inside a 2,048-token window. For example, appending three tokens
+to a cached 883-token prompt reports `cached_tokens: 883` and prefills only
+the three new tokens. If an edit changes an earlier token, reuse falls back
+to the longest matching saved window boundary or zero if none matches.
+
+Images are still decoded on receipt. The vision encoder skips fully cached
+images and reprocesses a partly cached image to supply the remaining patches.
+The prefix cache retains neither source files nor decoded pixels.
 
 ### Temperature and seeds
 
@@ -870,6 +873,10 @@ Python 3 is used by the developer checks. Set `MODEL_DIR` for `check.sh`
 if your checkpoint is outside the standard cache. To run the full-model
 tests, stop the server, export `NANO_TEST_DIR` pointing to the checkpoint
 and run `NANO_ISOLATED_GPU=1 cargo test --release --locked gpu_tests:: -- --ignored --test-threads=1`.
+
+`gpu_tests::gpu_prompt_end_resume` compares cold prefill with in-place and
+cloned continuations at 883, 2,047 and 2,051 tokens. It checks the logits,
+32 generated token IDs and the number of draft tokens proposed and accepted.
 
 The `scheduler::gpu_tests::constrained_ids_match_single_step` test loads
 the checkpoint and compares raw IDs at fixed seeds across single-step,

@@ -88,6 +88,7 @@ void check_attention(int n) {
     cublasHandle_t handle;
     assert(cublasCreate(&handle) == CUBLAS_STATUS_SUCCESS);
     Gemm gemm{handle, p, n};
+    assert(!cublasLtCreate(&gemm.lt));
     auto run = [&] {
         auto *query = p->result;
         cast_rows<<<n * 16, 256>>>(q, query, n * 4096);
@@ -99,6 +100,19 @@ void check_attention(int n) {
     assert(cudaDeviceSynchronize() == cudaSuccess);
     for (int i = 0; i < n * 4096; i++)
         assert(fabsf(actual[i] - ref[i]) <= 0.01f);
+    if (n > 1) {
+        int prefix = n == 886 ? 883 : n / 2;
+        auto *split = allocate<BF>(n * 4096);
+        for (int at : {0, prefix}) {
+            Gemm part{handle, p, at ? n - at : prefix};
+            part.lt = gemm.lt;
+            part.attend(p->result + at * 4096, kv, split + at * 4096, at);
+            assert(part.status == CUBLAS_STATUS_SUCCESS);
+        }
+        assert(!cudaDeviceSynchronize());
+        assert(!memcmp(split, p->input, n * 4096 * sizeof(BF)));
+        assert(!cudaFree(split));
+    }
     // Future values must have no effect, even inside a score tile.
     int start = n / 2;
     for (int i = start * 512; i < n * 512; i++)
@@ -109,6 +123,7 @@ void check_attention(int n) {
     assert(gemm.status == CUBLAS_STATUS_SUCCESS);
     assert(cudaDeviceSynchronize() == cudaSuccess);
     assert(!memcmp(ref, actual, sizeof(float) * 4096 * start));
+    assert(!cublasLtDestroy(gemm.lt));
     assert(cublasDestroy(handle) == CUBLAS_STATUS_SUCCESS);
     for (auto ptr : {kv, q, ref, actual})
         cudaFree(ptr);
@@ -320,7 +335,7 @@ int main(int argc, char **argv) {
         check_fp4(n);
     // The attention fixture alone allocates a complete Prompt (>1 GiB).
     if (!(argc == 2 && !std::strcmp(argv[1], "--fp4")))
-        for (int n : {1, 133, 2047})
+        for (int n : {1, 133, 886, 2047})
             check_attention(n);
     puts("Prompt OK: NVFP4 scales and cuBLASLt");
     return 0;
