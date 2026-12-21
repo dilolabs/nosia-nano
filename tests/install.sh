@@ -97,7 +97,7 @@ grep -qx unrelated "$cli"
 rm "$cli"
 
 "${install[@]}" --offline --model-dir "$FIXTURES"
-"$cli" --version | grep -Fxq 'nosia-nano 10.0.0'
+"$cli" --version | grep -Fxq 'nosia-nano 10.1.0'
 "$cli" doctor --verify > "$tmp/report"
 "$cli" budget | grep -Fxq 'sessions=8'
 NANO_SESSIONS=3 "$cli" budget | grep -Fxq 'sessions=3'

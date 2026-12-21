@@ -1,4 +1,4 @@
-# Nosia Nano 10.0.0 — experimental candidate
+# Nosia Nano 10.1.0 — experimental candidate
 
 Run [NemoChonk Nano 95B-A7B Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)
 on one **NVIDIA DGX Spark GB10**. The Rust/CUDA engine serves an
@@ -11,6 +11,9 @@ by default in Docker. The [experimental 1M profile](#experimental-1m-context)
 requires a separate build and an isolated GB10 for qualification.
 Neither runtime requires Python, PyTorch or vLLM.
 
+Version 10.1 adds [prefix reuse](#prefix-reuse) across image and tool turns.
+Appending tokens can now reuse the full previous prompt, even below 2,048 tokens.
+
 Start with [native installation](#quick-start) or [Docker Compose](#docker-compose).
 Already installed? See [updates](#updates-and-diagnostics).
 
@@ -18,8 +21,8 @@ Already installed? See [updates](#updates-and-diagnostics).
 
 Use a Git checkout or extract one of these archives:
 
-- `nosia-nano-10.0.0-linux-aarch64.tar.gz` — prebuilt 270K engine for GB10.
-- `nosia-nano-10.0.0-source.tar.gz` — all three build profiles and Docker Compose.
+- `nosia-nano-10.1.0-linux-aarch64.tar.gz` — prebuilt 270K engine for GB10.
+- `nosia-nano-10.1.0-source.tar.gz` — all three build profiles and Docker Compose.
 
 From the project directory on an idle Spark, install and start:
 
@@ -796,7 +799,7 @@ For the standard native server, merge the following into `opencode.json`:
       "models": {
         "nano": {
           "modelID": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
-          "name": "Nosia Nano 10.0.0",
+          "name": "Nosia Nano 10.1.0",
           "capabilities": { "tools": true, "input": ["text", "image"], "output": ["text"] },
           "compatibility": { "reasoningField": "reasoning_content" },
           "limit": { "context": 270336, "output": 8192 }

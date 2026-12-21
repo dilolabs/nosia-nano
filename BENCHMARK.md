@@ -1,5 +1,17 @@
 # Nosia Nano — DGX Spark measurements
 
+## 10.1.0 prefix cache checks
+
+On a shared GB10, a temporary harness loaded the checkpoint one layer at a
+time to compare resumed and cold prefill at `514bcc295554`. Both 883 → 886
+and 2,047 → 2,050 tokens produced the same first token and byte-identical
+logits, hidden state, recurrent state, convolution history, K/V and DSA keys.
+The second case crosses the boundary from dense to sparse attention.
+
+The standalone CUDA cache tests also passed on the 270K, 512K and paged 1M
+builds with synthetic weights. These checks cover correctness only. The
+throughput and quality figures below apply to the revisions listed there.
+
 ## 10.0.0 engine baseline
 
 The 10.0.0 candidate uses the Rust and CUDA sources from `f65c0c395e84`.

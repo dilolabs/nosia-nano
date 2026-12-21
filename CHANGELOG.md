@@ -1,13 +1,15 @@
 # Nosia Nano releases
 
-## Unreleased
+## 10.1.0 — Prefix reuse for continuations and images
 
-- Resume from the saved end of a prompt when appending tokens, including
-  prompts shorter than 2,048 tokens ([#5](https://github.com/dilolabs/nosia-nano/issues/5)).
-  Prefill uses consistent reduction orders across prompt splits. Rounding
-  and generated tokens can differ from previous releases.
-- Reuse verified prompt checkpoints across image and tool turns. Match image
-  bytes and positions, and resume safely inside multi-frame archives ([#4](https://github.com/dilolabs/nosia-nano/issues/4)).
+- Resume from the end of a saved prompt, including prompts shorter than
+  2,048 tokens. Appending three tokens to an 883-token prompt now reports
+  883 cached tokens and prefills only the three new tokens ([#5](https://github.com/dilolabs/nosia-nano/issues/5)).
+- Reuse verified checkpoints across image and tool turns. Match image bytes
+  and positions, skip fully cached frames and reprocess a frame when the
+  checkpoint falls inside it ([#4](https://github.com/dilolabs/nosia-nano/issues/4)).
+- Prefill uses consistent reduction orders across prompt splits. Rounding
+  and generated tokens can differ from 10.0.0. See the [cache checks](BENCHMARK.md#1010-prefix-cache-checks).
 
 ## 10.0.0 — Native vision and GB10 prefill
 
