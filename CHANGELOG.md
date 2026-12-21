@@ -1,5 +1,20 @@
 # Nosia Nano releases
 
+## 10.0.0 — Native vision and GB10 prefill
+
+- Send up to four PNG, JPEG or WebP images through Chat Completions,
+  Responses or OpenCode. The server loads the checkpoint's vision encoder
+  on first use. Text prompts retain prefix reuse; image prompts bypass it.
+- On the 270K profile, process eligible cold text in passes of up to 8,192
+  positions. Keep 2,048-token checkpoints and limit the first pass to 4,096
+  positions when several sessions share the server.
+- Overlap the FP32 recurrence with routed experts, fuse attention scoring
+  and softmax, and parallelize sparse key selection. The engine sources
+  match `f65c0c395e84`. See [measurement scope](BENCHMARK.md#1000-engine-baseline).
+- Add opt-in `NANO_GROUP_PREFILL` and `NANO_WIDE_MTP` for the 270K build.
+  Both default to off. Docker still defaults to 512K with four sessions.
+  The separate 1M build remains experimental.
+
 ## 9.0.0 — 270K and 512K candidate
 
 - Check a host with `./install.sh --check` and an installation with

@@ -4,7 +4,20 @@ The target remains one DGX Spark GB10. Each milestone must keep the standard
 270,336-token and long 524,288-token profiles usable. The dates and thresholds
 for future releases depend on measurements on that hardware.
 
-## 9.0 candidate and remaining qualification
+## 10.0 candidate and remaining qualification
+
+The [10.0.0 engine baseline](BENCHMARK.md#1000-engine-baseline) includes
+native vision and the cold text optimizations verified on the full model.
+Qualify the 270K × 8 build with all seven SparkModelBench v2 lanes.
+Targets: over 7,500 tokens/s at cold 32K, at least 100 tokens/s for decode,
+220–240 aggregate tokens/s with eight clients, Quality 12/12 and SparkIndex
+above 90. Report visible output separately from reasoning.
+
+Keep the 512K × 4 service profile, text prefix reuse and authenticated
+metrics. Measure vision cache isolation, 24-hour endurance and the
+experimental 1M profile separately.
+
+## 9.0 milestones
 
 The [8.0 benchmark](BENCHMARK.md#80-profile-guide) is the comparison point.
 The 9.0 candidate keeps the 270K and 512K profiles. Split MTP, the tail

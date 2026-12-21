@@ -1,8 +1,9 @@
-# Nosia Nano 9.0.0 — experimental candidate
+# Nosia Nano 10.0.0 — experimental candidate
 
 Run [NemoChonk Nano 95B-A7B Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)
 on one **NVIDIA DGX Spark GB10**. The Rust/CUDA engine serves an
-OpenAI-compatible API and a CLI. It supports streamed function calls,
+OpenAI-compatible API and a CLI. It supports [native vision](#image-attachments)
+in Chat, Responses and OpenCode, streamed function calls,
 [structured output](#structured-output), [CUDA sampling](#temperature-and-seeds) and two
 established context profiles: 270,336 tokens with up to eight sessions for the standard
 native build, or [524,288 tokens with up to four sessions](#512k-context)
@@ -17,8 +18,8 @@ Already installed? See [updates](#updates-and-diagnostics).
 
 Use a Git checkout or extract one of these archives:
 
-- `nosia-nano-9.0.0-linux-aarch64.tar.gz` — prebuilt 270K engine for GB10.
-- `nosia-nano-9.0.0-source.tar.gz` — all three build profiles and Docker Compose.
+- `nosia-nano-10.0.0-linux-aarch64.tar.gz` — prebuilt 270K engine for GB10.
+- `nosia-nano-10.0.0-source.tar.gz` — all three build profiles and Docker Compose.
 
 From the project directory on an idle Spark, install and start:
 
@@ -781,7 +782,7 @@ For the standard native server, merge the following into `opencode.json`:
       "models": {
         "nano": {
           "modelID": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
-          "name": "Nosia Nano 9.0.0",
+          "name": "Nosia Nano 10.0.0",
           "capabilities": { "tools": true, "input": ["text", "image"], "output": ["text"] },
           "compatibility": { "reasoningField": "reasoning_content" },
           "limit": { "context": 270336, "output": 8192 }
@@ -1070,6 +1071,10 @@ trials improved. The median 32K time to first token fell to 5.319 s,
 tokens/s. Eight clients reached 205.703 tokens/s during reasoning and
 178.489 tokens/s in a separate private visible-text test after warm-up.
 Quality stayed at 10/12. These measurements use the 270K × 8 profile.
+
+The [10.0.0 engine baseline](BENCHMARK.md#1000-engine-baseline) reached
+7,365.383 tokens/s on cold 32K prompts in a private HTTP comparison.
+Use the seven standard SparkModelBench lanes for leaderboard comparisons.
 
 `decode-attention` enables `NANO_GB10_DECODE_ATTENTION=1` alone.
 `throughput-attention` and `throughput-attention-sparse` add it to the

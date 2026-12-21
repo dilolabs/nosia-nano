@@ -1,8 +1,27 @@
 # Nosia Nano — DGX Spark measurements
 
+## 10.0.0 engine baseline
+
+The 10.0.0 candidate uses the Rust and CUDA sources from `f65c0c395e84`.
+On 2026-12-21, a private GB10 comparison used the 270K × 8 Docker images
+of `2dda38ef25fd` and `f65c0c395e84`, FP4 + MTP and three fresh 32,768-token
+requests per image. All six requests reported zero cached tokens.
+
+| Private measurement | `2dda38e` | `f65c0c3` |
+|---|---:|---:|
+| Median time to first token (s) | 5.394754 | 4.448920 |
+| Cold 32K (tokens/s) | 6,074.049 | 7,365.383 |
+| Eight clients, visible text after warm-up (tokens/s) | 178.624 | 178.531 |
+
+The candidate's three first-token times were 4.448920129, 4.448497026
+and 4.451239154 seconds. Separate full-model checks matched all 4,718,592
+FP32 logits, 576 token IDs and 264 MTP decisions. The eight-client test
+generated 96 visible tokens per stream. Its workload differs from the
+standard concurrency lane. These private results carry no SparkIndex.
+
 ## SparkModelBench v2 with vision (2026-12-20)
 
-The latest standard qualification is **`2dda38ef25fd`**. All eight standard runs used a
+The last qualification on December 20 was **`2dda38ef25fd`**. All eight standard runs used a
 single GB10, 270,336 positions × 8 sessions, FP4 + MTP, six snapshots,
 `throughput-attention-sparse` and low reasoning effort. The last four enabled
 `NANO_GROUP_PREFILL=1` and `NANO_WIDE_MTP=1`, with `NANO_SPLIT_MTP=0`.

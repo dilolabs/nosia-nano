@@ -2,10 +2,10 @@
 set -euo pipefail
 dir=$(dirname "$(realpath "$0")")
 case ${1:-} in
-    --version|-V) echo 'nosia-nano 9.0.0'; exit ;;
+    --version|-V) echo 'nosia-nano 10.0.0'; exit ;;
     ''|--help|-h)
         cat <<'EOF'
-Nosia Nano 9.0.0 — NemoChonk Nano on DGX Spark GB10
+Nosia Nano 10.0.0 — NemoChonk Nano on DGX Spark GB10
 Usage: nosia-nano COMMAND
   doctor [--verify]               Check runtime, model and memory; optionally hash all weights
   budget [--gib]                  Full memory budget in JSON, or rounded GiB
