@@ -160,6 +160,8 @@ mv "$tmp/saved" "$FIXTURES/params.json"
 [[ ! -L $cli && ! -e $prefix/lib/nosia-nano ]]
 [[ ! -e $cli && -s $FIXTURES/params.json ]]
 
+bash "$root/tests/service.sh" "$pkg" "$tmp" "$root"
+
 # Refuse symlinked helpers and user files added to legacy installations.
 "${install[@]}" --offline --model-dir "$FIXTURES" > /dev/null
 marker=$dest/.nosia-install
