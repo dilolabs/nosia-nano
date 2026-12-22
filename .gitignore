@@ -4,6 +4,7 @@
 /binary.sha256
 /COPYRIGHT-library.html
 /docs/
+/.worktrees/
 /receipts/
 *.safetensors
 *.part
