@@ -268,7 +268,7 @@ if [[ -f $root/COPYRIGHT-library.html ]]; then
 fi
 printf '%s\n' "$model" > "$stage/new/model-dir"
 printf '%s\n' "$CUDA_HOME" > "$stage/new/cuda-dir"
-touch "$stage/new/.nosia-install"
+printf '%s\n' "$nano_layout" > "$stage/new/.nosia-install"
 "$stage/new/nosia-nano" inspect
 if [[ -d $dest ]]; then mv -T "$dest" "$stage/old"; fi
 mv -T "$stage/new" "$dest"

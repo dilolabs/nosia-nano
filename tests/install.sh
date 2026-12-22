@@ -10,6 +10,7 @@ export NANO_API_KEY_FILE="$tmp/not-for-disclosure"
 pkg="$tmp/release copy"
 prefix="$tmp/local prefix"
 cli="$prefix/bin/nosia-nano"
+dest="$prefix/lib/nosia-nano"
 mkdir -p "$pkg/bin" "$tmp/mocks" "$tmp/files" "$HOME"
 cp -r "$root"/{install.sh,scripts,LICENSE,NOTICE,THIRD_PARTY_NOTICES.md,MODEL-LICENSE.md} "$pkg/"
 cd "$pkg"
@@ -137,6 +138,13 @@ echo 'bad' > "$tmp/corrupt/params.json"
 reject "${install[@]}" --model-dir "$tmp/corrupt"
 "$cli" inspect
 [[ ! -e $FIXTURES/requests ]]
+# Even a complete backup or a copy under another allowed name cannot uninstall.
+cp -r "$dest" "$dest.backup"
+reject "$dest.backup/nosia-nano" uninstall
+cp "$dest/nosia-nano" "$dest/engine"
+reject "$dest/engine" uninstall
+cp "$dest.backup/engine" "$dest/engine"
+[[ -L $cli && -x $cli ]]
 reject "$cli" uninstall extra
 reject flock -n "$prefix" "$cli" uninstall
 touch "$prefix/lib/nosia-nano/extra"
@@ -151,6 +159,37 @@ mv "$tmp/saved-model" "$FIXTURES"
 mv "$tmp/saved" "$FIXTURES/params.json"
 [[ ! -L $cli && ! -e $prefix/lib/nosia-nano ]]
 [[ ! -e $cli && -s $FIXTURES/params.json ]]
+
+# Refuse symlinked helpers and user files added to legacy installations.
+"${install[@]}" --offline --model-dir "$FIXTURES" > /dev/null
+marker=$dest/.nosia-install
+printf 'touch %q\n' "$tmp/helper-ran" > "$tmp/user-helper"
+ln -sf "$tmp/user-helper" "$dest/service.sh"
+reject "$cli" uninstall
+[[ ! -e $tmp/helper-ran ]]
+rm "$dest/service.sh"
+: > "$marker"
+cp "$tmp/user-helper" "$dest/service.sh"
+reject "${install[@]}" --update --offline
+reject "${install[@]}" --uninstall
+reject "$cli" uninstall
+[[ ! -e $tmp/helper-ran && -L $cli ]]
+cmp "$tmp/user-helper" "$dest/service.sh"
+echo unknown > "$marker"
+reject "$cli" uninstall
+[[ ! -e $tmp/helper-ran ]]
+rm "$dest/service.sh"
+reject "${install[@]}" --update --offline
+reject "${install[@]}" --uninstall
+
+# A clean legacy installation can be upgraded and removed by its new launcher.
+: > "$marker"
+"${install[@]}" --update --offline > /dev/null
+[[ -s $marker ]]
+cmp scripts/service.sh "$dest/service.sh"
+"$cli" uninstall
+[[ ! -L $cli && ! -e $cli && ! -e $dest ]]
+(cd "$FIXTURES" && sha256sum --status -c "$pkg/model.sha256")
 
 export HF_HUB_CACHE="$tmp/partial hub"
 partial=$HF_HUB_CACHE/models--mistralai--NemoChonk-Nano-95B-A7B-Preview/snapshots/9cd610c3f4de49ebdaed5ca745acee74757713d6
@@ -169,8 +208,11 @@ rm "$FIXTURES/requests"
 [[ ! -e $FIXTURES/requests ]]
 cd "$HOME"
 "$cli" inspect
+# Clean legacy installations also support removal directly from the installer.
+: > "$marker"
+rm "$dest/service.sh"
 "$pkg/install.sh" --prefix "$prefix" --uninstall
-[[ -s $model/params.json && ! -e $cli ]]
+[[ -s $model/params.json && ! -L $cli && ! -e $cli && ! -e $dest ]]
 
 # The 512K profile needs a source build; a binary package must not silently
 # install the standard profile when the longer context is requested.

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 die() { echo "nosia-nano: $*" >&2; exit 1; }
-dir=$(dirname "$(realpath "$0")")
+launcher=$(realpath -e -- "$0")
+dir=$(dirname "$launcher")
 case ${1:-} in
     --version|-V) echo 'nosia-nano 10.1.0'; exit ;;
     ''|--help|-h)
@@ -27,11 +28,17 @@ EOF
             exit 2
         fi
         prefix=$(dirname "$(dirname "$dir")")
+        [[ $dir == "$prefix/lib/nosia-nano" && $launcher == "$dir/nosia-nano" ]] ||
+            die 'Run uninstall from the installed launcher'
+        exec 9< "$prefix"
+        flock -n 9 || die "Another installer is using $prefix"
+        # Verify the layout before sourcing a file that legacy installs never owned.
+        [[ ! -L $dir/.nosia-install && -f $dir/.nosia-install &&
+           ! -L $dir/service.sh && -f $dir/service.sh ]] || die "Unmanaged installation: $dir"
+        cmp -s "$dir/.nosia-install" - <<< 'nosia-nano-v1' || die "Unknown installation layout: $dir"
         # shellcheck source=scripts/service.sh
         source "$dir/service.sh"
         nano_paths
-        exec 9< "$prefix"
-        flock -n 9 || die "Another installer is using $prefix"
         nano_check_prefix
         nano_remove
         exit ;;
