@@ -7,7 +7,7 @@ export XDG_CONFIG_HOME="$tmp/config" XDG_RUNTIME_DIR="$tmp/run" STATE="$tmp/stat
 mkdir -m 700 "$XDG_CONFIG_HOME" "$XDG_RUNTIME_DIR" "$STATE" "$STATE/bin"
 export PATH="$STATE/bin:$PATH"
 unset OWNER SOCKET NEXT_OWNER NEXT_SOCKET SHARED EXTRA_LISTENER HTTP_STATUS NANO_PORT READY_URL
-unset LOAD_STATE DROP_INS FRAGMENT ACTIVE_STATE
+unset LOAD_STATE DROP_INS FRAGMENT ACTIVE_STATE MAIN_PID UNIT_FILE_STATE
 
 cat > "$STATE/bin/ss" <<'EOF'
 #!/bin/bash
@@ -52,8 +52,9 @@ case $1 in
             LoadState) if [[ -f $link ]]; then echo loaded; else echo "${LOAD_STATE-not-found}"; fi ;;
             FragmentPath) realpath -e -- "${FRAGMENT:-$link}" ;;
             DropInPaths) echo "${DROP_INS:-}" ;;
-            MainPID) if [[ -e $STATE/live ]]; then echo 42; else echo 0; fi ;;
-            ActiveState) if [[ -e $STATE/live ]]; then echo active; else echo "${ACTIVE_STATE:-inactive}"; fi ;;
+            MainPID) if [[ -e $STATE/live ]]; then echo 42; else echo "${MAIN_PID-0}"; fi ;;
+            ActiveState) if [[ -e $STATE/live ]]; then echo active; else echo "${ACTIVE_STATE-inactive}"; fi ;;
+            UnitFileState) if [[ -e $STATE/enabled ]]; then echo enabled; else echo "${UNIT_FILE_STATE-linked}"; fi ;;
             Result) echo success ;;
             *) exit 1 ;;
         esac ;;
@@ -163,6 +164,20 @@ rm "$STATE/fail-reload"
 reject env DROP_INS=override.conf "${add[@]}"
 [[ ! -e $dest && ! -L $cli && ! -L $link ]]
 
+# Registering the unit can make a stale enablement link valid again.
+ln -s "$link" "$STATE/enabled"
+reject "${add[@]}"
+[[ $(readlink "$STATE/enabled") == "$link" && ! -e $dest && ! -L $cli && ! -L $link ]]
+rm "$STATE/enabled"
+touch "$STATE/live"
+reject "${add[@]}"
+[[ -e $STATE/live && ! -e $dest && ! -L $cli && ! -L $link ]]
+rm "$STATE/live"
+for override in ACTIVE_STATE=failed ACTIVE_STATE= MAIN_PID=42 MAIN_PID= UNIT_FILE_STATE=enabled-runtime UNIT_FILE_STATE=; do
+    reject env "$override" "${add[@]}"
+    [[ ! -e $dest && ! -L $cli && ! -L $link ]]
+done
+
 settings=$XDG_CONFIG_HOME/nosia-nano/service.env
 mkdir -p "${settings%/*}"
 printf "PRIVATE=\$(touch %q)\n" "$STATE/sourced" > "$STATE/settings"
@@ -175,9 +190,12 @@ grep -Fxq 'TimeoutStopSec=660' "$link"
 grep -Fxq 'EnvironmentFile=-%E/nosia-nano/service.env' "$link"
 grep -Fxq "ExecStart=/bin/bash \"$dest/service.sh\" run" "$link"
 grep -Fxq "ExecStartPost=/bin/bash \"$dest/service.sh\" ready" "$link"
-if grep -Eq '^(enable|start) ' "$STATE/commands"; then exit 1; fi
+if grep -Eq '^(enable|start|stop|disable) ' "$STATE/commands"; then exit 1; fi
 reject "${add[@]}" --prefix "$tmp/second"
 reject "${install[@]}" --model-dir "$FIXTURES"
+reject "${add[@]}"
+grep -Fq -- '--update' "$STATE/error"
+"${add[@]}" --check >/dev/null
 reject env FRAGMENT="$STATE/settings" "$cli" start
 reject env DROP_INS=override.conf "$cli" start
 cp "$link" "$STATE/unit"
@@ -206,10 +224,11 @@ reject "${install[@]}" --update
 "$cli" stop
 [[ ! -e $STATE/live ]]
 inode=$(stat -c %i "$link")
+touch "$STATE/enabled"
 "${install[@]}" --update >/dev/null
-[[ $(stat -c %i "$link") == "$inode" && -f $link && ! -e $STATE/live ]]
+[[ $(stat -c %i "$link") == "$inode" && -f $link && ! -e $STATE/live && -e $STATE/enabled ]]
 "$cli" restart | grep -Fq "$url"
-touch "$STATE/refuse-stop" "$STATE/enabled"
+touch "$STATE/refuse-stop"
 reject "$cli" uninstall
 [[ -x $cli && -f $link && -e $STATE/live && -e $STATE/enabled ]]
 rm "$STATE/refuse-stop"
@@ -241,7 +260,9 @@ reject "${install[@]}" --update --service
 [[ -x $cli && ! -L $link && ! -e $dest/$unit ]]
 "$cli" inspect >/dev/null
 rm "$STATE/fail-reload"
-PATH="$prefix/bin:$PATH" "${install[@]}" --update --service > "$STATE/installed"
+reject env UNIT_FILE_STATE=enabled "${install[@]}" --update --service
+[[ -x $cli && ! -L $link && ! -e $dest/$unit ]]
+UNIT_FILE_STATE=disabled PATH="$prefix/bin:$PATH" "${install[@]}" --update --service > "$STATE/installed"
 grep -Fq 'nosia-nano start' "$STATE/installed"
 [[ -f $link && ! -e $STATE/live ]]
 
@@ -253,3 +274,5 @@ rm "$STATE/fail-reload"
 "${install[@]}" --uninstall
 [[ ! -L $cli && ! -L $link && ! -e $dest && ! -e $STATE/sourced ]]
 cmp "$STATE/settings" "$settings"
+UNIT_FILE_STATE=linked-runtime "${add[@]}" >/dev/null
+"$cli" uninstall >/dev/null

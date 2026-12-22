@@ -100,7 +100,7 @@ fi
 
 registered=0
 if nano_has_unit; then
-    (( service || update || check )) || die "Use --update for the installed $unit"
+    (( update || check )) || die "Use --update for the installed $unit"
     service=1 registered=1
 fi
 if (( service )); then
@@ -314,6 +314,16 @@ if (( service )); then
     fi
     nano_ctl daemon-reload || die 'Cannot reload the systemd user manager'
     nano_owned || die "Cannot verify $unit"
+    if (( new_unit )); then
+        unit_state=$(nano_get UnitFileState) || die "Cannot check enablement for $unit"
+        case $unit_state in
+            disabled|linked|linked-runtime) ;;
+            *) die "Expected $unit to be disabled on first registration" ;;
+        esac
+        if ! nano_is ActiveState inactive || ! nano_is MainPID 0; then
+            die "Expected $unit to be inactive on first registration"
+        fi
+    fi
 fi
 echo "Installed $cli"
 printf 'Check: %q doctor\n' "$cli"
