@@ -88,7 +88,11 @@ case $1 in
         fi
         if [[ -n ${STOP_ADD:-} ]]; then echo keep > "$STOP_ADD"; fi
         if [[ -n ${STOP_SWAP:-} ]]; then ln -sfT "$STATE/settings" "$STOP_SWAP"; fi
-        if [[ -e $STATE/activating && -e $STATE/refuse-cancel ]]; then exit 0; fi
+        if [[ -e $STATE/activating ]]; then
+            if [[ -e $STATE/refuse-cancel ]]; then exit 0; fi
+            if [[ -e $STATE/edit-on-cancel ]]; then echo '# user edits' >> "$link"; fi
+            if [[ -e $STATE/swap-on-cancel ]]; then ln -sfT "$STATE/settings" "$link"; fi
+        fi
         if [[ ! -e $STATE/refuse-stop ]]; then rm -f "$STATE/live" "$STATE/activating" "$STATE/deactivating"; fi ;;
     disable)
         # A merely linked unit needs no disable. Persistent disable must come last.
@@ -483,6 +487,27 @@ cmp "$STATE/old" "$dest/engine"
 [[ ! -e $STATE/live && -e $STATE/enabled ]]
 expect_recovery_files new
 rm "$STATE/fail-start"
+
+# Cancellation can finish successfully after someone changed the candidate unit.
+for change in edit-on-cancel swap-on-cancel; do
+    "$cli" start >/dev/null
+    expect_actions start
+    touch "$STATE/interrupt-next" "$STATE/$change"
+    reject "${update[@]}"
+    expect_actions stop daemon-reload start stop
+    [[ ! -e $STATE/activating && ! -e $STATE/live && -e $STATE/enabled ]]
+    cmp "$STATE/new" "$dest/engine"
+    expect_recovery_files old
+    if [[ $change == edit-on-cancel ]]; then
+        grep -Fxq '# user edits' "$link"
+        cp "$STATE/unit" "$link"
+    else
+        [[ $(readlink "$link") == "$STATE/settings" ]]
+        ln -sfT "$dest/$unit" "$link"
+    fi
+    rm "$STATE/$change"
+    cp "$STATE/old" "$dest/engine"
+done
 
 # Never put the old files back under an engine that could still be starting.
 "$cli" start >/dev/null

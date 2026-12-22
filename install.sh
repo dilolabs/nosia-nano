@@ -280,7 +280,8 @@ recover() {
     local reload=0 previous_url
     # A client can exit while systemd is still starting or draining the engine.
     if (( activating )) || { (( running )) && nano_is ActiveState deactivating; }; then
-        nano_owned && nano_ctl stop "$unit" && nano_stopped || return 1
+        nano_owned && nano_ctl stop "$unit" || return 1
+        nano_stopped && nano_owned || return 1
     fi
     if (( new_unit )) && nano_link_is "$unit_link" "$dest/$unit"; then rm -- "$unit_link" || return 1; fi
     if (( new_cli )) && nano_link_is "$cli" "$link"; then rm -- "$cli" || return 1; fi
