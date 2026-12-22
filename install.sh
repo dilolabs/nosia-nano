@@ -59,10 +59,9 @@ done
 (( remove + update + check <= 1 )) || die 'Choose one of --check, --update or --uninstall'
 (( !check || !download )) || die '--check never downloads'
 prefix=$(realpath -m -- "$prefix")
-[[ $prefix != / && $prefix != *$'\n'* ]] || die 'Invalid installation prefix'
-cli=$prefix/bin/nosia-nano
-dest=$prefix/lib/nosia-nano
-link=../lib/nosia-nano/nosia-nano
+# shellcheck source=scripts/service.sh
+source "$root/scripts/service.sh"
+nano_paths
 revision=9cd610c3f4de49ebdaed5ca745acee74757713d6
 repo=mistralai/NemoChonk-Nano-95B-A7B-Preview
 cache=${XDG_CACHE_HOME:-"$HOME/.cache"}
@@ -90,28 +89,9 @@ check_model_path() {
     [[ $path != *$'\n'* && $path != "$managed" && $path != "$managed/"* ]] ||
         die "Keep the model outside $managed"
 }
-if [[ -e $cli || -L $cli ]]; then
-    [[ -L $cli && $(readlink "$cli") == "$link" ]] || die "Unrelated command: $cli"
-fi
-if [[ -e $dest || -L $dest ]]; then
-    [[ ! -L $dest && -f $dest/.nosia-install ]] || die "Unmanaged installation: $dest"
-    # Never discard user data that was added to the installation directory.
-    (
-        shopt -s dotglob nullglob
-        for file in "$dest"/*; do
-            [[ -f $file && ! -L $file ]] || die "Unexpected entry: $file"
-            case ${file##*/} in
-                .nosia-install|engine|nosia-nano|host.sh|profile|sessions|model.sha256|model-dir|cuda-dir|LICENSE|NOTICE|MODEL-LICENSE.md|THIRD_PARTY_NOTICES.md|COPYRIGHT-library.html) ;;
-                *) die "Unmanaged file: $file" ;;
-            esac
-        done
-    )
-fi
+nano_check_prefix
 if (( remove )); then
-    [[ -f $dest/.nosia-install ]] || die "No installation under $prefix"
-    if [[ -L $cli ]]; then rm -- "$cli"; fi
-    rm -rf -- "$dest"
-    echo "Removed Nosia Nano from $prefix. Cached models were kept."
+    nano_remove
     exit
 fi
 
@@ -279,7 +259,7 @@ trap cleanup EXIT
 mkdir "$stage/new"
 install -m 755 "$engine" "$stage/new/engine"
 install -m 755 "$root/scripts/nosia-nano" "$stage/new/nosia-nano"
-install -m 644 "$root/scripts/host.sh" "$root/model.sha256" "$stage/new/"
+install -m 644 "$root/scripts/"{host.sh,service.sh} "$root/model.sha256" "$stage/new/"
 printf '%s\n' "$profile" > "$stage/new/profile"
 printf '%s\n' "$sessions" > "$stage/new/sessions"
 install -m 644 "$root"/{LICENSE,NOTICE,THIRD_PARTY_NOTICES.md,MODEL-LICENSE.md} "$stage/new/"

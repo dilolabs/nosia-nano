@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+die() { echo "nosia-nano: $*" >&2; exit 1; }
 dir=$(dirname "$(realpath "$0")")
 case ${1:-} in
     --version|-V) echo 'nosia-nano 10.1.0'; exit ;;
@@ -14,10 +15,25 @@ Usage: nosia-nano COMMAND
   generate PROMPT [MAX_TOKENS]    Generate one response (default: 128)
   batch                           Read JSONL requests from stdin
   serve [PORT]                    OpenAI API (default: 127.0.0.1:8888)
+  uninstall                       Remove this installation, keeping the model
   --version                       Print version
 Set NANO_BIND to an IPv4 address. Network binds require NANO_API_KEY_FILE
 or NANO_CLIENT_KEYS_FILE. Set NANO_DRAIN_SECONDS for SIGTERM (default: 30).
 EOF
+        exit ;;
+    uninstall)
+        if (( $# != 1 )); then
+            echo 'Usage: nosia-nano uninstall' >&2
+            exit 2
+        fi
+        prefix=$(dirname "$(dirname "$dir")")
+        # shellcheck source=scripts/service.sh
+        source "$dir/service.sh"
+        nano_paths
+        exec 9< "$prefix"
+        flock -n 9 || die "Another installer is using $prefix"
+        nano_check_prefix
+        nano_remove
         exit ;;
     serve)
         if (( $# == 1 )); then set -- serve 8888; fi

@@ -137,8 +137,20 @@ echo 'bad' > "$tmp/corrupt/params.json"
 reject "${install[@]}" --model-dir "$tmp/corrupt"
 "$cli" inspect
 [[ ! -e $FIXTURES/requests ]]
-"${install[@]}" --uninstall
-[[ ! -L $cli && ! -e $cli && -s $FIXTURES/params.json ]]
+reject "$cli" uninstall extra
+reject flock -n "$prefix" "$cli" uninstall
+touch "$prefix/lib/nosia-nano/extra"
+reject "$cli" uninstall
+rm "$prefix/lib/nosia-nano/extra"
+mv "$FIXTURES/params.json" "$tmp/saved"
+mv "$FIXTURES" "$tmp/saved-model"
+mv "$pkg" "$tmp/saved-release"
+(cd "$HOME" && "$cli" uninstall)
+mv "$tmp/saved-release" "$pkg"
+mv "$tmp/saved-model" "$FIXTURES"
+mv "$tmp/saved" "$FIXTURES/params.json"
+[[ ! -L $cli && ! -e $prefix/lib/nosia-nano ]]
+[[ ! -e $cli && -s $FIXTURES/params.json ]]
 
 export HF_HUB_CACHE="$tmp/partial hub"
 partial=$HF_HUB_CACHE/models--mistralai--NemoChonk-Nano-95B-A7B-Preview/snapshots/9cd610c3f4de49ebdaed5ca745acee74757713d6
