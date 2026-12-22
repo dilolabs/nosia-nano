@@ -72,13 +72,48 @@ nano_has_unit() {
     [[ -f $dest/$unit ]] || nano_link_is "$unit_link" "$dest/$unit"
 }
 
+nano_safe_unit_paths() {
+    [[ $dest =~ ^/[-a-zA-Z0-9._+/\ ]+$ && $unit_link == /* ]]
+}
+
+nano_pristine_unit() {
+    nano_safe_unit_paths && [[ -f $dest/$unit && ! -L $dest/$unit ]] &&
+        cmp -s "$dest/.nosia-install" - <<< "$nano_layout" &&
+        nano_unit | cmp -s - "$dest/$unit"
+}
+
 nano_owned() {
     local fragment
-    nano_link_is "$unit_link" "$dest/$unit" &&
-        nano_unit | cmp -s - "$dest/$unit" &&
+    nano_link_is "$unit_link" "$dest/$unit" && nano_pristine_unit &&
         nano_is LoadState loaded &&
         fragment=$(nano_get FragmentPath) && [[ $fragment -ef $dest/$unit ]] &&
         nano_is DropInPaths ''
+}
+
+nano_disabled() {
+    local state
+    state=$(nano_get UnitFileState) &&
+        [[ $state == disabled || $state == linked || $state == linked-runtime ]]
+}
+
+nano_inactive() { nano_is ActiveState inactive && nano_is MainPID 0; }
+
+nano_require_unit() {
+    nano_owned && return 0
+    nano_pristine_unit || nano_fail "Missing or changed $dest/$unit; restore the installed unit before retrying"
+
+    # A manual disable may have removed the registration. Never adopt a running unit.
+    if [[ ! -e $unit_link && ! -L $unit_link ]] &&
+        nano_is LoadState not-found && nano_is FragmentPath '' &&
+        nano_is DropInPaths '' && nano_inactive &&
+        ln -sT -- "$dest/$unit" "$unit_link"; then
+        if nano_ctl daemon-reload && nano_owned && nano_disabled && nano_inactive; then return 0; fi
+        if nano_link_is "$unit_link" "$dest/$unit"; then
+            rm -- "$unit_link"
+            nano_ctl daemon-reload || :
+        fi
+    fi
+    nano_fail "Cannot verify $unit_link. Check 'systemctl --user status $unit' for a competing unit or overrides, resolve conflicts, then run 'systemctl --user daemon-reload' and retry"
 }
 
 nano_stopped() {
@@ -104,7 +139,20 @@ nano_start() {
 }
 
 nano_unregister() {
-    nano_ctl disable --no-reload "$unit" || return 1
+    local state
+    state=$(nano_get UnitFileState) || return 1
+    case $state in
+        enabled|enabled-runtime)
+            # Persistent enablement can hide runtime links. Keep the registration
+            # available until both scopes have been cleaned up.
+            nano_ctl disable --runtime --no-reload "$unit" || return 1
+            if [[ $state == enabled ]]; then
+                nano_owned || return 1
+                nano_ctl disable --no-reload "$unit" || return 1
+            fi ;;
+        disabled|linked|linked-runtime) ;;
+        *) return 1 ;;
+    esac
     # disable can remove the registration along with the enablement links.
     if [[ -e $unit_link || -L $unit_link ]]; then
         nano_link_is "$unit_link" "$dest/$unit" || return 1
@@ -116,8 +164,11 @@ nano_unregister() {
 nano_remove() {
     [[ -f $dest/.nosia-install ]] || die "No installation under $prefix"
     if nano_has_unit; then
-        nano_owned || nano_fail "Unmanaged or changed $unit"
+        nano_require_unit
         nano_stop || nano_fail "Cannot stop $unit"
+        # A long drain gives other programs time to change the installation.
+        nano_check_prefix
+        nano_owned || nano_fail "Registration changed while stopping $unit"
         if ! nano_unregister; then
             if [[ ! -e $unit_link && ! -L $unit_link ]]; then
                 ln -sT -- "$dest/$unit" "$unit_link" && nano_ctl daemon-reload || :
@@ -125,7 +176,8 @@ nano_remove() {
             nano_fail "Cannot unregister $unit; installation kept"
         fi
     fi
-    if [[ -L $cli ]]; then rm -- "$cli"; fi
+    nano_check_prefix
+    if nano_link_is "$cli" "$link"; then rm -- "$cli"; fi
     rm -rf -- "$dest"
     echo "Removed Nosia Nano from $prefix. Cached models were kept."
 }

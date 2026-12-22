@@ -105,11 +105,15 @@ if nano_has_unit; then
 fi
 if (( service )); then
     for cmd in systemctl ss curl cmp; do need "$cmd"; done
-    [[ $dest =~ ^/[-a-zA-Z0-9._+/\ ]+$ && $unit_link == /* ]] || die 'Unsafe path for systemd'
+    nano_safe_unit_paths || die 'Unsafe path for systemd'
     check_external_path "${unit_link%/*}" 'the systemd configuration'
     if (( registered )); then
-        nano_owned || die "Unmanaged or changed $unit"
-        (( check )) || nano_stopped || die "Stop $unit before updating"
+        if (( check )); then
+            nano_owned || die "Cannot verify $unit; --update can restore a missing registration"
+        else
+            nano_require_unit
+            nano_stopped || die "Stop $unit before updating"
+        fi
     else
         [[ ! -e $unit_link && ! -L $unit_link ]] || die "Existing unit: $unit_link"
         nano_is LoadState not-found || die "User manager unavailable or $unit already exists"
@@ -315,14 +319,8 @@ if (( service )); then
     nano_ctl daemon-reload || die 'Cannot reload the systemd user manager'
     nano_owned || die "Cannot verify $unit"
     if (( new_unit )); then
-        unit_state=$(nano_get UnitFileState) || die "Cannot check enablement for $unit"
-        case $unit_state in
-            disabled|linked|linked-runtime) ;;
-            *) die "Expected $unit to be disabled on first registration" ;;
-        esac
-        if ! nano_is ActiveState inactive || ! nano_is MainPID 0; then
-            die "Expected $unit to be inactive on first registration"
-        fi
+        nano_disabled || die "Expected $unit to be disabled on first registration"
+        nano_inactive || die "Expected $unit to be inactive on first registration"
     fi
 fi
 echo "Installed $cli"

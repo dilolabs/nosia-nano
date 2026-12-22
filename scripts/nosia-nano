@@ -44,7 +44,7 @@ EOF
         if [[ $1 == uninstall ]]; then
             nano_remove
         else
-            nano_owned || nano_fail "No managed $unit for this installation"
+            nano_require_unit
             if [[ $1 != start ]]; then nano_stop || nano_fail "Cannot stop $unit"; fi
             if [[ $1 != stop ]]; then nano_start || nano_fail "Cannot start $unit"; fi
         fi

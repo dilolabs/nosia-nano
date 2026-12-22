@@ -8,6 +8,7 @@ mkdir -m 700 "$XDG_CONFIG_HOME" "$XDG_RUNTIME_DIR" "$STATE" "$STATE/bin"
 export PATH="$STATE/bin:$PATH"
 unset OWNER SOCKET NEXT_OWNER NEXT_SOCKET SHARED EXTRA_LISTENER HTTP_STATUS NANO_PORT READY_URL
 unset LOAD_STATE DROP_INS FRAGMENT ACTIVE_STATE MAIN_PID UNIT_FILE_STATE
+unset STOP_ADD STOP_SWAP RELOAD_SWAP
 
 cat > "$STATE/bin/ss" <<'EOF'
 #!/bin/bash
@@ -50,11 +51,14 @@ case $1 in
         [[ $# == 5 && $2 == -p && $4 == --value && $5 == "$unit" ]]
         case $3 in
             LoadState) if [[ -f $link ]]; then echo loaded; else echo "${LOAD_STATE-not-found}"; fi ;;
-            FragmentPath) realpath -e -- "${FRAGMENT:-$link}" ;;
+            FragmentPath) if [[ -f ${FRAGMENT:-$link} ]]; then realpath -e -- "${FRAGMENT:-$link}"; fi ;;
             DropInPaths) echo "${DROP_INS:-}" ;;
             MainPID) if [[ -e $STATE/live ]]; then echo 42; else echo "${MAIN_PID-0}"; fi ;;
             ActiveState) if [[ -e $STATE/live ]]; then echo active; else echo "${ACTIVE_STATE-inactive}"; fi ;;
-            UnitFileState) if [[ -e $STATE/enabled ]]; then echo enabled; else echo "${UNIT_FILE_STATE-linked}"; fi ;;
+            UnitFileState)
+                if [[ -e $STATE/enabled ]]; then echo enabled
+                elif [[ -e $STATE/runtime ]]; then echo enabled-runtime
+                else echo "${UNIT_FILE_STATE-linked}"; fi ;;
             Result) echo success ;;
             *) exit 1 ;;
         esac ;;
@@ -67,12 +71,22 @@ case $1 in
         fi ;;
     stop)
         [[ $* == "stop $unit" ]]
+        if [[ -n ${STOP_ADD:-} ]]; then echo keep > "$STOP_ADD"; fi
+        if [[ -n ${STOP_SWAP:-} ]]; then ln -sfT "$STATE/settings" "$STOP_SWAP"; fi
         if [[ ! -e $STATE/refuse-stop ]]; then rm -f "$STATE/live"; fi ;;
     disable)
-        [[ $* == "disable --no-reload $unit" ]]
-        rm -f "$STATE/enabled"
-        if [[ -e $STATE/disable-unlinks ]]; then rm "$link"; fi ;;
-    daemon-reload) [[ ! -e $STATE/fail-reload ]] ;;
+        # A merely linked unit needs no disable. Persistent disable must come last.
+        if [[ $* == "disable --runtime --no-reload $unit" ]]; then
+            [[ -e $STATE/runtime || -e $STATE/enabled ]]
+            rm -f "$STATE/runtime"
+        else
+            [[ $* == "disable --no-reload $unit" && ! -e $STATE/runtime ]]
+            rm "$STATE/enabled"
+            if [[ -e $STATE/disable-unlinks ]]; then rm "$link"; fi
+        fi ;;
+    daemon-reload)
+        [[ ! -e $STATE/fail-reload ]]
+        if [[ -n ${RELOAD_SWAP:-} ]]; then ln -sfT "$STATE/settings" "$RELOAD_SWAP"; fi ;;
     *) exit 1 ;;
 esac
 EOF
@@ -214,6 +228,43 @@ reject flock -n "$prefix" "$cli" start
 reject env ACTIVE_STATE=activating "$cli" stop
 [[ ! -e $STATE/live ]]
 
+# A manual disable can remove the registration. Only explicit management repairs it.
+rm "$link"
+reject "${add[@]}" --check
+[[ ! -L $link ]]
+"$cli" stop
+[[ $(readlink "$link") == "$dest/$unit" && ! -e $STATE/live ]]
+rm "$link"
+echo '# changed' >> "$dest/$unit"
+reject "$cli" start
+[[ ! -L $link ]]
+cp "$STATE/unit" "$dest/$unit"
+for override in LOAD_STATE=loaded FRAGMENT="$STATE/settings" DROP_INS=override.conf MAIN_PID=43 UNIT_FILE_STATE=enabled; do
+    reject env "$override" "$cli" start
+    [[ ! -L $link && ! -e $STATE/live ]]
+done
+touch "$STATE/live"
+reject "$cli" uninstall
+grep -Fq "systemctl --user status $unit" "$STATE/error"
+[[ ! -L $link && -e $STATE/live && -x $cli ]]
+rm "$STATE/live"
+touch "$STATE/fail-reload"
+reject "$cli" start
+[[ ! -L $link && ! -e $STATE/live ]]
+rm "$STATE/fail-reload"
+reject env RELOAD_SWAP="$link" "$cli" start
+[[ $(readlink "$link") == "$STATE/settings" && ! -e $STATE/live ]]
+rm "$link"
+
+# Another installation may have registered the name while this one was disabled.
+"${add[@]}" --prefix "$tmp/second" >/dev/null
+reject "$cli" start
+reject "${install[@]}" --uninstall
+[[ $(readlink "$link") == "$tmp/second/lib/nosia-nano/$unit" && -x $cli && ! -e $STATE/live ]]
+"$tmp/second/bin/nosia-nano" uninstall >/dev/null
+"${install[@]}" --update >/dev/null
+[[ $(readlink "$link") == "$dest/$unit" ]]
+
 "$cli" start | grep -Fq "$url"
 "$cli" start | grep -Fq "$url"
 reject env OWNER=43 "$cli" start
@@ -224,20 +275,30 @@ reject "${install[@]}" --update
 "$cli" stop
 [[ ! -e $STATE/live ]]
 inode=$(stat -c %i "$link")
-touch "$STATE/enabled"
+touch "$STATE/enabled" "$STATE/runtime"
 "${install[@]}" --update >/dev/null
-[[ $(stat -c %i "$link") == "$inode" && -f $link && ! -e $STATE/live && -e $STATE/enabled ]]
+[[ $(stat -c %i "$link") == "$inode" && -f $link && ! -e $STATE/live && -e $STATE/enabled && -e $STATE/runtime ]]
 "$cli" restart | grep -Fq "$url"
 touch "$STATE/refuse-stop"
 reject "$cli" uninstall
 [[ -x $cli && -f $link && -e $STATE/live && -e $STATE/enabled ]]
 rm "$STATE/refuse-stop"
+# The stop can take minutes. Recheck the package and registration before disable.
+reject env STOP_ADD="$dest/notes" "$cli" uninstall
+grep -Fxq keep "$dest/notes"
+[[ -x $cli && -e $STATE/enabled && -e $STATE/runtime && -f $link ]]
+rm "$dest/notes"
+"$cli" start >/dev/null
+reject env STOP_SWAP="$link" "${install[@]}" --uninstall
+[[ $(readlink "$link") == "$STATE/settings" && -e $STATE/enabled && -e $STATE/runtime && -x $cli ]]
+ln -sfT "$dest/$unit" "$link"
+"$cli" start >/dev/null
 mv "$FIXTURES" "$tmp/saved-model"
 mv "$pkg" "$tmp/saved-release"
 (cd "$HOME" && GPU=none "$cli" uninstall)
 mv "$tmp/saved-release" "$pkg"
 mv "$tmp/saved-model" "$FIXTURES"
-[[ ! -e $STATE/live && ! -e $STATE/enabled && ! -L $cli && ! -L $link && ! -e $dest ]]
+[[ ! -e $STATE/live && ! -e $STATE/enabled && ! -e $STATE/runtime && ! -L $cli && ! -L $link && ! -e $dest ]]
 [[ -s $FIXTURES/params.json && ! -e $STATE/sourced ]]
 cmp "$STATE/settings" "$settings"
 
@@ -267,12 +328,17 @@ grep -Fq 'nosia-nano start' "$STATE/installed"
 [[ -f $link && ! -e $STATE/live ]]
 
 # disable may remove the registration itself. Restore it on a failed reload.
-touch "$STATE/disable-unlinks" "$STATE/fail-reload"
+touch "$STATE/enabled" "$STATE/disable-unlinks" "$STATE/fail-reload"
 reject "${install[@]}" --uninstall
-[[ -x $cli && $(readlink "$link") == "$dest/$unit" ]]
+[[ -x $cli && ! -e $STATE/enabled && $(readlink "$link") == "$dest/$unit" ]]
 rm "$STATE/fail-reload"
+touch "$STATE/runtime"
 "${install[@]}" --uninstall
-[[ ! -L $cli && ! -L $link && ! -e $dest && ! -e $STATE/sourced ]]
+[[ ! -e $STATE/runtime && ! -L $cli && ! -L $link && ! -e $dest && ! -e $STATE/sourced ]]
 cmp "$STATE/settings" "$settings"
 UNIT_FILE_STATE=linked-runtime "${add[@]}" >/dev/null
+# Refuse a command swapped even during the last reload.
+reject env RELOAD_SWAP="$cli" "$cli" uninstall
+[[ $(readlink "$cli") == "$STATE/settings" && -f $dest/$unit ]]
+ln -sfT ../lib/nosia-nano/nosia-nano "$cli"
 "$cli" uninstall >/dev/null
