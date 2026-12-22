@@ -144,14 +144,15 @@ lists the archive you plan to use.
 
 ## Docker Compose
 
-Use the source tree on a Linux ARM64 Spark with a CUDA 13 compatible host
-driver, NVIDIA Container Toolkit, Docker with BuildKit and Compose 2.30+
-(`gpus: all`). The multi-stage build pins Rust and CUDA by image digest.
-It downloads crates from the lock file and builds offline. The final image
-uses the CUDA base runtime and adds cuBLAS, cuBLASLt, the engine and notices.
-No host Rust or CUDA compiler is required. Review the [model license](MODEL-LICENSE.md)
-and obtain the checkpoint separately. Stop any running native server before
-loading a container; the two copies will not fit on one Spark.
+Use `compose.yaml` and `model.sha256` on a Linux ARM64 Spark with a CUDA 13
+compatible host driver, NVIDIA Container Toolkit, Docker and Compose 2.30+
+(`gpus: all`). Compose defaults to `ghcr.io/dilolabs/nosia-nano:10.1.0-512k`
+from GitHub Container Registry. For the 270K image, set `NANO_PROFILE=270k`
+in `.env` before pulling and starting the service.
+
+Review the [model license](MODEL-LICENSE.md) and obtain the checkpoint
+separately. Stop any running native server before loading a container;
+the two copies will not fit on one Spark.
 
 ```bash
 # Point to the directory containing params.json and the four shards.
@@ -164,7 +165,7 @@ mkdir -p -m 700 "$HOME/.config/nosia-nano"
 (umask 077; set -C; openssl rand -hex 32 > "$HOME/.config/nosia-nano/api-key")
 export NANO_UID="$(id -u)" NANO_GID="$(id -g)"
 
-docker compose build
+docker compose pull nano
 docker compose up -d --no-build --wait --wait-timeout 240
 docker compose ps
 curl -fsS http://127.0.0.1:8888/health
@@ -172,9 +173,8 @@ printf 'Authorization: Bearer %s\n' "$(cat "$HOME/.config/nosia-nano/api-key")" 
   curl -fsS -H @- http://127.0.0.1:8888/v1/models
 ```
 
-By default Compose publishes **127.0.0.1:8888** and runs the **512K** build
-with four sessions. For the standard build, use `NANO_PROFILE=270k docker
-compose up -d --build --wait --wait-timeout 240` (eight sessions by default).
+By default Compose publishes **127.0.0.1:8888** and runs the **512K** image
+with four sessions. The **270K** image defaults to eight sessions.
 Keep `NANO_PROFILE`, `MODEL_DIR`, `NANO_UID` and `NANO_GID` in a local `.env`
 for persistent configuration. `NANO_PORT` changes the host port. Use a
 non-root UID that can read the key and all model files. The seven model
@@ -183,7 +183,7 @@ individual read-only bind mounts. Docker resolves snapshot symlinks on the
 host. Recreate the container after replacing any of the mounted files.
 
 For a **trusted LAN only**, add the following to `.env`, using the actual
-server IPv4 address, then run `docker compose up -d --build --wait`:
+server IPv4 address, then repeat the `docker compose up` command above:
 
 ```dotenv
 COMPOSE_FILE=compose.yaml:compose.lan.yaml
@@ -196,6 +196,16 @@ no systemd relay is needed. HTTP exposes the Bearer key and conversations
 in cleartext. Prefer loopback plus `ssh -N -L 18888:127.0.0.1:8888 user@spark`
 and `http://127.0.0.1:18888/v1` on untrusted networks, or terminate TLS
 before the API. Do not expose this service directly to the Internet.
+
+### Local Docker builds
+
+Compose appends `-<profile>` to `NANO_IMAGE_PREFIX`. To build from source
+with BuildKit, set `NANO_IMAGE_PREFIX=nosia-nano:local` in `.env` and replace
+`docker compose pull nano` with `docker compose build nano`. This keeps
+local builds separate from pulled images. The multi-stage build pins Rust
+and CUDA by digest, downloads crates from the lock file and compiles offline.
+The final image includes the CUDA runtime, cuBLAS, cuBLASLt, the engine and
+notices. No host Rust or CUDA compiler is required.
 
 ### Revision-tagged Docker images
 
@@ -251,10 +261,12 @@ with token IDs; CLI text prompts are limited to 64 KiB.
 
 The `paged-context` build permits 1,048,576 tokens including output, with
 `NANO_SESSIONS=1` or `2` (default 2). It needs a GB10 driver with CUDA virtual
-memory management. Build it from source with `cargo build --release --frozen
---features paged-context`, separately from `long-context`, or use Docker:
+memory management. The 1M profile is not published on GHCR. Build it with
+`cargo build --release --frozen --features paged-context`, separately from
+`long-context`, or build a local Docker image:
 
 ```bash
+export NANO_IMAGE_PREFIX=nosia-nano:local
 NANO_PROFILE=1m-experimental docker compose build nano
 MODEL_DIR="$MODEL_DIR" bash tests/paged.sh
 ```
@@ -849,9 +861,16 @@ python3 tests/temperature.py                # sampling, mixed requests and cache
 python3 tests/advanced.py                   # schemas, tools, logprobs, Responses and edits
 ```
 
-For Docker, build both images with `NANO_PROFILE=270k docker compose build`
-and `NANO_PROFILE=512k docker compose build`, then run `bash tests/docker.sh`
-with `MODEL_DIR` set.
+For Docker, check image names offline, then build and test both stable
+profiles with `MODEL_DIR` set:
+
+```bash
+bash tests/images.sh
+export NANO_IMAGE_PREFIX=nosia-nano:local
+NANO_PROFILE=270k docker compose build nano
+NANO_PROFILE=512k docker compose build nano
+bash tests/docker.sh
+```
 
 HTTP checks default to `http://127.0.0.1:8888/v1`. Set `NANO_BASE_URL` to
 use another endpoint. For Compose, also export

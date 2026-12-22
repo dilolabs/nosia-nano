@@ -13,7 +13,7 @@ assert service["ports"][0]["host_ip"]=="127.0.0.1"
 assert service["read_only"] and service["cap_drop"]==["ALL"]
 assert len(service["volumes"])==8 and all(v["read_only"] for v in service["volumes"])
 assert service["build"]["args"]["PROFILE"]=="1m-experimental"
-assert service["image"]=="nosia-nano:10.1.0-1m-experimental"
+assert service["image"].endswith("-1m-experimental")
 assert service["environment"].get("NANO_SESSIONS") is None
 '
 image=$(docker compose -f compose.yaml config --images)
