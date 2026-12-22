@@ -224,7 +224,11 @@ if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
     set -euo pipefail
     case ${1:-}:$# in
         probe:2) nano_probe "$2" ;;
-        ready:1) until nano_probe "${MAINPID:?}"; do sleep 1; done ;;
+        ready:1)
+            until nano_probe "${MAINPID:?}"; do
+                kill -0 "$MAINPID" 2>/dev/null || exit 1
+                sleep 1
+            done ;;
         run:1) exec "$(dirname -- "$0")/nosia-nano" serve "${NANO_PORT:-8888}" ;;
         *) exit 2 ;;
     esac

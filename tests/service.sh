@@ -6,6 +6,7 @@ pkg=$1 tmp=$2 root=$3
 export XDG_CONFIG_HOME="$tmp/config" XDG_RUNTIME_DIR="$tmp/run" STATE="$tmp/state"
 mkdir -m 700 "$XDG_CONFIG_HOME" "$XDG_RUNTIME_DIR" "$STATE" "$STATE/bin"
 export PATH="$STATE/bin:$PATH"
+export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
 unset OWNER SOCKET NEXT_OWNER NEXT_SOCKET SHARED EXTRA_LISTENER HTTP_STATUS NANO_PORT READY_URL
 unset LOAD_STATE DROP_INS FRAGMENT ACTIVE_STATE MAIN_PID UNIT_FILE_STATE
 unset STOP_ADD STOP_SWAP RELOAD_SWAP
@@ -53,8 +54,12 @@ case $1 in
             LoadState) if [[ -f $link ]]; then echo loaded; else echo "${LOAD_STATE-not-found}"; fi ;;
             FragmentPath) if [[ -f ${FRAGMENT:-$link} ]]; then realpath -e -- "${FRAGMENT:-$link}"; fi ;;
             DropInPaths) echo "${DROP_INS:-}" ;;
-            MainPID) if [[ -e $STATE/live ]]; then echo 42; else echo "${MAIN_PID-0}"; fi ;;
-            ActiveState) if [[ -e $STATE/live ]]; then echo active; else echo "${ACTIVE_STATE-inactive}"; fi ;;
+            MainPID) if [[ -e $STATE/live || -e $STATE/activating ]]; then echo 42; else echo "${MAIN_PID-0}"; fi ;;
+            ActiveState)
+                if [[ -e $STATE/activating ]]; then echo activating
+                elif [[ -e $STATE/deactivating ]]; then echo deactivating
+                elif [[ -e $STATE/live ]]; then echo active
+                else echo "${ACTIVE_STATE-inactive}"; fi ;;
             UnitFileState)
                 if [[ -e $STATE/enabled ]]; then echo enabled
                 elif [[ -e $STATE/runtime ]]; then echo enabled-runtime
@@ -63,7 +68,13 @@ case $1 in
             *) exit 1 ;;
         esac ;;
     start)
-        [[ $* == "start $unit" ]]
+        [[ $* == "start $unit" && ! -e $STATE/activating ]]
+        if [[ -e $STATE/interrupt-next ]]; then
+            mv "$STATE/interrupt-next" "$STATE/activating"
+            exit 130
+        fi
+        if [[ -e $STATE/fail-next ]]; then rm "$STATE/fail-next"; exit 1; fi
+        [[ ! -e $STATE/fail-start ]]
         if [[ ! -e $STATE/live ]]; then
             file=$(realpath -e -- "$link")
             MAINPID=42 timeout 5 bash "${file%/*}/service.sh" ready >/dev/null
@@ -71,9 +82,14 @@ case $1 in
         fi ;;
     stop)
         [[ $* == "stop $unit" ]]
+        if [[ -e $STATE/interrupt-stop ]]; then
+            mv "$STATE/interrupt-stop" "$STATE/deactivating"
+            exit 130
+        fi
         if [[ -n ${STOP_ADD:-} ]]; then echo keep > "$STOP_ADD"; fi
         if [[ -n ${STOP_SWAP:-} ]]; then ln -sfT "$STATE/settings" "$STOP_SWAP"; fi
-        if [[ ! -e $STATE/refuse-stop ]]; then rm -f "$STATE/live"; fi ;;
+        if [[ -e $STATE/activating && -e $STATE/refuse-cancel ]]; then exit 0; fi
+        if [[ ! -e $STATE/refuse-stop ]]; then rm -f "$STATE/live" "$STATE/activating" "$STATE/deactivating"; fi ;;
     disable)
         # A merely linked unit needs no disable. Persistent disable must come last.
         if [[ $* == "disable --runtime --no-reload $unit" ]]; then
@@ -85,12 +101,14 @@ case $1 in
             if [[ -e $STATE/disable-unlinks ]]; then rm "$link"; fi
         fi ;;
     daemon-reload)
+        if [[ -e $STATE/fail-next-reload ]]; then rm "$STATE/fail-next-reload"; exit 1; fi
         [[ ! -e $STATE/fail-reload ]]
         if [[ -n ${RELOAD_SWAP:-} ]]; then ln -sfT "$STATE/settings" "$RELOAD_SWAP"; fi ;;
     *) exit 1 ;;
 esac
 EOF
 chmod +x "$STATE/bin/"{ss,curl,systemctl}
+[[ $(command -v systemctl) == "$STATE/bin/systemctl" ]]
 
 reject() {
     if "$@" </dev/null > "$STATE/error" 2>&1; then
@@ -127,8 +145,12 @@ actual=$(SOCKET=192.0.2.1:9000 READY_URL=http://192.0.2.1:9000 "${probe[@]}")
 [[ $actual == http://192.0.2.1:9000/v1 ]]
 
 touch "$STATE/starting"
-MAINPID=54 OWNER=54 timeout 5 "${service[@]}" ready > /dev/null
+MAINPID=$$ OWNER=$$ timeout 5 "${service[@]}" ready > /dev/null
 [[ ! -e $STATE/starting ]]
+# ExecStartPost must fail promptly if the main process already exited.
+status=0
+MAINPID=99999999 timeout 3 "${service[@]}" ready >/dev/null || status=$?
+[[ $status == 1 ]] || { echo "Expected ready to exit 1, got $status" >&2; exit 1; }
 
 # The launcher must inherit the PID systemd tracks.
 cp "$root/scripts/service.sh" "$STATE/"
@@ -269,7 +291,6 @@ reject "${install[@]}" --uninstall
 "$cli" start | grep -Fq "$url"
 reject env OWNER=43 "$cli" start
 grep -Fq "journalctl --user -u $unit" "$STATE/error"
-reject "${install[@]}" --update
 [[ -e $STATE/live ]]
 "$cli" stop
 "$cli" stop
@@ -337,6 +358,145 @@ touch "$STATE/runtime"
 [[ ! -e $STATE/runtime && ! -L $cli && ! -L $link && ! -e $dest && ! -e $STATE/sourced ]]
 cmp "$STATE/settings" "$settings"
 UNIT_FILE_STATE=linked-runtime "${add[@]}" >/dev/null
+
+# Exercise updates against a running, enabled registration with distinct releases.
+release() {
+    cp "$STATE/$1" "$pkg/bin/nosia-nano"
+    (cd "$pkg" && sha256sum bin/nosia-nano > binary.sha256)
+}
+expect_actions() {
+    local action
+    awk '$1 != "show" {print $1}' "$STATE/commands" |
+        diff -u <(for action; do echo "$action"; done) -
+    : > "$STATE/commands"
+}
+expect_previous_ready() {
+    cmp "$STATE/old" "$dest/engine"
+    [[ -e $STATE/live && -e $STATE/enabled && ! -e $STATE/activating && ! -e $STATE/deactivating ]]
+    grep -Fxq "Previous service ready: $url" "$STATE/error"
+}
+expect_recovery_files() {
+    local recovery
+    if grep -Fq 'Previous service ready' "$STATE/error"; then exit 1; fi
+    recovery=$(sed -n 's/^Recovery files: //p' "$STATE/error")
+    [[ $recovery == "$prefix/lib/.nosia-nano."* && -d $recovery ]]
+    cmp "$STATE/$1" "$recovery/$1/engine"
+}
+
+update=("${install[@]}" --update)
+touch "$STATE/enabled"
+"$cli" start >/dev/null
+cp "$pkg/bin/nosia-nano" "$STATE/old"
+cp "$STATE/old" "$STATE/new"
+echo '# new engine' >> "$STATE/new"
+release new
+: > "$STATE/commands"
+reject env CONTEXT=524288 "${update[@]}"
+grep -Fq 'Engine context does not match' "$STATE/error" || { cat "$STATE/error" >&2; exit 1; }
+expect_actions
+cmp "$STATE/old" "$dest/engine"
+[[ -e $STATE/live && -e $STATE/enabled ]]
+
+touch "$STATE/refuse-stop"
+reject "${update[@]}"
+expect_actions stop
+cmp "$STATE/old" "$dest/engine"
+[[ -e $STATE/live ]]
+rm "$STATE/refuse-stop"
+
+# A long drain can invalidate checks made before stopping.
+reject env STOP_ADD="$dest/notes" "${update[@]}"
+expect_actions stop
+grep -Fxq keep "$dest/notes"
+cmp "$STATE/old" "$dest/engine"
+rm "$dest/notes"
+"$cli" start >/dev/null
+reject env STOP_SWAP="$link" "${update[@]}"
+expect_actions start stop
+[[ $(readlink "$link") == "$STATE/settings" ]]
+cmp "$STATE/old" "$dest/engine"
+ln -sfT "$dest/$unit" "$link"
+"$cli" start >/dev/null
+expect_actions start
+
+# Terminate the installer immediately after each successful rename.
+cat > "$STATE/bin/mv" <<'EOF'
+#!/bin/bash
+set -eu
+/bin/mv "$@"
+if [[ $1 == -T && ${2##*/} == "$INTERRUPT_MOVE" ]]; then kill -TERM "$PPID"; fi
+EOF
+chmod +x "$STATE/bin/mv"
+for source in nosia-nano new; do
+    reject env INTERRUPT_MOVE="$source" "${update[@]}"
+    expect_actions stop daemon-reload start
+    expect_previous_ready
+done
+rm "$STATE/bin/mv"
+
+# Finish a pending stop before starting the previous engine again.
+touch "$STATE/interrupt-stop"
+reject "${update[@]}"
+expect_actions stop stop start
+expect_previous_ready
+
+# A start client can exit before systemd has finished starting the engine.
+for failure in fail-next interrupt-next fail-next-reload; do
+    touch "$STATE/$failure"
+    reject "${update[@]}"
+    if [[ $failure == fail-next-reload ]]; then
+        expect_actions stop daemon-reload daemon-reload start
+    else
+        expect_actions stop daemon-reload start stop daemon-reload start
+    fi
+    expect_previous_ready
+done
+
+"${update[@]}" --service > "$STATE/installed"
+expect_actions stop daemon-reload start
+grep -Fxq "Service ready: $url" "$STATE/installed"
+cmp "$STATE/new" "$dest/engine"
+[[ -e $STATE/live && -e $STATE/enabled ]]
+"$cli" stop
+expect_actions stop
+release old
+for override in ACTIVE_STATE=activating ACTIVE_STATE=deactivating ACTIVE_STATE= MAIN_PID=42; do
+    reject env "$override" "${update[@]}"
+    expect_actions
+    cmp "$STATE/new" "$dest/engine"
+done
+for state in failed inactive; do
+    ACTIVE_STATE=$state "${update[@]}" >/dev/null
+    expect_actions daemon-reload
+    cmp "$STATE/old" "$dest/engine"
+    [[ ! -e $STATE/live && -e $STATE/enabled ]]
+done
+
+# If even the old engine won't start, keep the failed release for diagnosis.
+release new
+"$cli" start >/dev/null
+expect_actions start
+touch "$STATE/fail-start"
+reject "${update[@]}"
+expect_actions stop daemon-reload start stop daemon-reload start
+cmp "$STATE/old" "$dest/engine"
+[[ ! -e $STATE/live && -e $STATE/enabled ]]
+expect_recovery_files new
+rm "$STATE/fail-start"
+
+# Never put the old files back under an engine that could still be starting.
+"$cli" start >/dev/null
+expect_actions start
+touch "$STATE/interrupt-next" "$STATE/refuse-cancel"
+reject "${update[@]}"
+expect_actions stop daemon-reload start stop
+[[ -e $STATE/activating && -e $STATE/enabled ]]
+cmp "$STATE/new" "$dest/engine"
+expect_recovery_files old
+rm "$STATE/refuse-cancel"
+"$STATE/bin/systemctl" --user stop "$unit"
+release old
+
 # Refuse a command swapped even during the last reload.
 reject env RELOAD_SWAP="$cli" "$cli" uninstall
 [[ $(readlink "$cli") == "$STATE/settings" && -f $dest/$unit ]]

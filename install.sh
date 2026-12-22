@@ -112,7 +112,6 @@ if (( service )); then
             nano_owned || die "Cannot verify $unit; --update can restore a missing registration"
         else
             nano_require_unit
-            nano_stopped || die "Stop $unit before updating"
         fi
     else
         [[ ! -e $unit_link && ! -L $unit_link ]] || die "Existing unit: $unit_link"
@@ -276,18 +275,53 @@ echo "Checking model SHA-256 ($model)…"
 (cd "$model" && sha256sum --strict -c "$root/model.sha256") || die "Expected checkpoint $revision. Check --model-dir."
 mkdir -p -- "$prefix/bin" "$prefix/lib"
 stage=$(mktemp -d "$prefix/lib/.nosia-nano.XXXXXXXX")
-switched=0 new_cli=0 new_unit=0
+pending=0 running=0 activating=0 new_cli=0 new_unit=0
+recover() {
+    local reload=0 previous_url
+    # A client can exit while systemd is still starting or draining the engine.
+    if (( activating )) || { (( running )) && nano_is ActiveState deactivating; }; then
+        nano_owned && nano_ctl stop "$unit" && nano_stopped || return 1
+    fi
+    if (( new_unit )) && nano_link_is "$unit_link" "$dest/$unit"; then rm -- "$unit_link" || return 1; fi
+    if (( new_cli )) && nano_link_is "$cli" "$link"; then rm -- "$cli" || return 1; fi
+
+    # Either rename could have completed just before a signal was delivered.
+    (nano_check_prefix) || return 1
+    if [[ ! -d $stage/new ]]; then
+        mv -T "$dest" "$stage/new" || return 1
+        reload=$service
+    fi
+    if [[ -d $stage/old ]]; then
+        [[ ! -e $dest && ! -L $dest ]] && mv -T "$stage/old" "$dest" || return 1
+        reload=$service
+    fi
+    if (( reload )); then nano_ctl daemon-reload || return 1; fi
+    if (( registered )); then nano_owned || return 1; fi
+    if (( running )); then
+        if (( !reload )) && nano_is ActiveState active; then return 0; fi
+        nano_stopped && previous_url=$(nano_start) || return 1
+        echo "Previous service ready: $previous_url" >&2
+    fi
+}
 cleanup() {
-    if (( $? != 0 )); then
-        if (( new_unit )) && nano_link_is "$unit_link" "$dest/$unit"; then rm -- "$unit_link"; fi
-        if (( new_cli )) && nano_link_is "$cli" "$link"; then rm -- "$cli"; fi
-        if (( switched )); then mv -T "$dest" "$stage/new"; fi
-        if [[ -d $stage/old ]]; then mv -T "$stage/old" "$dest"; fi
-        if (( service && switched )); then nano_ctl daemon-reload || :; fi
+    trap '' INT TERM
+    if (( pending )) && ! recover; then
+        echo "nosia-nano: Recovery failed. Check $dest before retrying." >&2
+        echo "Recovery files: $stage" >&2
+        if [[ -d $stage/old ]]; then
+            echo "Verify the engine has stopped before restoring $stage/old to $dest." >&2
+        fi
+        if (( service )); then
+            echo "Check 'journalctl --user -u $unit' and run 'systemctl --user daemon-reload' after repairs." >&2
+            if (( running )); then printf 'Restart with: %q start\n' "$cli" >&2; fi
+        fi
+        return
     fi
     rm -rf -- "$stage"
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 mkdir "$stage/new"
 install -m 755 "$engine" "$stage/new/engine"
 install -m 755 "$root/scripts/nosia-nano" "$stage/new/nosia-nano"
@@ -303,29 +337,54 @@ printf '%s\n' "$CUDA_HOME" > "$stage/new/cuda-dir"
 printf '%s\n' "$nano_layout" > "$stage/new/.nosia-install"
 if (( service )); then nano_unit > "$stage/new/$unit"; fi
 "$stage/new/nosia-nano" inspect
+
+nano_check_prefix
+if (( registered )); then
+    nano_owned || nano_fail "Registration changed while preparing $unit"
+    state=$(nano_get ActiveState) || nano_fail "Cannot query $unit"
+    case $state in
+        active) running=1 ;;
+        inactive|failed) nano_is MainPID 0 || nano_fail "Cannot confirm $unit has stopped" ;;
+        *) nano_fail "Cannot update $unit in state '$state'" ;;
+    esac
+fi
+pending=1
+if (( running )); then
+    nano_stop || nano_fail "Cannot stop $unit"
+    # The drain can take minutes. Verify the package and registration again.
+    nano_check_prefix
+    if ! nano_owned || ! nano_stopped; then nano_fail "Service changed while stopping $unit"; fi
+fi
 if [[ -d $dest ]]; then mv -T "$dest" "$stage/old"; fi
 mv -T "$stage/new" "$dest"
-switched=1
 if ! nano_link_is "$cli" "$link"; then
-    ln -sT -- "$link" "$cli"
     new_cli=1
+    ln -sT -- "$link" "$cli"
 fi
 if (( service )); then
     if (( !registered )); then
         mkdir -p -- "${unit_link%/*}"
-        ln -sT -- "$dest/$unit" "$unit_link"
+        [[ ! -e $unit_link && ! -L $unit_link ]] || die "Existing unit: $unit_link"
         new_unit=1
+        ln -sT -- "$dest/$unit" "$unit_link"
     fi
     nano_ctl daemon-reload || die 'Cannot reload the systemd user manager'
     nano_owned || die "Cannot verify $unit"
     if (( new_unit )); then
         nano_disabled || die "Expected $unit to be disabled on first registration"
         nano_inactive || die "Expected $unit to be inactive on first registration"
+    elif (( running )); then
+        activating=1
+        url=$(nano_start) || nano_fail "Cannot start the updated $unit"
     fi
 fi
+# A closed output pipe must not roll back a completed installation.
+pending=0
 echo "Installed $cli"
 printf 'Check: %q doctor\n' "$cli"
-if (( service )); then
+if (( running )); then
+    echo "Service ready: $url"
+elif (( service )); then
     if [[ $(command -v nosia-nano) -ef $cli ]]; then
         echo 'Start: nosia-nano start'
     else
