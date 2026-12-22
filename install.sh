@@ -275,9 +275,29 @@ echo "Checking model SHA-256 ($model)…"
 (cd "$model" && sha256sum --strict -c "$root/model.sha256") || die "Expected checkpoint $revision. Check --model-dir."
 mkdir -p -- "$prefix/bin" "$prefix/lib"
 stage=$(mktemp -d "$prefix/lib/.nosia-nano.XXXXXXXX")
-pending=0 running=0 activating=0 new_cli=0 new_unit=0
+pending=0 running=0 activating=0 new_cli=0 new_unit=0 start_client=''
+start_candidate() {
+    local status=0
+    # Defer signals until we know the PID of the systemctl client itself.
+    trap 'status=130' INT
+    trap 'status=143' TERM
+    systemctl --user start "$unit" >/dev/null &
+    start_client=$!
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    (( status == 0 )) || exit "$status"
+
+    # Bash can interrupt wait even when only the installer received the signal.
+    wait "$start_client" || status=$?
+    start_client=''
+    (( status == 0 )) && nano_owned && url=$(nano_ready_url)
+}
 recover() {
     local reload=0 previous_url
+    if [[ -n $start_client ]]; then
+        kill -TERM "$start_client" 2>/dev/null || :
+        wait "$start_client" 2>/dev/null || :
+    fi
     # A client can exit while systemd is still starting or draining the engine.
     if (( activating )) || { (( running )) && nano_is ActiveState deactivating; }; then
         nano_owned && nano_ctl stop "$unit" || return 1
@@ -289,6 +309,9 @@ recover() {
     # Either rename could have completed just before a signal was delivered.
     (nano_check_prefix) || return 1
     if [[ ! -d $stage/new ]]; then
+        # A reload can fail before activation. Check the files independently of the manager.
+        if (( service )); then nano_pristine_unit || return 1; fi
+        if (( registered )); then nano_link_is "$unit_link" "$dest/$unit" || return 1; fi
         mv -T "$dest" "$stage/new" || return 1
         reload=$service
     fi
@@ -300,7 +323,7 @@ recover() {
     if (( registered )); then nano_owned || return 1; fi
     if (( running )); then
         if (( !reload )) && nano_is ActiveState active; then return 0; fi
-        nano_stopped && previous_url=$(nano_start) || return 1
+        nano_stopped && previous_url=$(nano_start) && nano_owned || return 1
         echo "Previous service ready: $previous_url" >&2
     fi
 }
@@ -376,7 +399,7 @@ if (( service )); then
         nano_inactive || die "Expected $unit to be inactive on first registration"
     elif (( running )); then
         activating=1
-        url=$(nano_start) || nano_fail "Cannot start the updated $unit"
+        start_candidate || nano_fail "Cannot start the updated $unit"
     fi
 fi
 # A closed output pipe must not roll back a completed installation.

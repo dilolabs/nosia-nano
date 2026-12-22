@@ -132,11 +132,13 @@ nano_stop() {
     esac
 }
 
-nano_start() {
+nano_ready_url() {
     local pid url
-    nano_ctl start "$unit" && pid=$(nano_get MainPID) && url=$(nano_probe "$pid") &&
+    pid=$(nano_get MainPID) && url=$(nano_probe "$pid") &&
         nano_is MainPID "$pid" && nano_is ActiveState active && echo "$url"
 }
+
+nano_start() { nano_ctl start "$unit" && nano_ready_url; }
 
 nano_unregister() {
     local state

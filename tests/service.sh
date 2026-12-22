@@ -69,6 +69,14 @@ case $1 in
         esac ;;
     start)
         [[ $* == "start $unit" && ! -e $STATE/activating ]]
+        if [[ -p $STATE/block-next ]]; then
+            mv "$STATE/block-next" "$STATE/activating"
+            trap 'touch "$STATE/client-cancelled"; exit 143' TERM
+            echo "$$" > "$STATE/client-ready"
+            read -r -t 5 _ <> "$STATE/activating" || :
+            touch "$STATE/client-timeout"
+            exit 1
+        fi
         if [[ -e $STATE/interrupt-next ]]; then
             mv "$STATE/interrupt-next" "$STATE/activating"
             exit 130
@@ -107,6 +115,10 @@ case $1 in
     daemon-reload)
         if [[ -e $STATE/fail-next-reload ]]; then rm "$STATE/fail-next-reload"; exit 1; fi
         [[ ! -e $STATE/fail-reload ]]
+        if [[ -e $STATE/edit-on-reload ]]; then
+            rm "$STATE/edit-on-reload"
+            echo '# user edits' >> "$link"
+        fi
         if [[ -n ${RELOAD_SWAP:-} ]]; then ln -sfT "$STATE/settings" "$RELOAD_SWAP"; fi ;;
     *) exit 1 ;;
 esac
@@ -456,6 +468,20 @@ for failure in fail-next interrupt-next fail-next-reload; do
     expect_previous_ready
 done
 
+# Signal only the installer once its client is waiting on the pending start.
+mkfifo "$STATE/block-next" "$STATE/client-ready"
+"${update[@]}" </dev/null > "$STATE/error" 2>&1 &
+installer_pid=$!
+read -r -t 10 client_pid <> "$STATE/client-ready"
+[[ $installer_pid != "$$" && $installer_pid != "$client_pid" ]]
+kill -TERM "$installer_pid"
+status=0
+wait "$installer_pid" || status=$?
+if [[ -e $STATE/client-timeout ]]; then echo 'Installer waited for the start timeout' >&2; exit 1; fi
+[[ $status == 143 && -e $STATE/client-cancelled && ! -d /proc/$client_pid ]]
+expect_actions stop daemon-reload start stop daemon-reload start
+expect_previous_ready
+
 "${update[@]}" --service > "$STATE/installed"
 expect_actions stop daemon-reload start
 grep -Fxq "Service ready: $url" "$STATE/installed"
@@ -488,24 +514,34 @@ cmp "$STATE/old" "$dest/engine"
 expect_recovery_files new
 rm "$STATE/fail-start"
 
-# Cancellation can finish successfully after someone changed the candidate unit.
-for change in edit-on-cancel swap-on-cancel; do
+# A reload or a blocking stop can give someone time to change the candidate unit.
+for change in edit-on-reload swap-on-reload edit-on-cancel swap-on-cancel; do
     "$cli" start >/dev/null
     expect_actions start
-    touch "$STATE/interrupt-next" "$STATE/$change"
-    reject "${update[@]}"
-    expect_actions stop daemon-reload start stop
+    if [[ $change == *-on-reload ]]; then
+        if [[ $change == edit-on-reload ]]; then
+            touch "$STATE/edit-on-reload"
+            reject "${update[@]}"
+        else
+            reject env RELOAD_SWAP="$link" "${update[@]}"
+        fi
+        expect_actions stop daemon-reload
+    else
+        touch "$STATE/interrupt-next" "$STATE/$change"
+        reject "${update[@]}"
+        expect_actions stop daemon-reload start stop
+        rm "$STATE/$change"
+    fi
     [[ ! -e $STATE/activating && ! -e $STATE/live && -e $STATE/enabled ]]
     cmp "$STATE/new" "$dest/engine"
     expect_recovery_files old
-    if [[ $change == edit-on-cancel ]]; then
+    if [[ $change == edit-* ]]; then
         grep -Fxq '# user edits' "$link"
         cp "$STATE/unit" "$link"
     else
         [[ $(readlink "$link") == "$STATE/settings" ]]
         ln -sfT "$dest/$unit" "$link"
     fi
-    rm "$STATE/$change"
     cp "$STATE/old" "$dest/engine"
 done
 
