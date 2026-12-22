@@ -109,8 +109,8 @@ main() {
     fi
     if (( $# )); then
         [[ -f $dest/nosia-nano.service ]] || die 'No installed service to update'
-        # We have the installation identity. Release the pinned helper and prefix lock.
-        exec 8<&- 9<&-
+        # Release the prefix lock only after recording the installation identity.
+        exec 9<&-
     fi
 
     latest=$(fetch --output /dev/null --write-out '%{url_effective}' "$base/latest")

@@ -119,12 +119,17 @@ cmp "$script" "$dest/release.sh"
 reject "$cli" update extra
 reject env DROP_INS=foreign.conf "$cli" update
 
-# The systemd ownership queries can block while the updater is replaced.
+# The systemd ownership queries can block while the updater is replaced or edited.
 printf 'touch %q\n' "$STATE/untrusted" > "$STATE/foreign-helper"
-for kind in link file; do
-    if [[ $kind == link ]]; then ln -s "$STATE/foreign-helper" "$STATE/next-helper"
-    else cp "$STATE/foreign-helper" "$STATE/next-helper"; fi
-    reject "$cli" update
+for kind in link file copy rewrite; do
+    case $kind in
+        link) ln -s "$STATE/foreign-helper" "$STATE/next-helper" ;;
+        copy) cp "$script" "$STATE/next-helper" ;;
+        *) cp "$STATE/foreign-helper" "$STATE/next-helper" ;;
+    esac
+    inode=$(stat -c %i "$dest/release.sh")
+    reject env HELPER_CHANGE="$kind" "$cli" update
+    if [[ $kind == rewrite ]]; then [[ $(stat -c %i "$dest/release.sh") == "$inode" ]]; fi
     [[ ! -e $STATE/next-helper && ! -e $STATE/untrusted && ! -s $STATE/requests ]]
     rm "$dest/release.sh"
     cp "$script" "$dest/release.sh"

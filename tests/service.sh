@@ -52,7 +52,12 @@ case $1 in
         [[ $# == 5 && $2 == -p && $4 == --value && $5 == "$unit" ]]
         if [[ $3 == DropInPaths && -e $STATE/next-helper ]]; then
             file=$(realpath -e -- "$link")
-            mv -T "$STATE/next-helper" "${file%/*}/release.sh"
+            if [[ ${HELPER_CHANGE:-} == rewrite ]]; then
+                cat "$STATE/next-helper" > "${file%/*}/release.sh"
+                rm "$STATE/next-helper"
+            else
+                mv -T "$STATE/next-helper" "${file%/*}/release.sh"
+            fi
         fi
         case $3 in
             LoadState) if [[ -f $link ]]; then echo loaded; else echo "${LOAD_STATE-not-found}"; fi ;;
