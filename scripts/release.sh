@@ -11,14 +11,20 @@ fetch() {
 }
 
 check_layout() (
-    local dest=$1 file
-    [[ -d $dest && ! -L $dest ]] || die "Unmanaged installation: $dest"
+    local dest=$1 marker=$1/.nosia-install file
+    [[ -d $dest && ! -L $dest && -f $marker && ! -L $marker ]] || die "Unmanaged installation: $dest"
+    if [[ -s $marker ]]; then
+        cmp -s "$marker" - <<< 'nosia-nano-v1' || die "Unknown installation layout: $dest"
+    elif [[ -e $dest/service.sh || -e $dest/nosia-nano.service ]]; then
+        die "Unexpected service files in legacy installation: $dest"
+    fi
+    [[ ! -e $dest/release.sh || -f $dest/nosia-nano.service ]] || die "Unmanaged file: $dest/release.sh"
     shopt -s dotglob nullglob
     for file in "$dest"/*; do
         [[ -f $file && ! -L $file ]] || die "Unexpected entry: $file"
     done
-    cmp -s "$dest/.nosia-install" - <<< 'nosia-nano-v1' || die "Unknown installation layout: $dest"
-    [[ -x $dest/nosia-nano && -s $dest/profile ]] || die "Incomplete installation: $dest"
+    [[ -x $dest/nosia-nano && -s $dest/profile && -s $dest/sessions &&
+       -s $dest/model-dir && -s $dest/cuda-dir ]] || die "Incomplete installation: $dest"
 )
 
 download() {
@@ -71,7 +77,7 @@ check_release() {
 
 main() {
     local prefix=$HOME/.local installed='' flavor=linux-aarch64 input=/dev/null
-    local dest cli reported latest tag version newest name root
+    local dest cli latest tag version newest name root
     if (( $# )); then
         [[ $# == 2 && $1 == --update && $2 == /* ]] || die 'Usage: release.sh [--update PREFIX]'
         prefix=$2
@@ -82,19 +88,18 @@ main() {
     dest=$prefix/lib/nosia-nano
     cli=$prefix/bin/nosia-nano
     local args=(--prefix "$prefix" --service)
-    if [[ -e $cli || -L $cli ]]; then
+    NANO_RELEASE_FROM=fresh
+    if [[ -e $dest || -L $dest || -e $cli || -L $cli ]]; then
         readlink -- "$cli" | cmp -s - <(echo '../lib/nosia-nano/nosia-nano') ||
             die "Unrelated command: $cli"
-    fi
-    NANO_RELEASE_FROM=fresh
-    if [[ -e $dest || -L $dest ]]; then
         check_layout "$dest"
         NANO_RELEASE_FROM=$(stat -Lc '%d:%i' "$dest")
         unset MODEL_DIR CUDA_HOME NANO_SESSIONS
         export HF_HUB_OFFLINE=1
-        reported=$("$dest/nosia-nano" --version)
-        [[ $reported =~ ^nosia-nano\ ($version_pattern)$ ]] || die 'Unknown installed version'
-        installed=${BASH_REMATCH[1]}
+        # Both native launcher layouts use this exact line. Read it without running the file.
+        installed=$(LC_ALL=C sed -nE "s/^    --version[|]-V[)] echo 'nosia-nano ($version_pattern)'; exit ;;$/\\1/p" \
+            "$dest/nosia-nano")
+        [[ $installed =~ ^$version_pattern$ ]] || die 'Unknown installed version'
         case $(<"$dest/profile") in
             270k) ;;
             512k) flavor=source ;;
@@ -102,7 +107,11 @@ main() {
         esac
         args+=(--update)
     fi
-    if (( $# )) && [[ ! -f $dest/nosia-nano.service ]]; then die 'No installed service to update'; fi
+    if (( $# )); then
+        [[ -f $dest/nosia-nano.service ]] || die 'No installed service to update'
+        # We have the installation identity. Release the pinned helper and prefix lock.
+        exec 8<&- 9<&-
+    fi
 
     latest=$(fetch --output /dev/null --write-out '%{url_effective}' "$base/latest")
     tag=${latest#"$base/tag/"}

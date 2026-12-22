@@ -60,8 +60,18 @@ done
 (( !offline || !download )) || die '--download and --offline conflict'
 (( remove + update + check <= 1 )) || die 'Choose one of --check, --update or --uninstall'
 (( !check || !download )) || die '--check never downloads'
-# Preserve trailing newlines so nano_paths can reject them.
-IFS= read -r -d '' prefix < <(realpath -mz -- "$prefix")
+resolve_prefix() {
+    local resolved
+    # Preserve trailing newlines so nano_paths can reject them.
+    IFS= read -r -d '' resolved < <(realpath -mz -- "$prefix")
+    # The downloader already supplied a canonical prefix. Never follow a new link.
+    if [[ -v NANO_RELEASE_FROM ]]; then
+        [[ $resolved == "$prefix" && ! -L $prefix/bin && ! -L $prefix/lib ]] ||
+            die "Installation path changed: $prefix"
+    fi
+    prefix=$resolved
+}
+resolve_prefix
 # shellcheck source=scripts/service.sh
 source "$root/scripts/service.sh"
 nano_paths
@@ -94,6 +104,10 @@ check_external_path() {
 }
 check_installation() {
     local identity=fresh
+    if [[ -v NANO_RELEASE_FROM ]]; then
+        resolve_prefix
+        [[ $prefix -ef /proc/self/fd/9 ]] || die "Installation prefix changed: $prefix"
+    fi
     nano_check_prefix
     # A release download runs without the prefix lock. Reject a stale decision.
     if [[ -v NANO_RELEASE_FROM ]]; then
@@ -282,6 +296,7 @@ model=$(realpath -e -- "$model")
 check_external_path "$model" 'the model'
 echo "Checking model SHA-256 ($model)…"
 (cd "$model" && sha256sum --strict -c "$root/model.sha256") || die "Expected checkpoint $revision. Check --model-dir."
+if [[ -v NANO_RELEASE_FROM ]]; then check_installation; fi
 mkdir -p -- "$prefix/bin" "$prefix/lib"
 stage=$(mktemp -d "$prefix/lib/.nosia-nano.XXXXXXXX")
 pending=0 running=0 activating=0 new_cli=0 new_unit=0 start_client=''

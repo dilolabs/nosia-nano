@@ -44,11 +44,16 @@ EOF
         nano_check_prefix
         if [[ $1 == uninstall ]]; then
             nano_remove
+        elif [[ $1 == update ]]; then
+            # Pin the helper before potentially blocking on the user manager.
+            [[ -f $dir/release.sh ]] || die 'No installed service updater'
+            exec 8< "$dir/release.sh"
+            nano_require_unit
+            nano_check_prefix
+            [[ $dir/release.sh -ef /proc/self/fd/8 ]] || die 'Service updater changed'
+            exec bash /proc/self/fd/8 --update "$prefix"
         else
             nano_require_unit
-            if [[ $1 == update ]]; then
-                exec bash "$dir/release.sh" --update "$prefix" 9<&-
-            fi
             if [[ $1 != start ]]; then nano_stop || nano_fail "Cannot stop $unit"; fi
             if [[ $1 != stop ]]; then nano_start || nano_fail "Cannot start $unit"; fi
         fi

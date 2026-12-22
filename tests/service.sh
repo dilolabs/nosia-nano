@@ -50,6 +50,10 @@ link=$XDG_CONFIG_HOME/systemd/user/$unit
 case $1 in
     show)
         [[ $# == 5 && $2 == -p && $4 == --value && $5 == "$unit" ]]
+        if [[ $3 == DropInPaths && -e $STATE/next-helper ]]; then
+            file=$(realpath -e -- "$link")
+            mv -T "$STATE/next-helper" "${file%/*}/release.sh"
+        fi
         case $3 in
             LoadState) if [[ -f $link ]]; then echo loaded; else echo "${LOAD_STATE-not-found}"; fi ;;
             FragmentPath) if [[ -f ${FRAGMENT:-$link} ]]; then realpath -e -- "${FRAGMENT:-$link}"; fi ;;

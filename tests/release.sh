@@ -44,6 +44,7 @@ else
     cp "$STATE/assets/$path" "$out"
     if [[ $path == *.tar.gz ]]; then
         if [[ -e $STATE/interrupted ]]; then exit 18; fi
+        if [[ -e $STATE/redirect ]]; then ln -sT "$STATE/external" "$(<"$STATE/redirect")"; fi
         if [[ -e $STATE/replace ]]; then
             dest=$HOME/.local/lib/nosia-nano
             mv "$dest" "$STATE/previous"
@@ -95,6 +96,17 @@ printf '%s\n' "$base/latest" "$base/download/v$old/SHA256SUMS" \
     "$base/download/v$old/nosia-nano-$old-linux-aarch64.tar.gz" | diff -u - "$STATE/requests"
 [[ ! -e $dest && ! -L $link && ! -e $STATE/live ]]
 
+# The fresh-install decision must not authorize writes through a new symlink.
+mkdir "$STATE/external"
+for path in "$prefix/bin" "$prefix/lib" "$prefix"; do
+    if [[ $path == "$prefix" ]]; then rmdir "$prefix"; fi
+    echo "$path" > "$STATE/redirect"
+    reject env MODEL_DIR="$FIXTURES" setsid --wait bash "$script"
+    [[ -L $path && ! -L $link && -z $(find "$STATE/external" -mindepth 1 -print -quit) ]]
+    rm "$path"
+done
+rm "$STATE/redirect"
+
 cuda="$STATE/cuda toolkit"
 cat "$script" | MODEL_DIR="$FIXTURES" CUDA_HOME="$cuda" setsid --wait bash > "$STATE/installed"
 grep -Fxq 'Start: nosia-nano start' "$STATE/installed"
@@ -107,7 +119,18 @@ cmp "$script" "$dest/release.sh"
 reject "$cli" update extra
 reject env DROP_INS=foreign.conf "$cli" update
 
-# Bootstrap must verify the installed layout before it asks the launcher for a version.
+# The systemd ownership queries can block while the updater is replaced.
+printf 'touch %q\n' "$STATE/untrusted" > "$STATE/foreign-helper"
+for kind in link file; do
+    if [[ $kind == link ]]; then ln -s "$STATE/foreign-helper" "$STATE/next-helper"
+    else cp "$STATE/foreign-helper" "$STATE/next-helper"; fi
+    reject "$cli" update
+    [[ ! -e $STATE/next-helper && ! -e $STATE/untrusted && ! -s $STATE/requests ]]
+    rm "$dest/release.sh"
+    cp "$script" "$dest/release.sh"
+done
+
+# Bootstrap must verify the installed layout before reading version metadata.
 mv "$dest/nosia-nano" "$STATE/launcher"
 printf '#!/bin/bash\ntouch %q\n' "$STATE/untrusted" > "$dest/nosia-nano"
 chmod +x "$dest/nosia-nano"
@@ -202,12 +225,60 @@ awk '$1 != "show" {print $1}' "$STATE/commands" | diff -u <(printf '%s\n' stop d
 "$name/install.sh" --prefix "$prefix" --offline --model-dir "$FIXTURES" >/dev/null
 reject "$cli" update
 reject env NANO_RELEASE_FROM=fresh "$name/install.sh" --prefix "$prefix" --service --offline --model-dir "$FIXTURES"
+echo keep > "$dest/release.sh"
+reject "$cli" uninstall
+reject "$name/install.sh" --prefix "$prefix" --update --service --offline
+reject bash "$script"
+grep -Fxq keep "$dest/release.sh"
+rm "$dest/release.sh"
+
+# Even a launcher with a valid version line must not run during discovery.
+mv "$dest/nosia-nano" "$STATE/launcher"
+printf '#!/bin/bash\ntouch %q\n' "$STATE/untrusted" > "$dest/nosia-nano"
+cat "$STATE/launcher" >> "$dest/nosia-nano"
+chmod +x "$dest/nosia-nano"
+echo keep > "$dest/notes"
+reject bash "$script"
+grep -Fxq keep "$dest/notes"
+[[ ! -e $STATE/untrusted ]] || { echo 'Bootstrap executed the installed launcher' >&2; exit 1; }
+rm "$dest/notes"
 [[ ! -L $link ]]
 setsid --wait bash < "$script" > "$STATE/installed"
 grep -Fxq 'Start: nosia-nano start' "$STATE/installed"
-[[ -f $link && ! -e $STATE/live && $(<"$dest/model-dir") == "$FIXTURES" ]]
+[[ -f $link && ! -e $STATE/live && ! -e $STATE/untrusted && $(<"$dest/model-dir") == "$FIXTURES" ]]
 "$cli" uninstall >/dev/null
 [[ ! -e $dest && ! -L $cli && ! -L $link && ! -e $STATE/live && -s $FIXTURES/params.json ]]
+
+# A native v10.1 installation has an empty marker and no management helpers.
+ln -s "$prefix" "$STATE/offline-prefix"
+CUDA_HOME="$cuda" "$pkg/install.sh" --prefix "$STATE/offline-prefix" --offline --model-dir "$FIXTURES" >/dev/null
+rm "$dest/service.sh" "$dest/.nosia-install"
+echo 3 > "$dest/sessions"
+cat > "$dest/nosia-nano" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+dir=$(dirname "$(realpath "$0")")
+case ${1:-} in
+    --version|-V) echo 'nosia-nano 10.1.0'; exit ;;
+    ''|--help|-h) exit ;;
+esac
+EOF
+reject bash "$script"
+touch "$STATE/empty-marker"
+ln -s "$STATE/empty-marker" "$dest/.nosia-install"
+reject bash "$script"
+mv -T "$STATE/empty-marker" "$dest/.nosia-install"
+for file in service.sh release.sh nosia-nano.service; do
+    echo keep > "$dest/$file"
+    reject bash "$script"
+    grep -Fxq keep "$dest/$file"
+    rm "$dest/$file"
+done
+MODEL_DIR=/missing CUDA_HOME=/wrong NANO_SESSIONS=2 setsid --wait bash < "$script" >/dev/null
+[[ -f $link && ! -e $STATE/live && $("$cli" --version) == "nosia-nano $new" ]]
+[[ $(<"$dest/model-dir") == "$FIXTURES" && $(<"$dest/cuda-dir") == "$cuda" &&
+   $(<"$dest/profile") == 270k && $(<"$dest/sessions") == 3 ]]
+"$cli" uninstall >/dev/null
 
 # The installed command can also update a stopped service outside ~/.local.
 custom="$STATE/custom prefix"
