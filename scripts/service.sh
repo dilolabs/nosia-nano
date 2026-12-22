@@ -7,12 +7,18 @@ nano_paths() {
     cli=$prefix/bin/nosia-nano
     dest=$prefix/lib/nosia-nano
     link=../lib/nosia-nano/nosia-nano
+    unit=nosia-nano.service
+    unit_link=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/$unit
+}
+
+nano_link_is() {
+    [[ -L $1 ]] && readlink -- "$1" | cmp -s - <(printf '%s\n' "$2")
 }
 
 nano_check_prefix() {
     local marker=$dest/.nosia-install
     if [[ -e $cli || -L $cli ]]; then
-        [[ -L $cli && $(readlink "$cli") == "$link" ]] || die "Unrelated command: $cli"
+        nano_link_is "$cli" "$link" || die "Unrelated command: $cli"
     fi
     if [[ -e $dest || -L $dest ]]; then
         [[ ! -L $dest && ! -L $marker && -f $marker ]] || die "Unmanaged installation: $dest"
@@ -26,7 +32,7 @@ nano_check_prefix() {
                 [[ -f $file && ! -L $file ]] || die "Unexpected entry: $file"
                 case ${file##*/} in
                     .nosia-install|engine|nosia-nano|host.sh|profile|sessions|model.sha256|model-dir|cuda-dir|LICENSE|NOTICE|MODEL-LICENSE.md|THIRD_PARTY_NOTICES.md|COPYRIGHT-library.html) ;;
-                    service.sh) [[ -s $marker ]] || die "Unmanaged file: $file" ;;
+                    service.sh|"$unit") [[ -s $marker ]] || die "Unmanaged file: $file" ;;
                     *) die "Unmanaged file: $file" ;;
                 esac
             done
@@ -34,8 +40,91 @@ nano_check_prefix() {
     fi
 }
 
+nano_unit() {
+    cat <<EOF
+[Unit]
+Description=Nosia Nano
+
+[Service]
+Type=exec
+Environment=NANO_BIND=127.0.0.1 NANO_PORT=8888
+EnvironmentFile=-%E/nosia-nano/service.env
+ExecStart=/bin/bash "$dest/service.sh" run
+ExecStartPost=/bin/bash "$dest/service.sh" ready
+TimeoutStartSec=240
+TimeoutStopSec=660
+Restart=no
+
+[Install]
+WantedBy=default.target
+EOF
+}
+
+nano_ctl() { systemctl --user "$@"; }
+nano_get() { nano_ctl show -p "$1" --value "$unit"; }
+nano_is() {
+    local value
+    value=$(nano_get "$1") && [[ $value == "$2" ]]
+}
+nano_fail() { die "$*. See: journalctl --user -u $unit"; }
+
+nano_has_unit() {
+    [[ -f $dest/$unit ]] || nano_link_is "$unit_link" "$dest/$unit"
+}
+
+nano_owned() {
+    local fragment
+    nano_link_is "$unit_link" "$dest/$unit" &&
+        nano_unit | cmp -s - "$dest/$unit" &&
+        nano_is LoadState loaded &&
+        fragment=$(nano_get FragmentPath) && [[ $fragment -ef $dest/$unit ]] &&
+        nano_is DropInPaths ''
+}
+
+nano_stopped() {
+    local state
+    state=$(nano_get ActiveState) && [[ $state == inactive || $state == failed ]] &&
+        nano_is MainPID 0
+}
+
+nano_stop() {
+    local state
+    state=$(nano_get ActiveState) || return 1
+    case $state in
+        inactive|failed) nano_is MainPID 0 ;;
+        active) nano_ctl stop "$unit" && nano_stopped && nano_is Result success ;;
+        *) return 1 ;;
+    esac
+}
+
+nano_start() {
+    local pid url
+    nano_ctl start "$unit" && pid=$(nano_get MainPID) && url=$(nano_probe "$pid") &&
+        nano_is MainPID "$pid" && nano_is ActiveState active && echo "$url"
+}
+
+nano_unregister() {
+    nano_ctl disable --no-reload "$unit" || return 1
+    # disable can remove the registration along with the enablement links.
+    if [[ -e $unit_link || -L $unit_link ]]; then
+        nano_link_is "$unit_link" "$dest/$unit" || return 1
+        rm -- "$unit_link" || return 1
+    fi
+    nano_ctl daemon-reload
+}
+
 nano_remove() {
     [[ -f $dest/.nosia-install ]] || die "No installation under $prefix"
+    if nano_has_unit; then
+        nano_owned || nano_fail "Unmanaged or changed $unit"
+        nano_stop || nano_fail "Cannot stop $unit"
+        if ! nano_unregister; then
+            if [[ ! -e $unit_link && ! -L $unit_link ]]; then
+                ln -sT -- "$dest/$unit" "$unit_link" && nano_ctl daemon-reload || :
+            fi
+            nano_fail "Cannot unregister $unit; installation kept"
+        fi
+    fi
     if [[ -L $cli ]]; then rm -- "$cli"; fi
     rm -rf -- "$dest"
     echo "Removed Nosia Nano from $prefix. Cached models were kept."

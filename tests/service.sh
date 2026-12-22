@@ -6,7 +6,8 @@ pkg=$1 tmp=$2 root=$3
 export XDG_CONFIG_HOME="$tmp/config" XDG_RUNTIME_DIR="$tmp/run" STATE="$tmp/state"
 mkdir -m 700 "$XDG_CONFIG_HOME" "$XDG_RUNTIME_DIR" "$STATE" "$STATE/bin"
 export PATH="$STATE/bin:$PATH"
-unset OWNER SOCKET NEXT_OWNER NEXT_SOCKET SHARED EXTRA_LISTENER HTTP_STATUS NANO_PORT
+unset OWNER SOCKET NEXT_OWNER NEXT_SOCKET SHARED EXTRA_LISTENER HTTP_STATUS NANO_PORT READY_URL
+unset LOAD_STATE DROP_INS FRAGMENT ACTIVE_STATE
 
 cat > "$STATE/bin/ss" <<'EOF'
 #!/bin/bash
@@ -27,7 +28,7 @@ cat > "$STATE/bin/curl" <<'EOF'
 #!/bin/bash
 set -eu
 touch "$STATE/queried"
-[[ $* == '-q -s --noproxy * --max-time 2 -o /dev/null -w %{http_code} http://127.0.0.1:8888/ready' ]]
+[[ $* == "-q -s --noproxy * --max-time 2 -o /dev/null -w %{http_code} ${READY_URL:-http://127.0.0.1:8888}/ready" ]]
 if [[ -e $STATE/starting ]]; then
     rm "$STATE/starting"
     echo 503
@@ -37,8 +38,42 @@ fi
 EOF
 cat > "$STATE/bin/systemctl" <<'EOF'
 #!/bin/bash
-echo "Unexpected systemctl: $*" >&2
-exit 1
+set -eu
+[[ $1 == --user ]]
+shift
+echo "$*" >> "$STATE/commands"
+[[ ! -e $STATE/no-manager ]]
+unit=nosia-nano.service
+link=$XDG_CONFIG_HOME/systemd/user/$unit
+case $1 in
+    show)
+        [[ $# == 5 && $2 == -p && $4 == --value && $5 == "$unit" ]]
+        case $3 in
+            LoadState) if [[ -f $link ]]; then echo loaded; else echo "${LOAD_STATE-not-found}"; fi ;;
+            FragmentPath) realpath -e -- "${FRAGMENT:-$link}" ;;
+            DropInPaths) echo "${DROP_INS:-}" ;;
+            MainPID) if [[ -e $STATE/live ]]; then echo 42; else echo 0; fi ;;
+            ActiveState) if [[ -e $STATE/live ]]; then echo active; else echo "${ACTIVE_STATE:-inactive}"; fi ;;
+            Result) echo success ;;
+            *) exit 1 ;;
+        esac ;;
+    start)
+        [[ $* == "start $unit" ]]
+        if [[ ! -e $STATE/live ]]; then
+            file=$(realpath -e -- "$link")
+            MAINPID=42 timeout 5 bash "${file%/*}/service.sh" ready >/dev/null
+            touch "$STATE/live"
+        fi ;;
+    stop)
+        [[ $* == "stop $unit" ]]
+        if [[ ! -e $STATE/refuse-stop ]]; then rm -f "$STATE/live"; fi ;;
+    disable)
+        [[ $* == "disable --no-reload $unit" ]]
+        rm -f "$STATE/enabled"
+        if [[ -e $STATE/disable-unlinks ]]; then rm "$link"; fi ;;
+    daemon-reload) [[ ! -e $STATE/fail-reload ]] ;;
+    *) exit 1 ;;
+esac
 EOF
 chmod +x "$STATE/bin/"{ss,curl,systemctl}
 
@@ -73,6 +108,8 @@ actual=$("${probe[@]}")
 [[ $actual == "$url" ]]
 actual=$(SOCKET=0.0.0.0:8888 "${probe[@]}")
 [[ $actual == "$url" ]]
+actual=$(SOCKET=192.0.2.1:9000 READY_URL=http://192.0.2.1:9000 "${probe[@]}")
+[[ $actual == http://192.0.2.1:9000/v1 ]]
 
 touch "$STATE/starting"
 MAINPID=54 OWNER=54 timeout 5 "${service[@]}" ready > /dev/null
@@ -87,3 +124,132 @@ NANO_PORT=9000 bash "$STATE/service.sh" run > "$STATE/run" &
 pid=$!
 wait "$pid"
 grep -Fxq "$pid serve 9000" "$STATE/run"
+
+prefix="$tmp/service prefix"
+dest=$prefix/lib/nosia-nano
+cli=$prefix/bin/nosia-nano
+unit=nosia-nano.service
+link=$XDG_CONFIG_HOME/systemd/user/$unit
+install=("$pkg/install.sh" --prefix "$prefix" --offline)
+add=("${install[@]}" --service --model-dir "$FIXTURES")
+"${add[@]}" --check >/dev/null
+[[ ! -e $prefix && ! -e $XDG_CONFIG_HOME/systemd ]]
+grep -Fxq "show -p LoadState --value $unit" "$STATE/commands"
+touch "$STATE/no-manager"
+reject "${add[@]}" --check
+[[ ! -e $prefix && ! -e $XDG_CONFIG_HOME/systemd ]]
+reject "${add[@]}"
+rm "$STATE/no-manager"
+reject env LOAD_STATE=loaded "${add[@]}"
+reject env LOAD_STATE= "${add[@]}"
+for char in '%' '$' '"' "\\" $'\n'; do reject "${add[@]}" --prefix "$prefix$char"; done
+reject env XDG_CONFIG_HOME="$dest" "${add[@]}"
+mkdir -p "${link%/*}"
+echo unrelated > "$link"
+reject "${add[@]}"
+grep -Fxq unrelated "$link"
+rm "$link"
+ln -s missing "$link"
+reject "${add[@]}"
+[[ $(readlink "$link") == missing ]]
+rm "$link"
+
+# A failed reload or unexpected effective configuration must undo registration.
+touch "$STATE/fail-reload"
+reject "${add[@]}"
+grep -Fxq daemon-reload "$STATE/commands"
+[[ ! -e $dest && ! -L $cli && ! -L $link ]]
+rm "$STATE/fail-reload"
+reject env DROP_INS=override.conf "${add[@]}"
+[[ ! -e $dest && ! -L $cli && ! -L $link ]]
+
+settings=$XDG_CONFIG_HOME/nosia-nano/service.env
+mkdir -p "${settings%/*}"
+printf "PRIVATE=\$(touch %q)\n" "$STATE/sourced" > "$STATE/settings"
+install -m 600 "$STATE/settings" "$settings"
+"${add[@]}" > "$STATE/installed"
+grep -Fq "$(printf '%q start' "$cli")" "$STATE/installed"
+[[ -x $cli && $(readlink "$link") == "$dest/$unit" && ! -e $STATE/live ]]
+grep -Fxq 'TimeoutStartSec=240' "$link"
+grep -Fxq 'TimeoutStopSec=660' "$link"
+grep -Fxq 'EnvironmentFile=-%E/nosia-nano/service.env' "$link"
+grep -Fxq "ExecStart=/bin/bash \"$dest/service.sh\" run" "$link"
+grep -Fxq "ExecStartPost=/bin/bash \"$dest/service.sh\" ready" "$link"
+if grep -Eq '^(enable|start) ' "$STATE/commands"; then exit 1; fi
+reject "${add[@]}" --prefix "$tmp/second"
+reject "${install[@]}" --model-dir "$FIXTURES"
+reject env FRAGMENT="$STATE/settings" "$cli" start
+reject env DROP_INS=override.conf "$cli" start
+cp "$link" "$STATE/unit"
+echo '# user edits' >> "$link"
+reject "$cli" start
+reject "${install[@]}" --update
+reject "${install[@]}" --uninstall
+grep -Fxq '# user edits' "$link"
+cp "$STATE/unit" "$link"
+ln -sf "$dest/./$unit" "$link"
+reject "$cli" start
+reject "${install[@]}" --uninstall
+ln -sf "$dest/$unit" "$link"
+for cmd in start stop restart; do reject "$cli" "$cmd" extra; done
+reject flock -n "$prefix" "$cli" start
+reject env ACTIVE_STATE=activating "$cli" stop
+[[ ! -e $STATE/live ]]
+
+"$cli" start | grep -Fq "$url"
+"$cli" start | grep -Fq "$url"
+reject env OWNER=43 "$cli" start
+grep -Fq "journalctl --user -u $unit" "$STATE/error"
+reject "${install[@]}" --update
+[[ -e $STATE/live ]]
+"$cli" stop
+"$cli" stop
+[[ ! -e $STATE/live ]]
+inode=$(stat -c %i "$link")
+"${install[@]}" --update >/dev/null
+[[ $(stat -c %i "$link") == "$inode" && -f $link && ! -e $STATE/live ]]
+"$cli" restart | grep -Fq "$url"
+touch "$STATE/refuse-stop" "$STATE/enabled"
+reject "$cli" uninstall
+[[ -x $cli && -f $link && -e $STATE/live && -e $STATE/enabled ]]
+rm "$STATE/refuse-stop"
+mv "$FIXTURES" "$tmp/saved-model"
+mv "$pkg" "$tmp/saved-release"
+(cd "$HOME" && GPU=none "$cli" uninstall)
+mv "$tmp/saved-release" "$pkg"
+mv "$tmp/saved-model" "$FIXTURES"
+[[ ! -e $STATE/live && ! -e $STATE/enabled && ! -L $cli && ! -L $link && ! -e $dest ]]
+[[ -s $FIXTURES/params.json && ! -e $STATE/sourced ]]
+cmp "$STATE/settings" "$settings"
+
+# Foreground installs stay independent. Failed adoption restores the old files.
+touch "$STATE/no-manager"
+"${install[@]}" --model-dir "$FIXTURES" >/dev/null
+"$cli" serve | grep -Fxq 8888
+reject "$cli" start
+rm "$STATE/no-manager"
+mv "$dest/service.sh" "$STATE/helper"
+mv "$dest/.nosia-install" "$STATE/marker"
+touch "$dest/.nosia-install" "$dest/$unit"
+reject "${install[@]}" --uninstall
+[[ -f $dest/$unit ]]
+rm "$dest/$unit"
+mv "$STATE/marker" "$dest/.nosia-install"
+mv "$STATE/helper" "$dest/service.sh"
+touch "$STATE/fail-reload"
+reject "${install[@]}" --update --service
+[[ -x $cli && ! -L $link && ! -e $dest/$unit ]]
+"$cli" inspect >/dev/null
+rm "$STATE/fail-reload"
+PATH="$prefix/bin:$PATH" "${install[@]}" --update --service > "$STATE/installed"
+grep -Fq 'nosia-nano start' "$STATE/installed"
+[[ -f $link && ! -e $STATE/live ]]
+
+# disable may remove the registration itself. Restore it on a failed reload.
+touch "$STATE/disable-unlinks" "$STATE/fail-reload"
+reject "${install[@]}" --uninstall
+[[ -x $cli && $(readlink "$link") == "$dest/$unit" ]]
+rm "$STATE/fail-reload"
+"${install[@]}" --uninstall
+[[ ! -L $cli && ! -L $link && ! -e $dest && ! -e $STATE/sourced ]]
+cmp "$STATE/settings" "$settings"

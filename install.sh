@@ -3,7 +3,7 @@ set -euo pipefail
 
 usage() {
     cat <<'EOF'
-Usage: ./install.sh [--check | --update] [--prefix DIR] [--model-dir DIR]
+Usage: ./install.sh [--check | --update] [--service] [--prefix DIR] [--model-dir DIR]
                     [--offline | --download] [--profile auto|270k|512k]
        ./install.sh [--prefix DIR] --uninstall
 
@@ -12,6 +12,7 @@ Install Nosia Nano 10.1.0 for Linux ARM64 / DGX Spark GB10.
   --model-dir DIR   Use an existing checkpoint, without modifying it
   --check           Check requirements and local model without changing files
   --update          Reuse the installed model and profile with this release
+  --service         Install a stopped, disabled systemd user service
   --profile NAME    270k (default), 512k (source only), or auto by free memory
   --offline         Disable model and Cargo downloads
   --download        Allow downloading missing model files without a prompt
@@ -25,7 +26,7 @@ need() { command -v "$1" >/dev/null || die "Missing command: $1"; }
 
 prefix=${PREFIX:-"$HOME/.local"}
 model=${MODEL_DIR:-}
-offline=0 download=0 remove=0 update=0 check=0 profile='' sessions=''
+offline=0 download=0 remove=0 update=0 check=0 service=0 profile='' sessions=''
 root=$(dirname "$(realpath "$0")")
 binary=0
 if [[ -f $root/binary.sha256 || -e $root/bin/nosia-nano ]]; then binary=1; fi
@@ -39,6 +40,7 @@ while (( $# )); do
         --download) download=1 ;;
         --check) check=1 ;;
         --update) update=1 ;;
+        --service) service=1 ;;
         --profile|--long-context)
             [[ -z $profile ]] || die 'Choose one profile only'
             if [[ $1 == --long-context ]]; then
@@ -58,7 +60,8 @@ done
 (( !offline || !download )) || die '--download and --offline conflict'
 (( remove + update + check <= 1 )) || die 'Choose one of --check, --update or --uninstall'
 (( !check || !download )) || die '--check never downloads'
-prefix=$(realpath -m -- "$prefix")
+# Preserve trailing newlines so nano_paths can reject them.
+IFS= read -r -d '' prefix < <(realpath -mz -- "$prefix")
 # shellcheck source=scripts/service.sh
 source "$root/scripts/service.sh"
 nano_paths
@@ -82,17 +85,35 @@ if (( !check )); then
     exec 9< "$prefix"
     flock -n 9 || die "Another installer is using $prefix"
 fi
-check_model_path() {
+check_external_path() {
     local path managed
     path=$(realpath -m -- "$1")
     managed=$(realpath -m -- "$dest")
     [[ $path != *$'\n'* && $path != "$managed" && $path != "$managed/"* ]] ||
-        die "Keep the model outside $managed"
+        die "Keep $2 outside $managed"
 }
 nano_check_prefix
 if (( remove )); then
     nano_remove
     exit
+fi
+
+registered=0
+if nano_has_unit; then
+    (( service || update || check )) || die "Use --update for the installed $unit"
+    service=1 registered=1
+fi
+if (( service )); then
+    for cmd in systemctl ss curl cmp; do need "$cmd"; done
+    [[ $dest =~ ^/[-a-zA-Z0-9._+/\ ]+$ && $unit_link == /* ]] || die 'Unsafe path for systemd'
+    check_external_path "${unit_link%/*}" 'the systemd configuration'
+    if (( registered )); then
+        nano_owned || die "Unmanaged or changed $unit"
+        (( check )) || nano_stopped || die "Stop $unit before updating"
+    else
+        [[ ! -e $unit_link && ! -L $unit_link ]] || die "Existing unit: $unit_link"
+        nano_is LoadState not-found || die "User manager unavailable or $unit already exists"
+    fi
 fi
 
 if (( update )); then
@@ -206,7 +227,7 @@ fetch_model() {
         read -r -p "Download missing weights under $local_model? [y/N] " answer
         [[ $answer == [yY] || $answer == [yY][eE][sS] ]] || die 'Download cancelled'
     fi
-    check_model_path "$local_model"
+    check_external_path "$local_model" 'the model'
     mkdir -p -- "$local_model"
     exec 8< "$local_model"
     flock -n 8 || die "Another download is using $local_model"
@@ -246,13 +267,20 @@ if [[ -z $model ]]; then
     fi
 fi
 model=$(realpath -e -- "$model")
-check_model_path "$model"
+check_external_path "$model" 'the model'
 echo "Checking model SHA-256 ($model)…"
 (cd "$model" && sha256sum --strict -c "$root/model.sha256") || die "Expected checkpoint $revision. Check --model-dir."
 mkdir -p -- "$prefix/bin" "$prefix/lib"
 stage=$(mktemp -d "$prefix/lib/.nosia-nano.XXXXXXXX")
+switched=0 new_cli=0 new_unit=0
 cleanup() {
-    if [[ -d $stage/old && ! -e $dest ]]; then mv -T "$stage/old" "$dest"; fi
+    if (( $? != 0 )); then
+        if (( new_unit )) && nano_link_is "$unit_link" "$dest/$unit"; then rm -- "$unit_link"; fi
+        if (( new_cli )) && nano_link_is "$cli" "$link"; then rm -- "$cli"; fi
+        if (( switched )); then mv -T "$dest" "$stage/new"; fi
+        if [[ -d $stage/old ]]; then mv -T "$stage/old" "$dest"; fi
+        if (( service && switched )); then nano_ctl daemon-reload || :; fi
+    fi
     rm -rf -- "$stage"
 }
 trap cleanup EXIT
@@ -269,10 +297,32 @@ fi
 printf '%s\n' "$model" > "$stage/new/model-dir"
 printf '%s\n' "$CUDA_HOME" > "$stage/new/cuda-dir"
 printf '%s\n' "$nano_layout" > "$stage/new/.nosia-install"
+if (( service )); then nano_unit > "$stage/new/$unit"; fi
 "$stage/new/nosia-nano" inspect
 if [[ -d $dest ]]; then mv -T "$dest" "$stage/old"; fi
 mv -T "$stage/new" "$dest"
-if [[ ! -L $cli ]]; then ln -s -- "$link" "$cli"; fi
+switched=1
+if ! nano_link_is "$cli" "$link"; then
+    ln -sT -- "$link" "$cli"
+    new_cli=1
+fi
+if (( service )); then
+    if (( !registered )); then
+        mkdir -p -- "${unit_link%/*}"
+        ln -sT -- "$dest/$unit" "$unit_link"
+        new_unit=1
+    fi
+    nano_ctl daemon-reload || die 'Cannot reload the systemd user manager'
+    nano_owned || die "Cannot verify $unit"
+fi
 echo "Installed $cli"
 printf 'Check: %q doctor\n' "$cli"
-printf 'Run: %q serve\n' "$cli"
+if (( service )); then
+    if [[ $(command -v nosia-nano) -ef $cli ]]; then
+        echo 'Start: nosia-nano start'
+    else
+        printf 'Start: %q start\n' "$cli"
+    fi
+else
+    printf 'Run: %q serve\n' "$cli"
+fi
