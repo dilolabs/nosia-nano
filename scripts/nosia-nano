@@ -17,13 +17,14 @@ Usage: nosia-nano COMMAND
   batch                           Read JSONL requests from stdin
   serve [PORT]                    OpenAI API (default: 127.0.0.1:8888)
   start | stop | restart          Manage the user service installed with --service
+  update                          Update the user service from the latest GitHub release
   uninstall                       Remove this installation, keeping the model
   --version                       Print version
 Set NANO_BIND to an IPv4 address. Network binds require NANO_API_KEY_FILE
 or NANO_CLIENT_KEYS_FILE. Set NANO_DRAIN_SECONDS for SIGTERM (default: 30).
 EOF
         exit ;;
-    start|stop|restart|uninstall)
+    start|stop|restart|update|uninstall)
         if (( $# != 1 )); then
             echo "Usage: nosia-nano $1" >&2
             exit 2
@@ -45,6 +46,9 @@ EOF
             nano_remove
         else
             nano_require_unit
+            if [[ $1 == update ]]; then
+                exec bash "$dir/release.sh" --update "$prefix" 9<&-
+            fi
             if [[ $1 != start ]]; then nano_stop || nano_fail "Cannot stop $unit"; fi
             if [[ $1 != stop ]]; then nano_start || nano_fail "Cannot start $unit"; fi
         fi

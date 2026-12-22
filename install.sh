@@ -92,7 +92,16 @@ check_external_path() {
     [[ $path != *$'\n'* && $path != "$managed" && $path != "$managed/"* ]] ||
         die "Keep $2 outside $managed"
 }
-nano_check_prefix
+check_installation() {
+    local identity=fresh
+    nano_check_prefix
+    # A release download runs without the prefix lock. Reject a stale decision.
+    if [[ -v NANO_RELEASE_FROM ]]; then
+        if [[ -d $dest ]]; then identity=$(stat -Lc '%d:%i' "$dest"); fi
+        [[ $identity == "$NANO_RELEASE_FROM" ]] || die 'Installation changed during download. Please retry.'
+    fi
+}
+check_installation
 if (( remove )); then
     nano_remove
     exit
@@ -359,10 +368,13 @@ fi
 printf '%s\n' "$model" > "$stage/new/model-dir"
 printf '%s\n' "$CUDA_HOME" > "$stage/new/cuda-dir"
 printf '%s\n' "$nano_layout" > "$stage/new/.nosia-install"
-if (( service )); then nano_unit > "$stage/new/$unit"; fi
+if (( service )); then
+    install -m 644 "$root/scripts/release.sh" "$stage/new/"
+    nano_unit > "$stage/new/$unit"
+fi
 "$stage/new/nosia-nano" inspect
 
-nano_check_prefix
+check_installation
 if (( registered )); then
     nano_owned || nano_fail "Registration changed while preparing $unit"
     state=$(nano_get ActiveState) || nano_fail "Cannot query $unit"
@@ -376,7 +388,7 @@ pending=1
 if (( running )); then
     nano_stop || nano_fail "Cannot stop $unit"
     # The drain can take minutes. Verify the package and registration again.
-    nano_check_prefix
+    check_installation
     if ! nano_owned || ! nano_stopped; then nano_fail "Service changed while stopping $unit"; fi
 fi
 if [[ -d $dest ]]; then mv -T "$dest" "$stage/old"; fi

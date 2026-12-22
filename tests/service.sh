@@ -563,3 +563,5 @@ reject env RELOAD_SWAP="$cli" "$cli" uninstall
 [[ $(readlink "$cli") == "$STATE/settings" && -f $dest/$unit ]]
 ln -sfT ../lib/nosia-nano/nosia-nano "$cli"
 "$cli" uninstall >/dev/null
+
+bash "$root/tests/release.sh" "$pkg" "$root"

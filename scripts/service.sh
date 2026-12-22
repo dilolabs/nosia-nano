@@ -32,7 +32,7 @@ nano_check_prefix() {
                 [[ -f $file && ! -L $file ]] || die "Unexpected entry: $file"
                 case ${file##*/} in
                     .nosia-install|engine|nosia-nano|host.sh|profile|sessions|model.sha256|model-dir|cuda-dir|LICENSE|NOTICE|MODEL-LICENSE.md|THIRD_PARTY_NOTICES.md|COPYRIGHT-library.html) ;;
-                    service.sh|"$unit") [[ -s $marker ]] || die "Unmanaged file: $file" ;;
+                    service.sh|release.sh|"$unit") [[ -s $marker ]] || die "Unmanaged file: $file" ;;
                     *) die "Unmanaged file: $file" ;;
                 esac
             done
