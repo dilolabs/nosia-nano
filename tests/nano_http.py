@@ -5,7 +5,7 @@ import os
 import urllib.request
 from pathlib import Path
 
-BASE = os.environ.get("NANO_BASE_URL", "http://127.0.0.1:18765/v1").rstrip("/")
+BASE = os.environ.get("NANO_BASE_URL", "http://127.0.0.1:8888/v1").rstrip("/")
 KEY_FILE = os.environ.get("NANO_API_KEY_FILE")
 KEY = Path(KEY_FILE).read_text().rstrip("\r\n") if KEY_FILE else None
 CLIENT = urllib.request.build_opener(urllib.request.ProxyHandler({}))

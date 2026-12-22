@@ -50,7 +50,7 @@ assert service["image"].endswith("-" + service["build"]["args"]["PROFILE"])
     done < model.sha256
     run+=(--user "$(id -u):$(id -g)" "$image" /model)
     "${run[@]}" inspect | grep -F "$context positions"
-    if output=$("${run[@]}" serve 18765 2>&1); then
+    if output=$("${run[@]}" serve 8888 2>&1); then
         echo "Unexpected startup without a secret" >&2
         exit 1
     fi

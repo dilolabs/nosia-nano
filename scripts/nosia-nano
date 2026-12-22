@@ -13,14 +13,14 @@ Usage: nosia-nano COMMAND
   encode PROMPT                   Print token IDs as JSON
   generate PROMPT [MAX_TOKENS]    Generate one response (default: 128)
   batch                           Read JSONL requests from stdin
-  serve [PORT]                    OpenAI API (default: 127.0.0.1:18765)
+  serve [PORT]                    OpenAI API (default: 127.0.0.1:8888)
   --version                       Print version
 Set NANO_BIND to an IPv4 address. Network binds require NANO_API_KEY_FILE
 or NANO_CLIENT_KEYS_FILE. Set NANO_DRAIN_SECONDS for SIGTERM (default: 30).
 EOF
         exit ;;
     serve)
-        if (( $# == 1 )); then set -- serve 18765; fi
+        if (( $# == 1 )); then set -- serve 8888; fi
         if (( $# != 2 )) || [[ ! $2 =~ ^[1-9][0-9]{0,4}$ ]] || (( $2 > 65535 )); then
             echo 'Choose a port from 1 to 65535.' >&2
             exit 2

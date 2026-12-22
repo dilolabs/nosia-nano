@@ -121,8 +121,9 @@ echo tekken.json > "$FIXTURES/tekken.json"
 [[ ! -e $FIXTURES/requests ]]
 "$cli" generate 'two words' 32 > "$tmp/output"
 printf 'fp4\n%s\ngenerate\ntwo words\n32\n' "$FIXTURES" | diff -u - "$tmp/output"
-"$cli" serve | tail -2 | diff -u <(printf 'serve\n18765\n') -
-"$cli" serve 8888 | tail -2 | diff -u <(printf 'serve\n8888\n') -
+"$cli" serve | tail -2 | diff -u <(printf 'serve\n8888\n') -
+"$cli" --help | grep -Fq 'default: 127.0.0.1:8888'
+"$cli" serve 9000 | tail -2 | diff -u <(printf 'serve\n9000\n') -
 reject "$cli" serve 0
 reject "$cli" serve 65536
 "${install[@]}" --offline --model-dir "$FIXTURES"

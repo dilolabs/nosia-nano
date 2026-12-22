@@ -34,7 +34,7 @@ for i,row in enumerate((one,two),1):
     assert budget["required_bytes"]==sum(budget[k] for k in ("fixed_bytes","session_bytes","cache_bytes","margin_bytes"))
     print(row)
 '
-if output=$("${run[@]}" -e NANO_SESSIONS=3 "$image" /model serve 18765 2>&1); then
+if output=$("${run[@]}" -e NANO_SESSIONS=3 "$image" /model serve 8888 2>&1); then
     echo "Unexpected startup with three sessions" >&2
     exit 1
 fi

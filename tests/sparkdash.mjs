@@ -9,7 +9,7 @@ import { pathToFileURL } from "node:url";
 const root = process.env.SPARKDASH_DIR;
 assert(root, "Set SPARKDASH_DIR to a trusted sparkDash checkout with dependencies installed");
 const { LlmProbe } = await import(pathToFileURL(resolve(root, "server/collectors/LlmProbe.js")));
-const api = new URL(process.env.NANO_BASE_URL || "http://127.0.0.1:18765/v1");
+const api = new URL(process.env.NANO_BASE_URL || "http://127.0.0.1:8888/v1");
 assert.equal(api.hostname, "127.0.0.1");
 assert.equal(api.protocol, "http:");
 const port = Number(api.port);

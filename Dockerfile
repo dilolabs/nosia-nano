@@ -44,8 +44,8 @@ COPY LICENSE NOTICE THIRD_PARTY_NOTICES.md MODEL-LICENSE.md model.sha256 /usr/sh
 COPY --from=build /build/target/release/nosia-nano /usr/local/bin/
 ENV NANO_MODE=fp4 NANO_BIND=0.0.0.0 NANO_API_KEY_FILE=/run/secrets/api-key CUDA_CACHE_DISABLE=1
 USER 1000:1000
-EXPOSE 18765
+EXPOSE 8888
 HEALTHCHECK --start-period=180s --interval=15s --timeout=4s --retries=3 \
-    CMD ["bash", "-ec", "exec 3<>/dev/tcp/127.0.0.1/18765; printf 'GET /health HTTP/1.1\\r\\nHost: localhost\\r\\n\\r\\n' >&3; read -r status <&3; [[ $status == 'HTTP/1.1 200 OK'* ]]"]
+    CMD ["bash", "-ec", "exec 3<>/dev/tcp/127.0.0.1/8888; printf 'GET /health HTTP/1.1\\r\\nHost: localhost\\r\\n\\r\\n' >&3; read -r status <&3; [[ $status == 'HTTP/1.1 200 OK'* ]]"]
 ENTRYPOINT ["/usr/local/bin/nosia-nano"]
-CMD ["/model", "serve", "18765"]
+CMD ["/model", "serve", "8888"]

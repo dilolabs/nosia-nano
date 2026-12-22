@@ -6,7 +6,7 @@
     python3 tests/endurance.py --duration 86400 --output day-1 --gpu-pid 1234
     python3 tests/endurance.py --validate day-1
 
-Live only: set NANO_BASE_URL (default http://127.0.0.1:18765/v1) and
+Live only: set NANO_BASE_URL (default http://127.0.0.1:8888/v1) and
 NANO_API_KEY_FILE as in nano_http.py. Use NANO_METRICS_KEY_FILE for a
 separate metrics credential. Reserve the host and four sessions first.
 The output directory must be new. Durations are seconds of four-way request
@@ -799,7 +799,7 @@ class Server:
     """One direct connection per request, no proxies, redirects or shared sockets."""
 
     def __init__(self, pid, *, smoke=False):
-        url = urlsplit(os.getenv("NANO_BASE_URL", "http://127.0.0.1:18765/v1"))
+        url = urlsplit(os.getenv("NANO_BASE_URL", "http://127.0.0.1:8888/v1"))
         require(
             url.scheme in ("http", "https")
             and url.hostname in ("localhost", "127.0.0.1", "::1")
@@ -1578,10 +1578,9 @@ def self_test():
             )
             test.assertNotIn("private", (args.output / "raw.jsonl").read_text())
 
-        with patch.dict(
-            os.environ, {"NANO_BASE_URL": "http://127.0.0.1:18765/v1"}, clear=True
-        ):
+        with patch.dict(os.environ, clear=True):
             server = Server(17, smoke=True)
+            test.assertEqual((server.host, server.port), ("127.0.0.1", 8888))
             server.api_key = "inference-fixture"
             server.metrics_key = "metrics-fixture"
             server.client = MagicMock()

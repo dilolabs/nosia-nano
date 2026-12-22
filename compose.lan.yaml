@@ -1,4 +1,4 @@
 services:
   nano:
     ports:
-      - "${NANO_LAN_IP:?Set NANO_LAN_IP to the server LAN IPv4 address}:${NANO_PORT:-8888}:18765"
+      - "${NANO_LAN_IP:?Set NANO_LAN_IP to the server LAN IPv4 address}:${NANO_PORT:-8888}:8888"

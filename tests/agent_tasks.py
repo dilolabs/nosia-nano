@@ -1273,7 +1273,7 @@ class Offline(unittest.TestCase):
             self.assertNotIn("payload", row["requests"][0])
 
     def test_mock_http_wrapper(self):
-        nano = Mock(BASE="http://127.0.0.1:18765/v1")
+        nano = Mock(BASE="http://127.0.0.1:8888/v1")
         nano.send.return_value.status = 200
         nano.send.return_value.headers.get_content_type.return_value = "text/plain"
         with patch.dict("sys.modules", nano_http=nano):
@@ -1288,7 +1288,7 @@ class Offline(unittest.TestCase):
             nano.BASE = "http://remote.invalid/v1"
             with self.assertRaises(ValueError):
                 live_sender()
-            nano.BASE = "http://127.0.0.1:18765/v1"
+            nano.BASE = "http://127.0.0.1:8888/v1"
             nano.send.return_value.headers.get_content_type.return_value = (
                 "text/event-stream"
             )
@@ -1485,7 +1485,7 @@ class Offline(unittest.TestCase):
                 self.assertNotIn("private", errors.getvalue())
 
     def test_local_only(self):
-        self.assertTrue(local_url("http://127.0.0.1:18765/v1"))
+        self.assertTrue(local_url("http://127.0.0.1:8888/v1"))
         for url in (
             "http://127.0.0.1@external/v1",
             "file:///v1",

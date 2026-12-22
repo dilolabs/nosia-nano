@@ -44,13 +44,14 @@ Checking the weights reads the entire checkpoint once.
 
 No `sudo`, shell profile edits or automatic service startup. The first
 server load takes about one minute on the tested system. The server runs
-in the foreground; stop it with Ctrl+C. It binds to `127.0.0.1:18765`
-without authentication. Keep it private.
+in the foreground; stop it with Ctrl+C. By default it binds to `127.0.0.1:8888`
+without authentication. Keep it private. To choose another port, pass it
+to `serve`, for example `nosia-nano serve 9000`.
 
 Try a request from another terminal:
 
 ```bash
-curl -fsS http://127.0.0.1:18765/v1/chat/completions \
+curl -fsS http://127.0.0.1:8888/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{
     "model": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
@@ -190,7 +191,7 @@ NANO_LAN_IP=192.0.2.10
 ```
 
 This keeps the loopback port and adds the LAN port. Inside the container
-the engine listens on `0.0.0.0:18765`. Docker publishes the ports directly;
+the engine listens on `0.0.0.0:8888`. Docker publishes the ports directly;
 no systemd relay is needed. HTTP exposes the Bearer key and conversations
 in cleartext. Prefer loopback plus `ssh -N -L 18888:127.0.0.1:8888 user@spark`
 and `http://127.0.0.1:18888/v1` on untrusted networks, or terminate TLS
@@ -283,7 +284,7 @@ nosia-nano inspect
 nosia-nano encode 'Bonjour'
 nosia-nano generate 'Explain prefix caching in two sentences.' 512
 printf '%s\n' '{"prompt":"Write a haiku about rain.","max_tokens":512,"temperature":0.7,"top_k":40,"top_p":0.9,"seed":42}' | nosia-nano batch
-nosia-nano serve 18765
+nosia-nano serve
 ```
 
 `generate` loads the model for one prompt. `batch` keeps it loaded and reads
@@ -355,7 +356,7 @@ or supply a schema for a more specific contract. This example uses a
 loopback server with the default native settings:
 
 ```bash
-curl -fsS http://127.0.0.1:18765/v1/chat/completions \
+curl -fsS http://127.0.0.1:8888/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{
     "messages":[{"role":"user","content":"Where is the Louvre? Return a city and country."}],
@@ -395,7 +396,7 @@ and retry. Schema validation checks structure and values. Verify facts separatel
 ### Stateless Responses
 
 ```bash
-curl -N http://127.0.0.1:18765/v1/responses \
+curl -N http://127.0.0.1:8888/v1/responses \
   -H 'Content-Type: application/json' \
   -d '{"input":"Give me a JSON object with the name of a planet.",
        "text":{"format":{"type":"json_object"}},
@@ -794,7 +795,7 @@ For the standard native server, merge the following into `opencode.json`:
     "nosia": {
       "name": "Nosia DGX Spark",
       "package": "@opencode/ai/providers/openai-compatible",
-      "settings": { "baseURL": "http://127.0.0.1:18765/v1" },
+      "settings": { "baseURL": "http://127.0.0.1:8888/v1" },
       "body": { "temperature": 0, "reasoning_effort": "low" },
       "models": {
         "nano": {
@@ -842,7 +843,7 @@ From the source distribution:
 cargo build --release --locked
 bash tests/install.sh                       # isolated fixtures; no model required
 ./check.sh                                  # Rust and CUDA checks on a GB10
-python3 test_sessions.py                    # against a fresh server on port 18765
+python3 test_sessions.py                    # against a fresh server on port 8888
 python3 tests/stream_tools.py               # tool calls, results and SSE parity
 python3 tests/temperature.py                # sampling, mixed requests and cache replay
 python3 tests/advanced.py                   # schemas, tools, logprobs, Responses and edits
@@ -850,8 +851,10 @@ python3 tests/advanced.py                   # schemas, tools, logprobs, Response
 
 For Docker, build both images with `NANO_PROFILE=270k docker compose build`
 and `NANO_PROFILE=512k docker compose build`, then run `bash tests/docker.sh`
-with `MODEL_DIR` set. To run HTTP checks against a running container, export
-`NANO_BASE_URL=http://127.0.0.1:8888/v1` and
+with `MODEL_DIR` set.
+
+HTTP checks default to `http://127.0.0.1:8888/v1`. Set `NANO_BASE_URL` to
+use another endpoint. For Compose, also export
 `NANO_API_KEY_FILE="$HOME/.config/nosia-nano/api-key"`. Run `test_sessions.py`
 against a fresh eight-session server. `python3 tests/serve_bench.py` checks
 authentication when configured, warms up the engine, then measures five
