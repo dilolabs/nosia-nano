@@ -709,11 +709,11 @@ impl Request {
                 if self.stream {
                     state.emit(&response, http)?;
                 }
-                if state.reply.stopped {
+                if state.reply.stop_sequence.is_some() {
                     break;
                 }
             }
-            let stopped = state.reply.stopped;
+            let stopped = state.reply.stop_sequence.is_some();
             if stopped || chunk.finished {
                 let reason = state.reply.finish(eos)?;
                 if chat && reason != "length" {
@@ -1346,7 +1346,7 @@ mod tests {
         }
         assert_eq!(reply.finish(true)?, "tool_calls");
         response.emit(&mut http, &reply, &mut sent, &mut scores)?;
-        assert!(!reply.stopped);
+        assert!(reply.stop_sequence.is_none());
         let deltas: Vec<Value> = std::str::from_utf8(&bytes)?
             .lines()
             .filter_map(|s| s.strip_prefix("data: "))

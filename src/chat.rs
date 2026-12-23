@@ -524,7 +524,7 @@ pub struct Reply {
     pub content: String,
     pub reasoning: String,
     pub reasoning_tokens: usize,
-    pub stopped: bool,
+    pub stop_sequence: Option<String>,
     chat: bool,
     tools: bool,
     stops: Vec<String>,
@@ -553,7 +553,7 @@ impl Reply {
 
     pub fn finish(&mut self, eos: bool) -> Result<&'static str> {
         self.flush();
-        if !eos && !self.stopped {
+        if !eos && self.stop_sequence.is_none() {
             return Ok("length");
         }
         if !self.has_calls() {
@@ -654,13 +654,15 @@ impl Reply {
         if allow_stop {
             for stop in &self.stops {
                 let needle = stop.as_bytes();
-                if let Some(at) = self.pending.windows(needle.len()).position(|s| s == needle) {
-                    end = end.min(at);
-                    self.stopped = true;
+                if let Some(at) = self.pending.windows(needle.len()).position(|s| s == needle)
+                    && at < end
+                {
+                    end = at;
+                    self.stop_sequence = Some(stop.clone());
                 }
             }
         }
-        if self.stopped {
+        if self.stop_sequence.is_some() {
             self.pending.truncate(end);
             self.flush();
             return;
@@ -713,6 +715,27 @@ impl Reply {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn matched_stop_uses_position_then_request_order() {
+        let mut r = Reply::new(true, false, vec!["later".into(), "END".into(), "EN".into()]);
+        r.push(1000, b"ok E", true);
+        assert_eq!(r.content, "ok ");
+        r.push(1000, b"NDlater", true);
+        assert_eq!(r.stop_sequence.as_deref(), Some("END"));
+        assert_eq!(r.content, "ok ");
+        assert_eq!(r.finish(false).unwrap(), "stop");
+    }
+
+    #[test]
+    fn matched_stop_inside_reasoning_keeps_text_private() {
+        let mut r = Reply::new(true, false, vec!["END".into()]);
+        r.push(THINK, b"", true);
+        r.push(1000, b"secret END", true);
+        assert_eq!(r.stop_sequence.as_deref(), Some("END"));
+        assert!(r.content.is_empty());
+        assert_eq!(r.reasoning_tokens, 1);
+    }
 
     #[test]
     #[ignore = "set TEKKEN_JSON to NemoChonk Nano's tekken.json"]
