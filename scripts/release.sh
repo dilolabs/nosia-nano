@@ -75,6 +75,16 @@ check_release() {
     [[ $reported == "nosia-nano $version" ]] || die 'Release version mismatch'
 }
 
+cleanup() {
+    trap '' INT TERM
+    if [[ -n $installer ]]; then
+        # A background job may ignore INT. Only signal our still-running installer.
+        if [[ $(jobs -pr) == "$installer" ]]; then kill -TERM "$installer" 2>/dev/null || :; fi
+        wait "$installer" 2>/dev/null || :
+    fi
+    rm -rf -- "$work"
+}
+
 main() {
     local prefix=$HOME/.local installed='' flavor=linux-aarch64 input=/dev/null
     local dest cli latest tag version newest name root
@@ -126,8 +136,9 @@ main() {
         fi
     fi
 
+    installer=''
     work=$(mktemp -d)
-    trap 'rm -rf -- "$work"' EXIT
+    trap cleanup EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM
     name=nosia-nano-$version-$flavor
@@ -138,7 +149,21 @@ main() {
     # A piped script must never supply an answer to the model license prompt.
     if [[ -z $installed ]] && { : </dev/tty; } 2>/dev/null; then input=/dev/tty; fi
     export NANO_RELEASE_FROM
-    "$root/install.sh" "${args[@]}" < "$input"
+
+    # Keep the child in our terminal's foreground group, but make wait interruptible.
+    set +m
+    local status=0
+    # Defer cancellation until cleanup knows the direct child's PID.
+    trap 'status=130' INT
+    trap 'status=143' TERM
+    "$root/install.sh" "${args[@]}" < "$input" &
+    installer=$!
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    (( status == 0 )) || exit "$status"
+    wait "$installer" || status=$?
+    installer=''
+    return "$status"
 }
 
 main "$@" </dev/null

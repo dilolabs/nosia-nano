@@ -22,7 +22,12 @@ cat > "$assets/bin/curl" <<'EOF'
 set -euo pipefail
 base=https://github.com/dilolabs/nosia-nano/releases
 url=${!#}
-if [[ $url == http://* ]]; then exec "$STATE/bin/curl" "$@"; fi
+if [[ $url == http://* ]]; then
+    if [[ -e $STATE/client-cancelled && -n $(find "$TMPDIR" -name install.sh -print -quit) ]]; then
+        touch "$STATE/download-during-recovery"
+    fi
+    exec "$STATE/bin/curl" "$@"
+fi
 echo "$url" >> "$STATE/requests"
 [[ $1 == -q && $* == *'--fail --silent --show-error --location'* &&
    $* == *'--proto =https --proto-redir =https'* && $* == *'--retry '* &&
@@ -95,6 +100,12 @@ grep -Fq 'Non-interactive install' "$STATE/error"
 printf '%s\n' "$base/latest" "$base/download/v$old/SHA256SUMS" \
     "$base/download/v$old/nosia-nano-$old-linux-aarch64.tar.gz" | diff -u - "$STATE/requests"
 [[ ! -e $dest && ! -L $link && ! -e $STATE/live ]]
+
+# The piped bootstrap must still read a real terminal with job control enabled.
+printf -v bootstrap 'cat %q | bash -m' "$script"
+if printf 'n\n' | SHELL=/bin/bash timeout 10 script -qec "$bootstrap" /dev/null > "$STATE/tty"; then exit 1; fi
+grep -Fq 'Download cancelled' "$STATE/tty"
+[[ ! -e $dest && ! -L $link ]]
 
 # The fresh-install decision must not authorize writes through a new symlink.
 mkdir "$STATE/external"
@@ -215,6 +226,30 @@ mv "$FIXTURES/params.json" "$STATE/saved"
 reject_update
 if grep -qv "^$base/" "$STATE/requests"; then exit 1; fi
 mv "$STATE/saved" "$FIXTURES/params.json"
+
+# Signal only the public command while its installer waits for the candidate.
+for signal in TERM INT; do
+    rm -f "$STATE/client-cancelled" "$STATE/download-during-recovery"
+    mkfifo "$STATE/block-next"
+    # Undo Bash's inherited SIGINT ignore for this isolated background command.
+    env --default-signal=INT "$cli" update </dev/null > "$STATE/error" 2>&1 &
+    wrapper=$!
+    read -r -t 10 client <> "$STATE/client-ready"
+    [[ $wrapper != "$$" && $wrapper != "$client" && -p $STATE/activating ]]
+    kill -s "$signal" "$wrapper"
+    status=0
+    wait "$wrapper" || status=$?
+    if [[ -e $STATE/client-timeout ]]; then echo "Update failed to forward $signal" >&2; exit 1; fi
+    if [[ $signal == TERM ]]; then [[ $status == 143 ]]; else [[ $status == 130 ]]; fi
+    [[ -e $STATE/client-cancelled && ! -d /proc/$client && ! -e $STATE/activating ]]
+    [[ -e $STATE/live && $("$cli" --version) == "nosia-nano $old" ]]
+    grep -Fxq 'Previous service ready: http://127.0.0.1:8888/v1' "$STATE/error"
+    [[ -e $STATE/download-during-recovery && -z $(find "$TMPDIR" -mindepth 1 -print -quit) ]]
+    [[ -z $(find "$prefix/lib" -maxdepth 1 -name '.nosia-nano.*' -print -quit) ]]
+    awk '$1 != "show" {print $1}' "$STATE/commands" |
+        diff -u <(printf '%s\n' stop daemon-reload start stop daemon-reload start) -
+    : > "$STATE/commands"
+done
 
 echo 5 > "$dest/sessions"
 MODEL_DIR=/missing CUDA_HOME=/wrong NANO_SESSIONS=2 "$cli" update > "$STATE/updated"
