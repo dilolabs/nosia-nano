@@ -3,7 +3,7 @@
 use crate::{
     CONTEXT,
     access::{Access, Client, Denial},
-    anthropic::{self, Version},
+    anthropic::{self, Version, output as messages},
     chat::{Chat, EOS, Reply, StreamPosition},
     engine::{Decoding, Engine, SLOTS},
     generation::{Controls, Selection},
@@ -218,7 +218,7 @@ fn read_header<'a>(
         return Ok(None);
     }
     let (key, value) = line.split_once(':').context("invalid HTTP header")?;
-    if is_messages {
+    let value = if is_messages {
         let token = |b: u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b);
         ensure!(
             !key.is_empty()
@@ -226,8 +226,11 @@ fn read_header<'a>(
                 && value.bytes().all(|b| b == b'\t' || !b.is_ascii_control()),
             "invalid HTTP header"
         );
-    }
-    Ok(Some((key, value.trim())))
+        value.trim_matches([' ', '\t'])
+    } else {
+        value.trim()
+    };
+    Ok(Some((key, value)))
 }
 
 fn read_headers(
@@ -258,7 +261,11 @@ fn read_headers(
             beta = true;
         } else if is_messages && key.eq_ignore_ascii_case("content-type") {
             ensure!(json.is_none(), "duplicate content-type");
-            let media_type = value.split(';').next().unwrap_or_default().trim();
+            let media_type = value
+                .split(';')
+                .next()
+                .unwrap_or_default()
+                .trim_end_matches([' ', '\t']);
             json = Some(media_type.eq_ignore_ascii_case("application/json"));
         } else if key.eq_ignore_ascii_case("content-length") {
             ensure!(length.is_none(), "duplicate Content-Length");
@@ -281,7 +288,11 @@ fn read_headers(
         }
     }
     // Reject unauthenticated requests before 100 Continue or allocating a body.
-    let client = match access.authorize(route, authorization.as_deref()) {
+    // The shared Bearer parser trims Unicode whitespace; Messages keys must be ASCII.
+    let credentials = authorization
+        .as_deref()
+        .filter(|v| !is_messages || v.is_ascii());
+    let client = match access.authorize(route, credentials) {
         Ok(client) => client,
         Err(denial) => {
             http.deny(denial)?;
@@ -433,7 +444,7 @@ fn handle(
         streaming: false,
         api: Api::OpenAI,
     };
-    let result = request.and_then(|(route, mut body, client, _version)| {
+    let result = request.and_then(|(route, mut body, client, version)| {
         if messages_route(&route) {
             http.api = Api::Messages;
         }
@@ -451,10 +462,26 @@ fn handle(
             "GET /ready"
                 | "POST /v1/completions"
                 | "POST /v1/chat/completions"
+                | "POST /v1/messages"
                 | "POST /v1/responses"
         ) && !queue.metrics.has_sessions()
         {
             return http.json("503 Service Unavailable", json!({"status":"unavailable"}));
+        }
+        if matches!(http.api, Api::Messages) {
+            let is_count = route == "POST /v1/messages/count_tokens";
+            let input = anthropic::translate(&body, version.context("missing version")?, is_count)?;
+            drop(body);
+            let req: Request = serde_json::from_value(input)?;
+            if req.model.as_deref() != Some(MODEL) {
+                http.error_status = "404 Not Found";
+                bail!("unknown model");
+            }
+            if is_count {
+                let n = req.tokens(tok, true, &mut vec![])?.len();
+                return http.json("200 OK", json!({"input_tokens":n}));
+            }
+            return req.complete(tok, &queue.for_client(client), true, &mut http, check_peer);
         }
         let chat =
             match route.as_str() {
@@ -520,6 +547,12 @@ fn handle(
         } else {
             "invalid_request_error"
         };
+        if http.streaming && matches!(http.api, Api::Messages) {
+            return http.response_events(vec![anthropic::error(
+                http.error_status,
+                "generation failed",
+            )]);
+        }
         let data =
             json!({"error":{"message":error.to_string(),"type":kind,"param":null,"code":null}});
         if http.streaming {
@@ -712,7 +745,7 @@ impl Request {
         );
         ensure!(
             n == 1 || matches!(http.api, Api::OpenAI),
-            "Responses supports a single output"
+            "this endpoint supports a single output"
         );
         let mut images = vec![];
         let ids: Arc<[u32]> = self.tokens(tok, chat, &mut images)?.into();
@@ -746,6 +779,7 @@ impl Request {
             crate::generation::check_buffered_scores(n * limit, top)?;
         }
         let mut response = Completion::new(chat);
+        let anthropic = matches!(http.api, Api::Messages);
         let echo = if self.echo {
             decode_prompt(tok, &ids)?
         } else {
@@ -778,6 +812,7 @@ impl Request {
             replies.push(ChoiceReply {
                 reply: Reply::new(chat, chat && self.chat.tools_enabled(), stops.clone()),
                 sent: StreamPosition::default(),
+                visible: 0,
                 probabilities: OutputScores::new(chat, offset),
                 generated: 0,
                 cached: 0,
@@ -814,12 +849,16 @@ impl Request {
         http.error_status = "500 Internal Server Error";
         if self.stream {
             http.start_stream()?;
-            for index in 0..n {
-                response.index = index;
-                if chat {
-                    http.event(response.chunk(json!({"role":"assistant"}), None))?;
-                } else if !echo.is_empty() {
-                    http.event(response.chunk(json!(echo), None))?;
+            if anthropic {
+                http.response_events(vec![messages::start(&response.id, MODEL, ids.len())])?;
+            } else {
+                for index in 0..n {
+                    response.index = index;
+                    if chat {
+                        http.event(response.chunk(json!({"role":"assistant"}), None))?;
+                    } else if !echo.is_empty() {
+                        http.event(response.chunk(json!(echo), None))?;
+                    }
                 }
             }
         }
@@ -856,13 +895,31 @@ impl Request {
                 state.reason = Some(reason);
                 if self.stream {
                     state.emit(&response, http)?;
-                    let empty = if chat { json!({}) } else { json!("") };
-                    http.event(response.chunk(empty, Some(reason)))?;
+                    if !anthropic {
+                        let empty = if chat { json!({}) } else { json!("") };
+                        http.event(response.chunk(empty, Some(reason)))?;
+                    }
                 }
             }
             Ok(stopped)
         })?;
         let generated: usize = replies.iter().map(|r| r.generated).sum();
+        if anthropic {
+            let state = &replies[0];
+            let message = messages::message(
+                &response.id,
+                MODEL,
+                ids.len(),
+                generated,
+                &state.reply,
+                state.reason.context("missing finish reason")?,
+            )?;
+            return if self.stream {
+                http.response_events(messages::end(&message)?)
+            } else {
+                http.json("200 OK", message)
+            };
+        }
         let reasoning: usize = replies.iter().map(|r| r.reply.reasoning_tokens).sum();
         // A fork made within this request is not a cache hit on input.
         let cached = replies.iter().map(|r| r.cached).min().unwrap_or(0);
@@ -949,6 +1006,7 @@ impl Request {
 struct ChoiceReply {
     reply: Reply,
     sent: StreamPosition,
+    visible: usize,
     probabilities: OutputScores,
     generated: usize,
     cached: usize,
@@ -958,6 +1016,14 @@ struct ChoiceReply {
 
 impl ChoiceReply {
     fn emit(&mut self, response: &Completion, http: &mut Http) -> Result<()> {
+        if matches!(http.api, Api::Messages) {
+            // Only visible text can stream before the complete set of calls is validated.
+            let events = messages::text(&self.reply.content, &mut self.visible);
+            if !events.is_empty() {
+                http.response_events(events)?;
+            }
+            return Ok(());
+        }
         response.emit(http, &self.reply, &mut self.sent, &mut self.probabilities)
     }
 }
@@ -1295,9 +1361,15 @@ mod tests {
             let mut socket = TcpStream::connect(listener.local_addr()?)?;
             socket.set_read_timeout(Some(Duration::from_secs(2)))?;
             let (worker, _) = listener.accept()?;
+            let auth = if messages_route(route) {
+                format!("x-api-key: {token}")
+            } else {
+                format!("Authorization: Bearer {token}")
+            };
             write!(
                 socket,
-                "{route} HTTP/1.1\r\nAuthorization: Bearer {token}\r\nExpect: 100-continue\r\nContent-Length: {}\r\n\r\n{body}",
+                "{route} HTTP/1.1\r\n{auth}\r\nContent-Type: application/json\r\n\
+                 anthropic-version: 2026-10-21\r\nExpect: 100-continue\r\nContent-Length: {}\r\n\r\n{body}",
                 body.len()
             )?;
             connection(&tok, &q, &worker, &access)?;
@@ -1317,9 +1389,26 @@ mod tests {
                 && over.contains("rate_limit_error")
                 && !over.contains("text/event-stream")
         );
+        let routes = ["POST /v1/messages", "POST /v1/messages/count_tokens"];
+        for route in routes {
+            let denied = exchange(route, &monitor, "")?;
+            anthropic_http_tests::check_error(&denied, 403, "permission_error")?;
+        }
+        let body = json!({"model":MODEL,"messages":[{"role":"user","content":"read"}],
+                          "max_tokens":5,"stream":true});
+        let over = exchange("POST /v1/messages", &key, &body.to_string())?;
+        assert!(
+            over.contains("HTTP/1.1 429 ")
+                && over.contains("rate_limit_error")
+                && !over.contains("text/event-stream")
+        );
         assert!(rx.try_recv().is_err());
         fs::remove_file(path)?;
         assert!(exchange("GET /metrics", &monitor, "")?.starts_with("HTTP/1.1 503 "));
+        for route in routes {
+            let unavailable = exchange(route, &key, "")?;
+            anthropic_http_tests::check_error(&unavailable, 503, "api_error")?;
+        }
         assert!(exchange("GET /ready", "", "")?.contains("200 OK"));
         Ok(())
     }
