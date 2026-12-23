@@ -37,7 +37,8 @@ struct Test {
     uint8_t *w = allocate<uint8_t>(2 * weights), *s = allocate<uint8_t>(2 * weights / 16);
     float *x = allocate<float>(8 * 768);
     Route *r = allocate<Route>(8);
-    float *y = allocate<float>(8 * 10 * (4096 + 768));
+    static constexpr size_t outputs = 8 * 10 * (4096 + 768), GUARD = 64;
+    float *y = allocate<float>(outputs + GUARD);
 
     Test() {
         fill<<<2 * weights / 256, 256>>>(w, s, x, r, 2 * weights);
@@ -54,6 +55,8 @@ struct Test {
         assert(!cudaMemcpy(r, host, sizeof(host), cudaMemcpyHostToDevice));
     }
 
+    // Modes: 0 is the reference, 1 and 2 are one row per warp, 3 is the launches
+    // of expert_pair in engine.cu.
     void run(int batch, int mode, bool draft = false) {
         assert(!draft || batch == 1);
         dim3 up = draft ? dim3(512, 10) : dim3(32, 10 * batch, 16);
@@ -67,7 +70,12 @@ struct Test {
                 down = dim3(8, 80, 12);
         }
         if (mode) {
-            expert_mv<false, true><<<up, 256>>>(w, s, x, r, y, 4096, 768);
+            if (mode == 3 && batch >= 2 && !draft) {
+                up.x /= 2;
+                expert_mv<false, true, 2><<<up, 256>>>(w, s, x, r, y, 4096, 768);
+            } else {
+                expert_mv<false, true><<<up, 256>>>(w, s, x, r, y, 4096, 768);
+            }
             expert_mv<true, true><<<down, 256>>>(w + weights, s + weights / 16, y, r, z, 768, 4096);
         } else {
             expert_mv<false><<<up, 256>>>(w, s, x, r, y, 4096, 768);
@@ -85,12 +93,17 @@ struct Test {
             for (bool draft : {false, true}) {
                 if (draft && batch != 1)
                     continue;
-                assert(!cudaMemset(y, 255, bytes));
+                assert(!cudaMemset(y, 255, sizeof(float) * (outputs + GUARD)));
                 run(batch, mode, draft);
                 assert(!cudaMemcpy(actual.data(), y, bytes, cudaMemcpyDeviceToHost));
                 assert(expected == actual);
                 actual.back() ^= 1;
                 assert(expected != actual);
+                uint8_t guard[GUARD];
+                assert(!cudaMemcpy(guard, reinterpret_cast<uint8_t *>(y) + bytes, GUARD,
+                                   cudaMemcpyDeviceToHost));
+                for (uint8_t byte : guard)
+                    assert(byte == 255);
             }
         }
     }
@@ -140,7 +153,7 @@ int main() {
     Test t;
     for (int batch = 1; batch <= 8; batch++)
         t.compare(batch);
-    constexpr int modes = 3;
+    constexpr int modes = 4;
     for (int shared : {0, 3, 6, 10}) {
         t.routes(shared);
         for (int batch = 1; batch <= 8; batch++)
@@ -154,7 +167,8 @@ int main() {
                     }
     }
     fill<<<2 * t.weights / 256, 256>>>(t.w, t.s, t.x, t.r, 2 * t.weights);
-    puts("Expert decode: E2M1 pairs, activation and W2 bitwise equal for rows 1..8 and MTP draft");
+    puts("Expert decode: E2M1 pairs, activation and W2 bitwise equal for rows 1..8 and MTP draft, "
+         "also with two W1 rows per warp");
     if (std::getenv("NANO_BENCH_EXPERT"))
         for (int batch : {1, 2, 3, 4, 6, 8})
             for (int i = 0; i < 7; i++) {
