@@ -189,6 +189,52 @@ fn agent_reply(tok: &Tekken, turn: usize, job: &scheduler::Job) -> Result<()> {
 #[test]
 #[ignore = "requires TEKKEN_JSON and Python 3; synthetic agent responses"]
 fn agent_protocol_loopback() -> Result<()> {
+    scripted_loopback("tests/agent_loopback.py", (33, 1), agent_reply)
+}
+
+#[test]
+#[ignore = "requires TEKKEN_JSON and the Anthropic Python SDK"]
+fn anthropic_loopback() -> Result<()> {
+    scripted_loopback("tests/anthropic_loopback.py", (8, 7), anthropic_reply)
+}
+
+fn anthropic_reply(tok: &Tekken, turn: usize, job: &scheduler::Job) -> Result<()> {
+    use crate::chat::{ARGS, END_THINK, THINK, TOOL_CALL};
+    let mut ids = vec![];
+    match turn {
+        0..=2 => {
+            ids.push(THINK);
+            tok.encode("private", &mut ids)?;
+            ids.push(END_THINK);
+            tok.encode("OK", &mut ids)?;
+        }
+        3 | 4 => {
+            ids.push(TOOL_CALL);
+            tok.encode("read", &mut ids)?;
+            ids.push(ARGS);
+            tok.encode(r#"{"n":1}"#, &mut ids)?;
+        }
+        5 => tok.encode("YES", &mut ids)?,
+        6 => return job.fixture(&[TOOL_CALL], 0),
+        7 => {
+            job.fixture_error();
+            return Ok(());
+        }
+        _ => bail!("unexpected Anthropic request"),
+    }
+    ids.push(EOS);
+    for (i, &id) in ids.iter().enumerate() {
+        let cached = if turn == 1 { job.prompt_length() } else { 0 };
+        job.fixture_chunk(&[id], cached, i + 1 == ids.len())?;
+    }
+    Ok(())
+}
+
+fn scripted_loopback(
+    script: &str,
+    expected: (usize, usize),
+    respond: fn(&Tekken, usize, &scheduler::Job) -> Result<()>,
+) -> Result<()> {
     let tok = Tekken::load(Path::new(
         &env::var_os("TEKKEN_JSON").context("set TEKKEN_JSON")?,
     ))?;
@@ -221,11 +267,13 @@ fn agent_protocol_loopback() -> Result<()> {
                             };
                             // Decoding::new canonicalizes greedy draws to seed zero.
                             assert_eq!(job.seed(), 0);
-                            agent_reply(tok, turns, job)?;
+                            respond(tok, turns, job)?;
                             turns += 1;
                         }
                         Err(RecvTimeoutError::Disconnected) => {
-                            assert_eq!(turns, 26);
+                            if script == "tests/agent_loopback.py" {
+                                assert_eq!(turns, 26);
+                            }
                             probes += 1;
                         }
                         Err(error) => return Err(error.into()),
@@ -233,21 +281,25 @@ fn agent_protocol_loopback() -> Result<()> {
                     worker.join().unwrap()
                 })?;
             }
-            assert_eq!((turns, probes), (33, 1));
+            assert_eq!((turns, probes), expected);
             Ok(())
         });
         let outcome = Command::new("timeout")
-            .args(["120", "python3", "-B", "tests/agent_loopback.py"])
+            .args(["120", "python3", "-B", script])
             .arg(addr.port().to_string())
             .env_clear()
             .env("PATH", env::var_os("PATH").context("missing PATH")?)
             .env("PYTHONNOUSERSITE", "1")
             .env("NANO_SOCKET_FIXTURE", &key)
+            .env(
+                "NANO_PNG_FIXTURE",
+                crate::images::fixture(28, 28).split_once(',').unwrap().1,
+            )
             .status();
         done.store(true, Ordering::Release);
         drop(TcpStream::connect_timeout(&addr, Duration::from_secs(1))?);
         server.join().unwrap()?;
-        ensure!(outcome?.success(), "Python agent checks failed");
+        ensure!(outcome?.success(), "{script} checks failed");
         Ok(())
     })
 }
