@@ -171,6 +171,8 @@ done
 rm "$STATE/redirect"
 
 cuda="$STATE/cuda toolkit"
+# Exercise non-seekable stdin just like curl | bash.
+# shellcheck disable=SC2002
 cat "$script" | MODEL_DIR="$FIXTURES" CUDA_HOME="$cuda" setsid --wait bash > "$STATE/installed"
 grep -Fxq 'Start: nosia-nano start' "$STATE/installed"
 [[ -f $link && ! -e $STATE/live && ! -e $STATE/enabled ]]

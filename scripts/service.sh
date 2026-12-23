@@ -174,8 +174,8 @@ nano_remove() {
         nano_check_prefix
         nano_owned || nano_fail "Registration changed while stopping $unit"
         if ! nano_unregister; then
-            if [[ ! -e $unit_link && ! -L $unit_link ]]; then
-                ln -sT -- "$dest/$unit" "$unit_link" && nano_ctl daemon-reload || :
+            if [[ ! -e $unit_link && ! -L $unit_link ]] && ln -sT -- "$dest/$unit" "$unit_link"; then
+                nano_ctl daemon-reload || :
             fi
             nano_fail "Cannot unregister $unit; installation kept"
         fi
