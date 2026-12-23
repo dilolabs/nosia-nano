@@ -922,6 +922,125 @@ __global__ void expert_mv(const uint8_t *w, const uint8_t *scales, const float *
     }
 }
 
+// Column-major copy of the experts' W2 for decode. Most activations after the
+// clamped squared ReLU are exactly zero; with the 768 outputs of a column side by
+// side, a zero skips the column's 384 bytes. Per expert: 4096 columns (output 2i in
+// the low nibble of byte i), then the UE8M0 scales as 128 rows of 768 outputs.
+// Follows the design of Loke-60000's sparse W2 patch for TensorFold (0067, Apache-2.0):
+// https://github.com/Loke-60000/Mistral-5-NemoChonk-Nano-Single-DGX-Spark
+namespace sparse_w2 {
+constexpr int cols = 4096, rows = 768;
+constexpr size_t scales_at = size_t(cols) * (rows / 2), stride = scales_at + cols / 32 * rows;
+
+// From w and scales after pack_experts<4096>. Grid: (any, experts).
+__global__ void pack(const uint8_t *w, const uint8_t *scales, uint8_t *out) {
+    size_t e = blockIdx.y;
+    auto *words = reinterpret_cast<const uint32_t *>(w + e * rows * (cols / 2));
+    scales += e * rows * (cols / 32);
+    out += e * stride;
+    int t = blockIdx.x * blockDim.x + threadIdx.x, step = gridDim.x * blockDim.x;
+    // A thread writes 8 outputs of one column.
+    for (int i = t; i < cols * (rows / 8); i += step) {
+        int k = i / (rows / 8), r = i % (rows / 8) * 8, word = k % 128 / 8;
+        const uint32_t *p = words + r * (cols / 8) + k / 128 * 128 + word % 4 * 4 + word / 4;
+        uint32_t v = 0;
+        for (int j = 0; j < 8; j++)
+            v |= (p[j * 16] >> (k % 8 * 4) & 15) << (4 * j);
+        reinterpret_cast<uint32_t *>(out)[i] = v;
+    }
+    for (int i = t; i < cols / 32 * rows; i += step) {
+        int b = i / rows, r = i % rows;
+        out[scales_at + i] = scales[(r & ~7) * (cols / 32) + b / 4 * 32 + r % 8 * 4 + b % 4];
+    }
+}
+
+// Same bits as expert_mv<true, true>. Warp g owns that kernel's lanes 4g..4g+3 and a
+// lane 8 outputs: every fmaf chain, less its exact zeros, and the warp_sum tree over the
+// lanes are replayed in order. Ahead columns are loaded at once.
+template <int Ahead>
+__global__ void project(const uint8_t *w, const float *x, const Route *route, float *y) {
+    __shared__ float leaf[32][256];
+    __shared__ uint16_t live[8][cols / 8];
+    int slot = blockIdx.y, lane = threadIdx.x & 31, g = threadIdx.x / 32, first = blockIdx.x * 256;
+    w += route[slot / 10].id[slot % 10] * stride;
+    const uint8_t *scales = w + scales_at + first + lane * 8;
+    w += first / 2 + lane * 4;
+    x += slot * cols;
+    int n = 0;
+    for (int b = g; b < cols / 32; b += 8) {
+        bool on = x[b * 32 + lane] != 0.f;
+        unsigned mask = __ballot_sync(0xffffffff, on);
+        if (on)
+            live[g][n + __popc(mask & ((1u << lane) - 1))] = b * 32 + lane;
+        n += __popc(mask);
+    }
+    __syncwarp();
+    float acc[4][8] = {}, dot[8] = {};
+    int word = -1, block = -1; // the 8 columns of dot, the 32 columns of factors
+    uint2 factors{};
+    auto flush = [&] {
+        if (word < 0)
+            return;
+        if (word / 4 != block) {
+            block = word / 4;
+            factors = *reinterpret_cast<const uint2 *>(scales + block * rows);
+        }
+#pragma unroll
+        for (int l = 0; l < 4; l++)
+            if (l == word % 4)
+#pragma unroll
+                for (int o = 0; o < 8; o++) {
+                    uint8_t scale = (o < 4 ? factors.x : factors.y) >> (o % 4 * 8);
+                    acc[l][o] = fmaf(dot[o], ue8m0(scale), acc[l][o]);
+                    dot[o] = 0;
+                }
+    };
+    for (int b = 0; b < n; b += Ahead) {
+        uint32_t bits[Ahead];
+        int col[Ahead];
+        float act[Ahead];
+#pragma unroll
+        for (int j = 0; j < Ahead; j++)
+            if (b + j < n) {
+                col[j] = live[g][b + j];
+                bits[j] = *reinterpret_cast<const uint32_t *>(w + col[j] * (rows / 2));
+                act[j] = x[col[j]];
+            }
+#pragma unroll
+        for (int j = 0; j < Ahead; j++)
+            if (b + j < n) {
+                if (col[j] / 8 != word) {
+                    flush();
+                    word = col[j] / 8;
+                }
+#pragma unroll
+                for (int k = 0; k < 4; k++) {
+                    float2 f = native_pair(bits[j] >> (8 * k));
+                    dot[2 * k] = fmaf(f.x, act[j], dot[2 * k]);
+                    dot[2 * k + 1] = fmaf(f.y, act[j], dot[2 * k + 1]);
+                }
+            }
+    }
+    flush();
+#pragma unroll
+    for (int l = 0; l < 4; l++)
+#pragma unroll
+        for (int o = 0; o < 8; o++)
+            leaf[4 * g + l][lane * 8 + o] = acc[l][o];
+    __syncthreads();
+    float sum[32];
+#pragma unroll
+    for (int l = 0; l < 32; l++)
+        sum[l] = leaf[l][threadIdx.x];
+#pragma unroll
+    for (int d = 16; d; d >>= 1)
+#pragma unroll
+        for (int l = 0; l < d; l++)
+            sum[l] += sum[l + d];
+    y[slot * rows + first + threadIdx.x] = bf(sum[0]);
+}
+} // namespace sparse_w2
+
 template <bool Routed> __device__ inline float activation(float x) {
     float a = 16.f * tanhf(fmaxf(x, 0.f) / 16.f);
     if (Routed)

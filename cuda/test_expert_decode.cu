@@ -39,9 +39,11 @@ struct Test {
     Route *r = allocate<Route>(8);
     static constexpr size_t outputs = 8 * 10 * (4096 + 768), GUARD = 64;
     float *y = allocate<float>(outputs + GUARD);
+    uint8_t *columns = allocate<uint8_t>(80 * sparse_w2::stride);
 
     Test() {
         fill<<<2 * weights / 256, 256>>>(w, s, x, r, 2 * weights);
+        sparse_w2::pack<<<dim3(64, 80), 256>>>(w + weights, s + weights / 16, columns);
         assert(!cudaDeviceSynchronize());
     }
 
@@ -53,6 +55,19 @@ struct Test {
                 host[i].id[j] = k < shared ? k : i * 10 + k;
             }
         assert(!cudaMemcpy(r, host, sizeof(host), cudaMemcpyHostToDevice));
+    }
+
+    // W2 from the column-major copy, on the activations that W1 left in y.
+    void compare_sparse(int batch) {
+        size_t bytes = sizeof(float) * batch * 10 * 768;
+        std::vector<uint8_t> expected(bytes), actual(bytes);
+        auto *z = y + batch * 10 * 4096;
+        run(batch, 1);
+        assert(!cudaMemcpy(expected.data(), z, bytes, cudaMemcpyDeviceToHost));
+        assert(!cudaMemset(z, 255, bytes));
+        sparse_w2::project<4><<<dim3(3, 10 * batch), 256>>>(columns, y, r, z);
+        assert(!cudaMemcpy(actual.data(), z, bytes, cudaMemcpyDeviceToHost));
+        assert(expected == actual);
     }
 
     // Modes: 0 is the reference, 1 and 2 are one row per warp, 3 is the launches
@@ -140,6 +155,7 @@ struct Test {
         cudaFree(x);
         cudaFree(r);
         cudaFree(y);
+        cudaFree(columns);
     }
 };
 } // namespace
@@ -157,7 +173,7 @@ int main() {
     for (int shared : {0, 3, 6, 10}) {
         t.routes(shared);
         for (int batch = 1; batch <= 8; batch++)
-            t.compare(batch, modes);
+            t.compare(batch, modes), t.compare_sparse(batch);
         if (std::getenv("NANO_BENCH_TILES"))
             for (int batch : {1, 8})
                 for (int i = 0; i < 16; i++)

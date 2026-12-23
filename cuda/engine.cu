@@ -381,6 +381,7 @@ struct Engine {
     bool gb10_fusion = false;
     bool gb10_projections = false;
     bool gb10_decode_attention = false;
+    bool sparse_w2 = false; // fixed at load: the copies are part of the layout
     bool parallel_suffix = false;
     int group_trial = 0;
     Filter filter = Filter::Off;
@@ -395,6 +396,7 @@ struct Engine {
     cublasHandle_t handle = nullptr;
     cublasLtHandle_t lt = nullptr;
     uint8_t *low = nullptr;
+    uint8_t *w2_columns[74]{}; // sparse_w2::pack of w[17], w[18]
     Nvfp4 dense[72][16];
     // Single BF16/Q8, verification of 2..VERIFY rows, then draft steps.
     cudaGraphExec_t *graph = nullptr;
@@ -500,6 +502,12 @@ struct Engine {
             vocab = ::low::pack(weight(top[3]), reinterpret_cast<uint8_t *>(quantized + used),
                                 VOCAB, D);
         used += ::low::bytes(VOCAB, D);
+        for (int i = 0; i < 74; i++)
+            if (sparse_w2 && layer[i].kind == 'E') {
+                used = (used + 127) & ~size_t(127);
+                w2_columns[i] = quantized ? reinterpret_cast<uint8_t *>(quantized + used) : nullptr;
+                used += 512 * ::sparse_w2::stride;
+            }
         return used;
     }
 
@@ -687,8 +695,12 @@ struct Engine {
                 expert_mv<false, true><<<up, 256, 0, side.at>>>(
                     base + w[15], base + w[16], latent, routes, intermediate, 4096, 768);
             }
-            expert_mv<true, true><<<down, 256, 0, side.at>>>(
-                base + w[17], base + w[18], intermediate, routes, bank, 768, 4096);
+            if (auto *columns = w2_columns[reinterpret_cast<const Layer *>(w - 1) - layer])
+                ::sparse_w2::project<4><<<dim3(3, 10 * batch), 256, 0, side.at>>>(
+                    columns, intermediate, routes, bank);
+            else
+                expert_mv<true, true><<<down, 256, 0, side.at>>>(
+                    base + w[17], base + w[18], intermediate, routes, bank, 768, 4096);
         } else {
             expert_mv<false><<<up, 256>>>(base + w[15], base + w[16], latent, routes,
                                           intermediate, 4096, 768);
@@ -1290,11 +1302,12 @@ static MemoryBudget memory_budget(size_t bytes, size_t extra, size_t fp4, size_t
 // Host-only estimate from validated tensor metadata. Neither sizing pass
 // launches a kernel before the corresponding destination has been allocated.
 extern "C" const char *nc_memory_budget(size_t bytes, const Layer *layers, size_t sessions, int banks,
-                                        MemoryBudget *out) {
+                                        bool sparse_w2, MemoryBudget *out) {
     constexpr size_t server_limit = CONTEXT == 524288 ? 4 : MAX_SESSIONS;
     if (!sessions || sessions > server_limit || (banks != 2 && banks != SNAPSHOTS))
         return "invalid cache configuration";
     Engine sizes{};
+    sizes.sparse_w2 = sparse_w2;
     std::memcpy(sizes.layer, layers, sizeof(sizes.layer));
     *out = memory_budget(bytes, sizes.layout(), sizes.dense_layout(), sessions, banks);
     return nullptr;
@@ -1333,7 +1346,10 @@ extern "C" const char *nc_open(Engine **handle, size_t bytes, const Layer *layer
                                const uint64_t *top, size_t context, size_t reserved, int banks,
                                bool tail_checkpoints, bool fast_top_k, bool fused_prefill, bool native_expert,
                                bool gb10_kernels, bool shared_int4, bool pipeline, bool gb10_fusion,
-                               bool gb10_projections, bool gb10_decode_attention) {
+                               bool gb10_projections, bool gb10_decode_attention,
+                               bool sparse_w2) {
+    if (sparse_w2 && !native_expert)
+        return "sparse W2 requires native experts";
     if (context != CONTEXT || !reserved || reserved > MAX_SESSIONS ||
         (banks != 2 && banks != SNAPSHOTS) || (tail_checkpoints && banks != SNAPSHOTS))
         return "invalid cache configuration";
@@ -1360,6 +1376,7 @@ extern "C" const char *nc_open(Engine **handle, size_t bytes, const Layer *layer
     e->gb10_fusion = gb10_fusion;
     e->gb10_projections = gb10_projections;
     e->gb10_decode_attention = gb10_decode_attention;
+    e->sparse_w2 = sparse_w2;
     std::memcpy(e->layer, layers, sizeof(e->layer));
     std::memcpy(e->top, top, sizeof(e->top));
     size_t extra = e->layout();
@@ -1437,6 +1454,10 @@ extern "C" const char *nc_prepare(Engine *e) {
         }
     }
     e->layout();
+    for (int i = 0; i < 74; i++)
+        if (e->w2_columns[i])
+            sparse_w2::pack<<<dim3(64, 512), 256>>>(e->base + e->layer[i].w[17],
+                                                    e->base + e->layer[i].w[18], e->w2_columns[i]);
     e->dense_layout();
     TRY(cudaGetLastError());
     TRY(cudaDeviceSynchronize());

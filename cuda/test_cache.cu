@@ -251,7 +251,7 @@ int main() {
     assert(!cudaFree(nullptr));
     for (bool accelerated : {false, true}) {
         auto *error = nc_open(nullptr, 0, nullptr, nullptr, CONTEXT, 3, 6, false, false, false, false,
-                              false, false, false, accelerated, accelerated, accelerated);
+                              false, false, false, accelerated, accelerated, accelerated, false);
         assert(error && !std::strcmp(error, "invalid cache configuration"));
     }
     assert(e->session_limit == 2);
