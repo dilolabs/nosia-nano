@@ -37,8 +37,10 @@ pub(crate) fn message(
             ensure!(!calls.is_empty(), "empty calls");
             for call in calls {
                 let function = &call["function"];
-                let args: Value = serde_json::from_str(required(function, "arguments")?)?;
+                let raw = required(function, "arguments")?;
+                let args: Value = serde_json::from_str(raw)?;
                 ensure!(args.is_object(), "invalid tool input");
+                crate::grammar::check_tool_numbers(raw.as_bytes())?;
                 blocks.push(json!({
                     "type":"tool_use","id":format!("toolu_{}", required(call, "id")?),
                     "name":required(function, "name")?,"input":args

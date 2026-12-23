@@ -182,7 +182,7 @@ pub fn check_request_numbers(body: &[u8]) -> Result<()> {
         .into_iter()
         .flatten()
     {
-        check_numbers(raw.get().as_bytes())?;
+        check_constraint_numbers(raw.get().as_bytes())?;
     }
     Ok(())
 }
@@ -213,8 +213,29 @@ fn decimal(value: &str) -> Result<(String, i32)> {
     ))
 }
 
+pub(crate) fn check_constraint_numbers(bytes: &[u8]) -> Result<()> {
+    check_numbers(bytes, |number| {
+        let parsed = number.parse::<f64>()?;
+        Ok(parsed.is_finite() && decimal(number)? == decimal(&parsed.to_string())?)
+    })
+}
+
+pub(crate) fn check_tool_numbers(bytes: &[u8]) -> Result<()> {
+    check_numbers(bytes, |number| {
+        // Value preserves 64-bit integers but falls back to f64 on overflow.
+        if !number.contains(['.', 'e', 'E']) {
+            return Ok(number.parse::<u64>().is_ok() || number.parse::<i64>().is_ok());
+        }
+        // serde_json and the prompt's JsonText formatter can break decimal ties differently.
+        let parsed: f64 = serde_json::from_str(number)?;
+        let original = decimal(number)?;
+        Ok(original == decimal(&serde_json::to_string(&parsed)?)?
+            && original == decimal(&format!("{parsed:?}"))?)
+    })
+}
+
 // Called only on parsed JSON. Skip quoted strings including escaped quotes.
-fn check_numbers(bytes: &[u8]) -> Result<()> {
+fn check_numbers(bytes: &[u8], preserves: impl Fn(&str) -> Result<bool>) -> Result<()> {
     let mut i = 0;
     let mut string = false;
     while i < bytes.len() {
@@ -230,11 +251,7 @@ fn check_numbers(bytes: &[u8]) -> Result<()> {
                 }
                 ensure!(i - start <= 64, "excessive JSON number precision");
                 let number = str::from_utf8(&bytes[start..i])?;
-                let parsed = number.parse::<f64>()?;
-                ensure!(
-                    parsed.is_finite() && decimal(number)? == decimal(&parsed.to_string())?,
-                    "JSON number loses precision"
-                );
+                ensure!(preserves(number)?, "JSON number loses precision");
                 continue;
             }
             _ => {}
@@ -535,7 +552,7 @@ impl Json {
     fn finish(&mut self) -> Result<()> {
         ensure!(self.parser.matcher.is_accepting()?, "incomplete JSON");
         let value: Value = serde_json::from_slice(&self.bytes).context("invalid generated JSON")?;
-        check_numbers(&self.bytes)?;
+        check_constraint_numbers(&self.bytes)?;
         ensure!(
             self.parser.validator.is_valid(&value),
             "generated JSON violates schema"
@@ -1440,6 +1457,16 @@ mod tests {
         ] {
             assert!(Grammar::compile(&TOK, Some(&f), None).is_err());
         }
+    }
+
+    #[test]
+    #[ignore = "set TEKKEN_JSON"]
+    fn constrained_json_still_requires_f64_precision_for_integers() -> Result<()> {
+        let mut g = Grammar::compile(&TOK, Some(&json!({"type":"json_object"})), None)?.unwrap();
+        feed(&mut g, r#"{"id":18446744073709551615}"#)?;
+        let err = g.advance(EOS).unwrap_err();
+        assert!(err.to_string().contains("precision"), "{err}");
+        Ok(())
     }
 
     #[test]

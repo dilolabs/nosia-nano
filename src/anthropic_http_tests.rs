@@ -13,8 +13,11 @@ fn tokenizer() -> Result<Tekken> {
 }
 
 fn request(route: &str, body: &Value) -> Result<Incoming> {
+    raw_request(route, &body.to_string())
+}
+
+fn raw_request(route: &str, body: &str) -> Result<Incoming> {
     let access = Access::new(Ipv4Addr::LOCALHOST, None)?;
-    let body = body.to_string();
     let raw = format!(
         "{route} HTTP/1.1\r\n{CURRENT}{JSON}Content-Length: {}\r\n\r\n{body}",
         body.len()
@@ -23,8 +26,15 @@ fn request(route: &str, body: &Value) -> Result<Incoming> {
 }
 
 fn exchange(tok: &Tekken, route: &str, body: &Value, ids: Option<&[u32]>) -> Result<(u16, String)> {
+    exchange_chunk(tok, request(route, body)?, ids.map(|ids| (ids, true)))
+}
+
+fn exchange_chunk(
+    tok: &Tekken,
+    req: Incoming,
+    chunk: Option<(&[u32], bool)>,
+) -> Result<(u16, String)> {
     let (queue, rx) = scheduler::queue_for(1);
-    let req = request(route, body)?;
     thread::scope(move |s| -> Result<_> {
         // The worker owns the only sender. Disconnection proves no work was submitted.
         let worker = s.spawn(move || -> Result<_> {
@@ -33,14 +43,20 @@ fn exchange(tok: &Tekken, route: &str, body: &Value, ids: Option<&[u32]>) -> Res
             Ok(String::from_utf8(out)?)
         });
         let timeout = Duration::from_secs(30);
-        match (rx.recv_timeout(timeout), ids) {
-            (Ok(jobs), Some(ids)) => {
+        match (rx.recv_timeout(timeout), chunk) {
+            (Ok(jobs), Some((ids, finished))) => {
                 assert_eq!(jobs.len(), 1);
-                jobs[0].fixture(ids, jobs[0].prompt_length())?;
+                jobs[0].fixture_chunk(ids, jobs[0].prompt_length(), finished)?;
+                // Keep the sender open: a stop must finish even without a terminal chunk.
                 assert!(matches!(
                     rx.recv_timeout(timeout),
                     Err(RecvTimeoutError::Disconnected)
                 ));
+                #[cfg(feature = "sdk-tests")]
+                if !finished {
+                    // A matched stop sets STOP_STRING before dropping the output.
+                    assert!(!jobs[0].fixture_cancelled());
+                }
             }
             (Err(RecvTimeoutError::Disconnected), None) => {}
             (Ok(_), None) => bail!("unexpected queued job"),
@@ -527,6 +543,35 @@ fn anthropic_generation_matches_tool_replay_and_image_count() -> Result<()> {
     Ok(())
 }
 
+#[test]
+#[ignore = "set TEKKEN_JSON"]
+fn anthropic_replay_rejects_lossy_tool_numbers_before_enqueue() -> Result<()> {
+    let tok = tokenizer()?;
+    for (route, mut v) in [(COUNT, prompt()), (CREATE, create())] {
+        v["messages"] = json!([
+            {"role":"user","content":"read"},
+            {"role":"assistant","content":[
+                {"type":"tool_use","id":"a","name":"read","input":{"items":[{"id":"NUMBER"}]}}]},
+            {"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":"done"}]}
+        ]);
+        for number in [
+            "18446744073709551617",
+            "-9223372036854775809",
+            "1.00000000000000001",
+            "1000000000000000.2",
+        ] {
+            // Inject the literal directly so the test client cannot round it first.
+            let body = v.to_string().replace("\"NUMBER\"", number);
+            let (status, wire) = exchange_chunk(&tok, raw_request(route, &body)?, None)?;
+            assert_eq!(status, 400, "{route}: {number}: {wire}");
+            let error: Value = serde_json::from_str(&wire)?;
+            assert_eq!(error["error"]["type"], "invalid_request_error");
+            assert!(wire.contains("precision"), "{wire}");
+        }
+    }
+    Ok(())
+}
+
 fn check_stop(
     tok: &Tekken,
     mut v: Value,
@@ -537,7 +582,8 @@ fn check_stop(
     v["stop_sequences"] = json!(["never", "END"]);
     for stream in [false, true] {
         v["stream"] = json!(stream);
-        let (status, wire) = exchange(tok, CREATE, &v, Some(ids))?;
+        let finished = ids.last() == Some(&EOS);
+        let (status, wire) = exchange_chunk(tok, request(CREATE, &v)?, Some((ids, finished)))?;
         assert_eq!(status, 200, "{wire}");
         assert!(!wire.contains("tool_use") && !wire.contains("hidden"));
         let stop = if stream {
@@ -791,6 +837,50 @@ fn anthropic_generation_suppresses_calls_on_cutoff_and_error() -> Result<()> {
     call(&tok, &mut calls, "read", "{}")?;
     call(&tok, &mut calls, "read", "{")?;
     check_rejected_calls(&tok, with_tools(), &calls, "invalid JSON tool arguments")
+}
+
+#[test]
+#[ignore = "set TEKKEN_JSON"]
+fn anthropic_generation_rejects_lossy_tool_numbers_as_a_batch() -> Result<()> {
+    let tok = tokenizer()?;
+    let mut calls = vec![];
+    call(&tok, &mut calls, "read", r#"{"id":18446744073709551617}"#)?;
+    check_rejected_calls(&tok, with_tools(), &calls, "JSON number loses precision")?;
+
+    let mut calls = vec![];
+    call(&tok, &mut calls, "read", "{}")?;
+    call(
+        &tok,
+        &mut calls,
+        "read",
+        r#"{"nested":[1.00000000000000001]}"#,
+    )?;
+    check_rejected_calls(&tok, with_tools(), &calls, "JSON number loses precision")
+}
+
+#[test]
+#[ignore = "set TEKKEN_JSON"]
+fn anthropic_generation_preserves_exact_tool_numbers_and_quoted_digits() -> Result<()> {
+    let tok = tokenizer()?;
+    let input = r#"{"id":18446744073709551615,"nested":[-9223372036854775808,1.250e-2,"\"18446744073709551617\""]}"#;
+    let expected = json!({"id":u64::MAX,"nested":[i64::MIN,0.0125,"\"18446744073709551617\""]});
+    let mut ids = vec![];
+    call(&tok, &mut ids, "read", input)?;
+    ids.push(EOS);
+    let mut v = with_tools();
+    v["max_tokens"] = json!(ids.len());
+    let (status, wire) = exchange(&tok, CREATE, &v, Some(&ids))?;
+    assert_eq!(status, 200, "{wire}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&wire)?["content"][0]["input"],
+        expected
+    );
+    v["stream"] = json!(true);
+    let (_, wire) = exchange(&tok, CREATE, &v, Some(&ids))?;
+    let frames = events(&wire)?;
+    assert_eq!(frames[2]["delta"]["partial_json"], expected.to_string());
+    assert_eq!(frames.last().unwrap()["type"], "message_stop");
+    Ok(())
 }
 
 #[test]

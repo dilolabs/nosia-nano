@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, bail, ensure};
 use blocks::history;
-use serde_json::{Value, json};
+use serde_json::{Value, json, value::RawValue};
 
 mod blocks;
 pub(crate) mod output;
@@ -29,7 +29,19 @@ pub(crate) fn error(status: &str, message: &str) -> Value {
 }
 
 pub(crate) fn translate(body: &[u8], ver: Version, count: bool) -> Result<Value> {
-    crate::grammar::check_request_numbers(body)?;
+    #[derive(serde::Deserialize)]
+    struct RawFields<'a> {
+        #[serde(borrow)]
+        tools: Option<&'a RawValue>,
+        #[serde(borrow)]
+        messages: &'a RawValue,
+    }
+    let raw: RawFields = serde_json::from_slice(body)?;
+    if let Some(tools) = raw.tools {
+        crate::grammar::check_constraint_numbers(tools.get().as_bytes())?;
+    }
+    // Only tool_use.input accepts numbers in the message history.
+    crate::grammar::check_tool_numbers(raw.messages.get().as_bytes())?;
     let req: Value = serde_json::from_slice(body)?;
     let fields = match (count, ver) {
         (true, _) => "model system messages tools tool_choice",

@@ -274,6 +274,32 @@ fn request_rejects_lossy_schema_numbers_before_translation() {
     let body = br#"{"model":"m","messages":[{"role":"user","content":"x"}],"tools":[{"name":"f","input_schema":{"type":"object","minimum":1.00000000000000001}}]}"#;
     let err = translate(body, Version::Current, true).unwrap_err();
     assert!(err.to_string().contains("precision"), "{err}");
+
+    // Schema constraints still pass through f64, even for an exact JSON integer.
+    let mut v = conversation();
+    v["tools"] = json!([{"name":"read","input_schema":{"type":"object","const":{"id":u64::MAX}}}]);
+    let err = adapt(&v, Version::Current, true).unwrap_err();
+    assert!(err.to_string().contains("precision"), "{err}");
+}
+
+#[test]
+fn request_preserves_exact_tool_numbers_and_quoted_digits() -> Result<()> {
+    let input = json!({"ids":[u64::MAX, i64::MIN, 9007199254740993u64],
+        "nested":{"price":0.1,"rate":1.25e-8,"note":"\"18446744073709551617\" \\ 1.00000000000000001"}});
+    let mut v = conversation();
+    v["messages"][1]["content"][1]["input"] = input.clone();
+    for count in [true, false] {
+        if !count {
+            v["max_tokens"] = json!(8);
+        }
+        let chat = adapt(&v, Version::Current, count)?;
+        assert_eq!(
+            chat["messages"][2]["tool_calls"][0]["function"]["arguments"],
+            input
+        );
+    }
+
+    Ok(())
 }
 
 #[test]
@@ -597,7 +623,16 @@ fn output_tool_only_starts_at_zero_with_one_complete_json_delta() -> Result<()> 
 
 #[test]
 fn output_rejects_invalid_tool_inputs_only_on_completed_turns() -> Result<()> {
-    for input in ["{", "[]"] {
+    for input in [
+        "{",
+        "[]",
+        r#"{"x":1000000000000000.3}"#,
+        r#"{"id":18446744073709551617}"#,
+        r#"{"id":-9223372036854775809}"#,
+        r#"{"id":18446744073709552000}"#,
+        r#"{"items":[{"x":1.00000000000000001}]}"#,
+        r#"{"x":1e-400}"#,
+    ] {
         let mut r = Reply::new(true, true, vec![]);
         r.push(TOOL_CALL, b"", true);
         r.push(1000, b"read", true);
@@ -608,7 +643,8 @@ fn output_rejects_invalid_tool_inputs_only_on_completed_turns() -> Result<()> {
         assert_eq!(cut["stop_reason"], "max_tokens");
         assert_eq!(cut["content"], json!([]));
         let reason = r.finish(true)?;
-        assert!(output::message("chatcmpl-a", "m", 7, 4, &r, reason).is_err());
+        let result = output::message("chatcmpl-a", "m", 7, 4, &r, reason);
+        assert!(result.is_err(), "{input}: {result:?}");
     }
     Ok(())
 }

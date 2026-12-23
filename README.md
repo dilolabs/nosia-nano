@@ -429,7 +429,8 @@ Only the client runs tools. Wait for `stop_reason: "tool_use"` and, for SSE,
 the closing `message_stop`. Check permissions and arguments before execution.
 Replay the assistant content, then start the next user turn with one text
 `tool_result` per call. Match `tool_use_id` to the call's ID. Set `is_error: true`
-for a failed tool.
+for a failed tool. Nano rejects tool input numbers that would lose precision
+in a reply or on replay.
 
 **Unsupported.** Nano rejects `anthropic-beta`, `thinking`, `cache_control`,
 `cache_salt`, `output_config`, `metadata`, `service_tier`, citations,
