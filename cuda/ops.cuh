@@ -146,26 +146,47 @@ __device__ __forceinline__ void norm_row(const In *src, const BF *read, const BF
                                          bool mx) {
     src += blockIdx.x * (read ? 3 * N : N);
     dst += blockIdx.x * N;
-    float x[N / 256], sum = 0;
+    constexpr int columns = N / 256;
+    // The gate divisions and the MXFP8 rounding branch. Issue the loads of all
+    // columns together outside them, rather than waiting for one at a time.
+    float x[columns], sum = 0;
+    BF scale[columns];
 #pragma unroll
-    for (int j = 0; j < N / 256; j++) {
-        int i = threadIdx.x + 256 * j;
-        float v = float(src[i]);
-        if (read) {
-            v = 0;
+    for (int j = 0; j < columns; j++)
+        scale[j] = weight[threadIdx.x + 256 * j];
+    if (read) {
+        float gate[3];
 #pragma unroll
-            for (int s = 0; s < 3; s++)
-                v = fmaf(bf(sigmoid(float(read[s]))), float(src[s * N + i]), v);
+        for (int s = 0; s < 3; s++)
+            gate[s] = bf(sigmoid(float(read[s])));
+#pragma unroll
+        for (int j = 0; j < columns; j++)
+            x[j] = 0;
+#pragma unroll
+        for (int s = 0; s < 3; s++) {
+            In v[columns];
+#pragma unroll
+            for (int j = 0; j < columns; j++)
+                v[j] = src[s * N + threadIdx.x + 256 * j];
+#pragma unroll
+            for (int j = 0; j < columns; j++)
+                x[j] = fmaf(gate[s], float(v[j]), x[j]);
         }
-        x[j] = bf(v);
+    } else {
+#pragma unroll
+        for (int j = 0; j < columns; j++)
+            x[j] = float(src[threadIdx.x + 256 * j]);
+    }
+#pragma unroll
+    for (int j = 0; j < columns; j++) {
+        x[j] = bf(x[j]);
         sum = fmaf(x[j], x[j], sum);
     }
     float inv = rsqrtf(reduce(sum) / N + 1.e-5f);
 #pragma unroll
-    for (int j = 0; j < N / 256; j++) {
-        int i = threadIdx.x + 256 * j;
-        float result = bf(x[j] * inv * float(weight[i]));
-        dst[i] = Out(mx ? warp_mx(result) : result);
+    for (int j = 0; j < columns; j++) {
+        float result = bf(x[j] * inv * float(scale[j]));
+        dst[threadIdx.x + 256 * j] = Out(mx ? warp_mx(result) : result);
     }
 }
 
