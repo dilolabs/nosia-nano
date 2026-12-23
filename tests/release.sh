@@ -49,6 +49,18 @@ if [[ $url == http://* ]]; then
     exec "$STATE/bin/curl" "$@"
 fi
 echo "$url" >> "$STATE/requests"
+if [[ $url == https://huggingface.co/* && -n ${MODEL_INTERRUPT:-} ]]; then
+    part=${@: -2:1}
+    [[ $* == *'--continue-at - --output '* && $part == "$STATE/model-cache"/nosia-nano/*/*.part ]]
+    # Signal only the isolated bootstrap, the parent of this mock's installer.
+    [[ $(awk '$1 == "PPid:" {print $2}' "/proc/$PPID/status") == "$BOOTSTRAP_PID" ]]
+    echo partial > "$part"
+    echo "$$ $PPID $part" > "$STATE/model-started"
+    trap 'touch "$STATE/model-stopped"; exit 143' TERM
+    kill -s "$MODEL_INTERRUPT" "$BOOTSTRAP_PID"
+    read -r -t 5 _ <> "$STATE/stall-model" || :
+    exit 28
+fi
 [[ $1 == -q && $* == *'--fail --silent --show-error --location'* &&
    $* == *'--proto =https --proto-redir =https'* && $* == *'--retry '* &&
    $* == *'--connect-timeout '* && $* == *'--max-time '* ]]
@@ -126,6 +138,26 @@ printf -v bootstrap 'cat %q | bash -m' "$script"
 if printf 'n\n' | SHELL=/bin/bash timeout 10 script -qec "$bootstrap" /dev/null > "$STATE/tty"; then exit 1; fi
 grep -Fq 'Download cancelled' "$STATE/tty"
 [[ ! -e $dest && ! -L $link ]]
+
+# Accept the prompt, then interrupt the bootstrap during a stalled model transfer.
+mkfifo "$STATE/stall-model"
+printf -v bootstrap "export BOOTSTRAP_PID=\$\$; exec bash < %q" "$script"
+for signal in TERM INT; do
+    rm -f "$STATE/model-started" "$STATE/model-stopped"
+    status=0
+    printf 'y\n' | SHELL=/bin/bash MODEL_INTERRUPT="$signal" XDG_CACHE_HOME="$STATE/model-cache" \
+        timeout 10 script -qec "$bootstrap" /dev/null > "$STATE/tty" || status=$?
+    read -r curl_pid installer_pid part < "$STATE/model-started"
+    if [[ ! -e $STATE/model-stopped || -d /proc/$curl_pid || -d /proc/$installer_pid ]]; then
+        echo "Bootstrap failed to cancel and reap the model download on $signal" >&2
+        exit 1
+    fi
+    if [[ $signal == TERM ]]; then [[ $status == 143 ]]; else [[ $status == 130 ]]; fi
+    grep -Fxq partial "$part"
+    flock -n "${part%/*}" true
+    flock -n "$prefix" true
+    [[ ! -e ${part%.part} && ! -e $dest && ! -L $link && -z $(find "$TMPDIR" -mindepth 1 -print -quit) ]]
+done
 
 # The fresh-install decision must not authorize writes through a new symlink.
 mkdir "$STATE/external"

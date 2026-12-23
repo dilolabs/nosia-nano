@@ -74,7 +74,8 @@ nano_has_unit() {
 }
 
 nano_safe_unit_paths() {
-    [[ $dest =~ ^/[-a-zA-Z0-9._+/\ ]+$ && $unit_link == /* ]]
+    [[ $dest =~ ^/[-a-zA-Z0-9._+/\ ]+$ && $unit_link == /* &&
+       ! -L $prefix/bin && ! -L $prefix/lib ]]
 }
 
 nano_pristine_unit() {

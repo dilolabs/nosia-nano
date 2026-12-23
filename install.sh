@@ -239,6 +239,30 @@ if (( !binary )); then
 fi
 nano_libraries "$engine"
 
+cancel_model_transfer() {
+    trap '' INT TERM
+    if [[ $(jobs -pr) == "$1" ]]; then kill -TERM "$1" 2>/dev/null || :; fi
+    wait "$1" 2>/dev/null || :
+    exit "$2"
+}
+
+download_model_part() {
+    local client status=0
+    # Defer cancellation until we know curl's PID. Only the installer holds the locks.
+    trap 'status=130' INT
+    trap 'status=143' TERM
+    curl -q --fail --location --proto '=https' --proto-redir '=https' \
+        --retry 4 --connect-timeout 30 --progress-bar --continue-at - \
+        --output "$1" "$2" 8<&- 9<&- &
+    client=$!
+    trap 'cancel_model_transfer "$client" 130' INT
+    trap 'cancel_model_transfer "$client" 143' TERM
+    (( status == 0 )) || cancel_model_transfer "$client" "$status"
+    wait "$client" || status=$?
+    trap - INT TERM
+    return "$status"
+}
+
 fetch_model() {
     local hash name part
     (( !offline )) && [[ ${HF_HUB_OFFLINE:-0} != 1 ]] || die 'No cached model. Supply --model-dir DIR or allow downloads.'
@@ -273,9 +297,7 @@ fetch_model() {
         else
             [[ ! -e $part || ( -f $part && $(stat -c %h "$part") == 1 ) ]] || die "Unsafe partial file: $part"
             echo "Downloading $name"
-            curl -q --fail --location --proto '=https' --proto-redir '=https' \
-                --retry 4 --connect-timeout 30 --progress-bar --continue-at - \
-                --output "$part" "https://huggingface.co/$repo/resolve/$revision/$name"
+            download_model_part "$part" "https://huggingface.co/$repo/resolve/$revision/$name"
         fi
         if ! (cd "$local_model" && printf '%s  %s.part\n' "$hash" "$name" | sha256sum --status -c -); then
             rm -f -- "$part"

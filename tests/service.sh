@@ -202,6 +202,26 @@ reject "${add[@]}" --check
 [[ ! -e $prefix && ! -e $XDG_CONFIG_HOME/systemd ]]
 reject "${add[@]}"
 rm "$STATE/no-manager"
+
+# A service needs the launcher and unit to resolve to the same prefix.
+mkdir -p "$prefix"/{bin,lib}
+: > "$STATE/commands"
+for dir in "$prefix/bin" "$prefix/lib"; do
+    mv "$dir" "$dir.real"
+    ln -s "$dir.real" "$dir"
+    reject "${add[@]}" --check
+    reject "${add[@]}"
+    [[ ! -e $dest && ! -L $link ]]
+    # Plain foreground installation remains independent of service restrictions.
+    "${install[@]}" --model-dir "$FIXTURES" >/dev/null
+    "$cli" inspect >/dev/null
+    reject "${install[@]}" --update --service
+    [[ ! -e $dest/$unit && ! -L $link && ! -s $STATE/commands ]]
+    "${install[@]}" --uninstall >/dev/null
+    rm "$dir"
+    mv "$dir.real" "$dir"
+done
+
 reject env LOAD_STATE=loaded "${add[@]}"
 reject env LOAD_STATE= "${add[@]}"
 for char in '%' '$' '"' "\\" $'\n'; do reject "${add[@]}" --prefix "$prefix$char"; done
@@ -416,6 +436,16 @@ cp "$STATE/old" "$STATE/new"
 echo '# new engine' >> "$STATE/new"
 release new
 : > "$STATE/commands"
+# An implicit service update must also reject a redirected bin or lib before downtime.
+for dir in "$prefix/bin" "$prefix/lib"; do
+    mv "$dir" "$dir.real"
+    ln -s "$dir.real" "$dir"
+    reject "${update[@]}"
+    [[ -e $STATE/live && ! -s $STATE/commands ]]
+    cmp "$STATE/old" "$dest/engine"
+    rm "$dir"
+    mv "$dir.real" "$dir"
+done
 reject env CONTEXT=524288 "${update[@]}"
 grep -Fq 'Engine context does not match' "$STATE/error" || { cat "$STATE/error" >&2; exit 1; }
 expect_actions
