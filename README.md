@@ -60,12 +60,16 @@ absolute [key file](#authentication) path.
 
 ### Foreground server
 
-From the project directory (including the public v10.1.0 archives):
+From the project directory:
 
 ```bash
 ./install.sh --profile auto
-~/.local/bin/nosia-nano serve
+~/.local/bin/nosia-nano serve 8888
 ```
+
+The public v10.1.0 launcher defaults to port `18765`; service-capable builds
+default to `8888`. Both bind to `127.0.0.1` without authentication by default.
+Keep the API private.
 
 For the original 270K default, run `./install.sh`. Choose `--profile 512k`
 for four long sessions from source. Automatic selection never enables 1M.
@@ -73,8 +77,7 @@ To check an existing local checkpoint and host first, run `./install.sh --check`
 
 No `sudo` or shell profile edits are needed. Use `nosia-nano serve 9000`
 to change the port. Stop with Ctrl+C. The first server load takes about one
-minute on the tested system. Both modes default to `127.0.0.1:8888` without
-authentication. Keep it private.
+minute on the tested system.
 
 Try a request from another terminal:
 
