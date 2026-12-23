@@ -216,3 +216,203 @@ fn history_rejects_interrupted_or_duplicate_calls_across_messages() {
     ]}));
     assert!(history(&req).is_err());
 }
+
+fn adapt(v: &Value, ver: Version, count: bool) -> Result<Value> {
+    translate(&serde_json::to_vec(v)?, ver, count)
+}
+
+#[test]
+fn request_count_and_create_share_the_prompt() -> Result<()> {
+    let mut v = conversation();
+    v["tools"] = json!([{"name":"read","input_schema":{"type":"object"},"strict":true}]);
+    v["tool_choice"] = json!({"type":"any","disable_parallel_tool_use":true});
+    let count = adapt(&v, Version::Current, true)?;
+    assert_eq!(count["model"], "m");
+    assert_eq!(count["messages"], Value::Array(history(&v)?));
+    assert_eq!(count["tool_choice"], "required");
+    assert_eq!(count["parallel_tool_calls"], false);
+    assert_eq!(count["tools"][0]["function"]["strict"], true);
+    assert_eq!(count["chat_template_kwargs"]["enable_thinking"], false);
+    assert!(adapt(&v, Version::Current, false).is_err());
+    v["max_tokens"] = json!(40);
+    assert!(adapt(&v, Version::Current, true).is_err());
+    let mut create = adapt(&v, Version::Current, false)?;
+    assert_eq!(
+        create.as_object_mut().unwrap().remove("max_tokens"),
+        Some(json!(40))
+    );
+    assert_eq!(create, count);
+    Ok(())
+}
+
+#[test]
+fn request_requires_a_nonblank_model() {
+    let mut v = json!({"messages":[{"role":"user","content":"hello"}]});
+    assert!(adapt(&v, Version::Current, true).is_err());
+    v["model"] = json!("  ");
+    assert!(adapt(&v, Version::Current, true).is_err());
+}
+
+#[test]
+fn request_rejects_plain_assistant_text_at_either_end() -> Result<()> {
+    let user = json!({"role":"user","content":"hello"});
+    let assistant = json!({"role":"assistant","content":"hi"});
+    let mut v = json!({"model":"m","messages":[user, assistant, user]});
+    adapt(&v, Version::Current, true)?;
+    for messages in [json!([assistant, user]), json!([user, assistant])] {
+        v["messages"] = messages;
+        assert!(adapt(&v, Version::Current, true).is_err(), "{v}");
+    }
+    Ok(())
+}
+
+#[test]
+fn request_rejects_lossy_schema_numbers_before_translation() {
+    let body = br#"{"model":"m","messages":[{"role":"user","content":"x"}],"tools":[{"name":"f","input_schema":{"type":"object","minimum":1.00000000000000001}}]}"#;
+    let err = translate(body, Version::Current, true).unwrap_err();
+    assert!(err.to_string().contains("precision"), "{err}");
+}
+
+#[test]
+fn request_maps_custom_tools_and_selection() -> Result<()> {
+    let mut v = conversation();
+    v["tools"] = json!([{"type":"custom","name":"read","description":"Read a file",
+        "input_schema":{"type":"object","properties":{"n":{"type":"integer"}}},"strict":false}]);
+    v["tool_choice"] = json!({"type":"none"});
+    let none = adapt(&v, Version::Current, true)?;
+    assert_eq!(none["tool_choice"], "none");
+    assert!(none.get("parallel_tool_calls").is_none());
+    v["tool_choice"] = json!({"type":"auto","disable_parallel_tool_use":false});
+    let auto = adapt(&v, Version::Current, true)?;
+    assert_eq!(auto["tool_choice"], "auto");
+    assert_eq!(auto["parallel_tool_calls"], true);
+    assert_eq!(
+        auto["tools"],
+        json!([{"type":"function","function":{
+            "name":"read","description":"Read a file",
+            "parameters":v["tools"][0]["input_schema"],"strict":false
+        }}])
+    );
+    v["tool_choice"] = json!({"type":"tool","name":"read"});
+    let named = adapt(&v, Version::Current, true)?;
+    assert_eq!(
+        named["tool_choice"],
+        json!({"type":"function","function":{"name":"read"}})
+    );
+    Ok(())
+}
+
+#[test]
+fn request_rejects_invalid_tool_definitions_and_choices() {
+    let mut v = conversation();
+    let tool = json!({"name":"read","input_schema":{"type":"object"}});
+    v["tool_choice"] = json!({"type":"any"});
+    assert!(adapt(&v, Version::Current, true).is_err());
+    v["tools"] = json!([tool]);
+    for choice in [
+        json!({"type":"tool","name":"absent"}),
+        json!({"type":"auto","name":"read"}),
+        json!({"type":"auto","disable_parallel_tool_use":1}),
+        json!({"type":"none","disable_parallel_tool_use":false}),
+        json!({"type":"required"}),
+    ] {
+        v["tool_choice"] = choice;
+        assert!(adapt(&v, Version::Current, true).is_err(), "{v}");
+    }
+    v["tool_choice"] = json!({"type":"none"});
+    v["tools"] = json!([tool, tool]);
+    assert!(adapt(&v, Version::Current, true).is_err());
+    for (field, value) in [
+        ("strict", json!("true")),
+        ("description", json!(1)),
+        ("name", json!(" ")),
+        ("input_schema", json!({"type":"array"})),
+        ("type", json!("web_search_20250305")),
+        ("cache_control", json!({})),
+    ] {
+        v["tools"] = json!([tool]);
+        v["tools"][0][field] = value;
+        assert!(adapt(&v, Version::Current, true).is_err(), "{field}");
+    }
+}
+
+#[test]
+fn request_count_rejects_all_generation_fields() {
+    for (field, value) in [
+        ("max_tokens", json!(1)),
+        ("stream", json!(false)),
+        ("stop_sequences", json!(["end"])),
+        ("temperature", json!(0.7)),
+        ("top_p", json!(0.5)),
+        ("top_k", json!(3)),
+    ] {
+        let mut v = conversation();
+        v[field] = value;
+        for ver in [Version::Current, Version::Legacy] {
+            let err = adapt(&v, ver, true).unwrap_err();
+            assert!(err.to_string().contains(field), "{ver:?}: {err}");
+        }
+    }
+}
+
+#[test]
+fn request_maps_generation_fields_and_limits_sampling_to_legacy() -> Result<()> {
+    let mut v = conversation();
+    v["max_tokens"] = json!(40);
+    v["stream"] = json!(true);
+    v["stop_sequences"] = json!(["end", "stop"]);
+    let create = adapt(&v, Version::Current, false)?;
+    assert_eq!(create["stream"], true);
+    assert_eq!(create["stop"], v["stop_sequences"]);
+    assert!(create.get("stop_sequences").is_none());
+    for (field, value) in [
+        ("temperature", json!(0.7)),
+        ("top_p", json!(0.5)),
+        ("top_k", json!(3)),
+    ] {
+        v[field] = value;
+        let err = adapt(&v, Version::Current, false).unwrap_err();
+        assert!(err.to_string().contains(field), "{err}");
+        assert_eq!(adapt(&v, Version::Legacy, false)?[field], v[field]);
+        v.as_object_mut().unwrap().remove(field);
+    }
+    v["temperature"] = json!(0);
+    v["top_p"] = json!(1);
+    v["top_k"] = json!(262144);
+    adapt(&v, Version::Legacy, false)?;
+    Ok(())
+}
+
+#[test]
+fn request_rejects_unrepresentable_options() {
+    for (key, val) in [
+        ("thinking", json!({"type":"enabled"})),
+        ("cache_control", json!({})),
+        ("output_config", json!({})),
+        ("stop_sequences", json!("stop")),
+        ("stop_sequences", json!(["stop", null])),
+        ("stream", json!(1)),
+        ("max_tokens", json!(0)),
+        ("max_tokens", json!(-1)),
+        ("max_tokens", json!(1.5)),
+        ("n", json!(2)),
+        ("temperature", json!(1.1)),
+        ("top_k", json!(0)),
+        ("top_k", json!(262145)),
+        ("top_p", json!(-1)),
+        (
+            "tools",
+            json!([{"name":"web","type":"web_search_20250305"}]),
+        ),
+        ("tool_choice", json!({"type":"tool","name":"absent"})),
+    ] {
+        let mut v = conversation();
+        v["max_tokens"] = json!(1);
+        v[key] = val;
+        assert!(
+            adapt(&v, Version::Legacy, false).is_err(),
+            "{key}: {}",
+            v[key]
+        );
+    }
+}
