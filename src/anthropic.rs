@@ -15,6 +15,19 @@ pub(crate) enum Version {
     Current,
 }
 
+pub(crate) fn error(status: &str, message: &str) -> Value {
+    let kind = match status.split_whitespace().next() {
+        Some("401") => "authentication_error",
+        Some("403") => "permission_error",
+        Some("404") => "not_found_error",
+        Some("413") => "request_too_large",
+        Some("429") => "rate_limit_error",
+        Some("500" | "503") => "api_error",
+        _ => "invalid_request_error",
+    };
+    json!({"type":"error","error":{"type":kind,"message":message}})
+}
+
 pub(crate) fn translate(body: &[u8], ver: Version, count: bool) -> Result<Value> {
     crate::grammar::check_request_numbers(body)?;
     let req: Value = serde_json::from_slice(body)?;

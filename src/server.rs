@@ -3,6 +3,7 @@
 use crate::{
     CONTEXT,
     access::{Access, Client, Denial},
+    anthropic::{self, Version},
     chat::{Chat, EOS, Reply, StreamPosition},
     engine::{Decoding, Engine, SLOTS},
     generation::{Controls, Selection},
@@ -117,7 +118,27 @@ fn connection(tok: &Tekken, queue: &Queue, socket: &TcpStream, access: &Access) 
     })
 }
 
-type Incoming = (String, Vec<u8>, Client);
+enum Api {
+    OpenAI,
+    Responses(Box<Responses>),
+    Messages,
+}
+
+fn messages_route(route: &str) -> bool {
+    matches!(
+        route,
+        "POST /v1/messages" | "POST /v1/messages/count_tokens"
+    )
+}
+
+type Incoming = (String, Vec<u8>, Client, Option<Version>);
+
+struct RequestHead {
+    size: usize,
+    continued: bool,
+    client: Client,
+    version: Option<Version>,
+}
 
 fn read_request(
     mut input: impl BufRead,
@@ -139,87 +160,188 @@ fn read_request(
         matches!(request.next(), Some("HTTP/1.0" | "HTTP/1.1")) && request.next().is_none(),
         "expected HTTP/1.x"
     );
-    let route = format!("{method} {path}");
+    let mut route = format!("{method} {path}");
+    // Keep the existing path normalization for OpenAI, but require literal Messages targets.
+    if path != target && messages_route(&route) {
+        route = format!("{method} {target}");
+    }
+    let is_messages = messages_route(&route);
+    let mut http = Http {
+        out,
+        error_status: "400 Bad Request",
+        streaming: false,
+        api: if is_messages {
+            Api::Messages
+        } else {
+            Api::OpenAI
+        },
+    };
+    let head = match read_headers(headers, &route, access, &mut http) {
+        Ok(Some(head)) => head,
+        Ok(None) => return Ok(None),
+        Err(e) if is_messages && !e.is::<io::Error>() => {
+            http.json(
+                http.error_status,
+                json!({"error":{"message":e.to_string()}}),
+            )?;
+            return Ok(None);
+        }
+        Err(e) => return Err(e),
+    };
+    if head.continued {
+        out.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
+        out.flush()?;
+    }
+    let mut body = vec![0; head.size];
+    input.read_exact(&mut body)?;
+    Ok(Some((route, body, head.client, head.version)))
+}
+
+fn read_header<'a>(
+    headers: &mut impl BufRead,
+    line: &'a mut String,
+    is_messages: bool,
+) -> Result<Option<(&'a str, &'a str)>> {
+    line.clear();
+    match headers.read_line(line) {
+        Ok(0) => bail!("missing or oversized HTTP headers"),
+        Err(e) if is_messages && e.kind() == io::ErrorKind::InvalidData => {
+            bail!("invalid HTTP header")
+        }
+        result => result?,
+    };
+    let line = line
+        .strip_suffix("\r\n")
+        .or_else(|| line.strip_suffix('\n'))
+        .unwrap_or(line);
+    if line.is_empty() {
+        return Ok(None);
+    }
+    let (key, value) = line.split_once(':').context("invalid HTTP header")?;
+    if is_messages {
+        let token = |b: u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b);
+        ensure!(
+            !key.is_empty()
+                && key.bytes().all(token)
+                && value.bytes().all(|b| b == b'\t' || !b.is_ascii_control()),
+            "invalid HTTP header"
+        );
+    }
+    Ok(Some((key, value.trim())))
+}
+
+fn read_headers(
+    mut headers: impl BufRead,
+    route: &str,
+    access: &Access,
+    http: &mut Http,
+) -> Result<Option<RequestHead>> {
+    let is_messages = matches!(http.api, Api::Messages);
+    let mut line = String::new();
     let mut length = None;
     let mut continued = false;
     let mut authorization = None;
-    loop {
-        line.clear();
-        ensure!(
-            headers.read_line(&mut line)? > 0,
-            "missing or oversized HTTP headers"
-        );
-        if line == "\r\n" || line == "\n" {
-            break;
-        }
-        let (key, value) = line.split_once(':').context("invalid HTTP header")?;
+    let mut version_header = None;
+    let mut json = None;
+    let mut beta = false;
+    while let Some((key, value)) = read_header(&mut headers, &mut line, is_messages)? {
         if key.eq_ignore_ascii_case("authorization") {
             ensure!(authorization.is_none(), "duplicate Authorization");
-            authorization = Some(value.trim().to_owned());
+            authorization = Some(value.to_owned());
+        } else if is_messages && key.eq_ignore_ascii_case("x-api-key") {
+            ensure!(authorization.is_none(), "multiple credentials");
+            authorization = Some(format!("Bearer {value}"));
+        } else if is_messages && key.eq_ignore_ascii_case("anthropic-version") {
+            ensure!(version_header.is_none(), "duplicate anthropic-version");
+            version_header = Some(value.to_owned());
+        } else if is_messages && key.eq_ignore_ascii_case("anthropic-beta") {
+            beta = true;
+        } else if is_messages && key.eq_ignore_ascii_case("content-type") {
+            ensure!(json.is_none(), "duplicate content-type");
+            let media_type = value.split(';').next().unwrap_or_default().trim();
+            json = Some(media_type.eq_ignore_ascii_case("application/json"));
         } else if key.eq_ignore_ascii_case("content-length") {
             ensure!(length.is_none(), "duplicate Content-Length");
-            length = Some(value.trim().parse::<usize>()?);
+            let parsed = value.parse::<usize>();
+            if is_messages {
+                ensure!(
+                    parsed.is_ok() && value.bytes().all(|b| b.is_ascii_digit()),
+                    "invalid Content-Length"
+                );
+            }
+            length = Some(parsed?);
         } else if key.eq_ignore_ascii_case("transfer-encoding") {
             bail!("use Content-Length instead of Transfer-Encoding");
         } else if key.eq_ignore_ascii_case("expect") {
             ensure!(
-                value.trim().eq_ignore_ascii_case("100-continue"),
+                value.eq_ignore_ascii_case("100-continue"),
                 "unsupported expectation"
             );
             continued = true;
         }
     }
     // Reject unauthenticated requests before 100 Continue or allocating a body.
-    let client = match access.authorize(&route, authorization.as_deref()) {
+    let client = match access.authorize(route, authorization.as_deref()) {
         Ok(client) => client,
         Err(denial) => {
-            let (status, kind, message) = match denial {
-                Denial::Unauthorized => (
-                    "401 Unauthorized",
-                    "authentication_error",
-                    "invalid or missing API key",
-                ),
-                Denial::Forbidden => ("403 Forbidden", "permission_error", "insufficient scope"),
-                Denial::Unavailable => (
-                    "503 Service Unavailable",
-                    "server_error",
-                    "authorization unavailable",
-                ),
-            };
-            let mut http = Http {
-                out,
-                error_status: status,
-                streaming: false,
-                responses: None,
-            };
-            http.json(status, json!({"error":{"message":message,"type":kind}}))?;
+            http.deny(denial)?;
             return Ok(None);
         }
     };
     drop(authorization);
+    let version = if is_messages {
+        ensure!(!beta, "unsupported anthropic-beta");
+        ensure!(json == Some(true), "expected application/json");
+        Some(match version_header.as_deref() {
+            Some("2023-06-01") => Version::Legacy,
+            Some("2026-10-21") => Version::Current,
+            _ => bail!("missing or unsupported anthropic-version"),
+        })
+    } else {
+        None
+    };
     let size = length.unwrap_or_default();
     ensure!(
-        !matches!(route.as_str(), "GET /health" | "GET /ready") || size == 0,
+        !matches!(route, "GET /health" | "GET /ready") || size == 0,
         "unexpected health check body"
     );
-    ensure!(size <= MAX_BODY, "request exceeds 16 MiB");
-    if continued {
-        out.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
-        out.flush()?;
+    if is_messages && size > MAX_BODY {
+        http.error_status = "413 Payload Too Large";
     }
-    let mut body = vec![0; size];
-    input.read_exact(&mut body)?;
-    Ok(Some((route, body, client)))
+    ensure!(size <= MAX_BODY, "request exceeds 16 MiB");
+    Ok(Some(RequestHead {
+        size,
+        continued,
+        client,
+        version,
+    }))
 }
 
 struct Http<'a> {
     out: &'a mut dyn Write,
     error_status: &'static str,
     streaming: bool,
-    responses: Option<Responses>,
+    api: Api,
 }
 
 impl Http<'_> {
+    fn deny(&mut self, denial: Denial) -> Result<()> {
+        let (status, kind, message) = match denial {
+            Denial::Unauthorized => (
+                "401 Unauthorized",
+                "authentication_error",
+                "invalid or missing API key",
+            ),
+            Denial::Forbidden => ("403 Forbidden", "permission_error", "insufficient scope"),
+            Denial::Unavailable => (
+                "503 Service Unavailable",
+                "server_error",
+                "authorization unavailable",
+            ),
+        };
+        self.json(status, json!({"error":{"message":message,"type":kind}}))
+    }
+
     fn metrics(&mut self, body: &str) -> Result<()> {
         write!(
             self.out,
@@ -232,8 +354,15 @@ impl Http<'_> {
     }
 
     fn json(&mut self, status: &str, data: Value) -> Result<()> {
-        let data = match &mut self.responses {
-            Some(adapter) if status == "200 OK" => adapter.finish(data)?,
+        let data = match &mut self.api {
+            Api::Responses(adapter) if status == "200 OK" => adapter.finish(data)?,
+            Api::Messages if status != "200 OK" => {
+                let detail = data["error"]["message"]
+                    .as_str()
+                    .or_else(|| data["status"].as_str())
+                    .unwrap_or("request failed");
+                anthropic::error(status, detail)
+            }
             _ => data,
         };
         let body = serde_json::to_vec(&data)?;
@@ -260,7 +389,7 @@ impl Http<'_> {
     }
 
     fn event(&mut self, data: Value) -> Result<()> {
-        if let Some(adapter) = &mut self.responses {
+        if let Api::Responses(adapter) = &mut self.api {
             let events = adapter.event(data)?;
             return self.response_events(events);
         }
@@ -281,7 +410,7 @@ impl Http<'_> {
     }
 
     fn done(&mut self) -> Result<()> {
-        if let Some(adapter) = &mut self.responses {
+        if let Api::Responses(adapter) = &mut self.api {
             let events = adapter.done()?;
             return self.response_events(events);
         }
@@ -302,9 +431,12 @@ fn handle(
         out,
         error_status: "400 Bad Request",
         streaming: false,
-        responses: None,
+        api: Api::OpenAI,
     };
-    let result = request.and_then(|(route, mut body, client)| {
+    let result = request.and_then(|(route, mut body, client, _version)| {
+        if messages_route(&route) {
+            http.api = Api::Messages;
+        }
         if queue.metrics.drain.active()
             && !matches!(
                 route.as_str(),
@@ -358,7 +490,7 @@ fn handle(
                     crate::grammar::check_request_numbers(&body)?;
                     let (translated, adapter) = crate::responses::translate(&body)?;
                     body = translated;
-                    http.responses = Some(adapter);
+                    http.api = Api::Responses(Box::new(adapter));
                     true
                 }
                 "POST /v1/completions" => false,
@@ -368,7 +500,9 @@ fn handle(
                 }
             };
         let req: Request = serde_json::from_slice(&body)?;
-        if http.responses.is_none() && (req.controls.structured() || req.chat.constrained_tools()) {
+        if matches!(http.api, Api::OpenAI)
+            && (req.controls.structured() || req.chat.constrained_tools())
+        {
             crate::grammar::check_request_numbers(&body)?;
         }
         drop(body);
@@ -577,7 +711,7 @@ impl Request {
             "n exceeds the configured session count"
         );
         ensure!(
-            n == 1 || http.responses.is_none(),
+            n == 1 || matches!(http.api, Api::OpenAI),
             "Responses supports a single output"
         );
         let mut images = vec![];
@@ -608,7 +742,7 @@ impl Request {
             "combined output across choices exceeds context"
         );
         let top = self.generated_scores(chat)?;
-        if !self.stream || http.responses.is_some() {
+        if !self.stream || matches!(http.api, Api::Responses(_)) {
             crate::generation::check_buffered_scores(n * limit, top)?;
         }
         let mut response = Completion::new(chat);
@@ -1039,6 +1173,10 @@ impl Completion {
 mod sdk_tests;
 
 #[cfg(test)]
+#[path = "anthropic_http_tests.rs"]
+mod anthropic_http_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::{env, net::Ipv4Addr};
@@ -1318,7 +1456,7 @@ mod tests {
             out: &mut bytes,
             error_status: "400 Bad Request",
             streaming: true,
-            responses: None,
+            api: Api::OpenAI,
         };
         let mut reply = Reply::new(true, true, vec!["stop".into()]);
         let response = Completion::new(true);
@@ -1403,7 +1541,7 @@ mod tests {
             handle(
                 &tok,
                 &queue,
-                Ok((route.into(), b"{}".to_vec(), Client::default())),
+                Ok((route.into(), b"{}".to_vec(), Client::default(), None)),
                 &mut out,
                 || Ok(()),
             )?;
@@ -1477,7 +1615,7 @@ mod tests {
             handle(
                 &tok,
                 &queue,
-                Ok((route.into(), b"{}".to_vec(), Client::default())),
+                Ok((route.into(), b"{}".to_vec(), Client::default(), None)),
                 &mut out,
                 || Ok(()),
             )?;
@@ -1526,6 +1664,7 @@ mod tests {
                     format!("POST /v1/{path}"),
                     body.as_bytes().to_vec(),
                     Client::default(),
+                    None,
                 )),
                 &mut out,
                 || Ok(()),
@@ -1565,6 +1704,7 @@ mod tests {
                 format!("POST /v1/{route}"),
                 serde_json::to_vec(&body)?,
                 Client::default(),
+                None,
             );
             let tok = &tok;
             thread::scope(|scope| {
@@ -1705,6 +1845,7 @@ mod tests {
                         format!("POST /v1/{path}"),
                         serde_json::to_vec(&body)?,
                         Client::default(),
+                        None,
                     );
                     let (q, rx) = scheduler::queue_for(n);
                     let tok = &tok;
@@ -1800,6 +1941,7 @@ mod tests {
                     "POST /v1/completions".into(),
                     serde_json::to_vec(&body)?,
                     Client::default(),
+                    None,
                 )),
                 &mut out,
                 || Ok(()),
