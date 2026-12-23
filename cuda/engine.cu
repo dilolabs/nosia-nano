@@ -1461,7 +1461,7 @@ static const char *solo_graphs(Engine *e, int first) {
             cudaGraphDestroy(graph);
             return cudaGetErrorString(e->sampling_error);
         }
-        auto status = cudaGraphInstantiate(&e->graph[q], graph, 0);
+        auto status = instantiate_prioritized(&e->graph[q], graph);
         cudaGraphDestroy(graph);
         TRY(status);
         TRY(cudaGraphUpload(e->graph[q], cudaStreamPerThread));
@@ -1702,7 +1702,7 @@ static const char *batch_graph(Engine *e, int batch) {
         cudaGraphDestroy(graph);
         return cudaGetErrorString(e->sampling_error);
     }
-    auto status = cudaGraphInstantiate(&exec, graph, 0);
+    auto status = instantiate_prioritized(&exec, graph);
     cudaGraphDestroy(graph);
     TRY(status);
     return nullptr;
