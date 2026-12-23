@@ -41,7 +41,9 @@ constexpr int LP_TILE = 256;
 constexpr size_t SCRATCH_BYTES =
     std::max(size_t(SELECT_BYTES), LP_TILE *size_t(VOCAB) * sizeof(float));
 
-constexpr int VERIFY = 6, DRAFT_GRAPH = VERIFY + 1, GRAPHS = 2 * VERIFY;
+constexpr int VERIFY = 8, DRAFT_GRAPH = VERIFY + 1, GRAPHS = 2 * VERIFY;
+// Predicted drafts stop at MTP_ROWS target rows; copied ones can fill all VERIFY.
+constexpr int MTP_ROWS = 6;
 constexpr int SPARSE_DRAFT_GRAPH = GRAPHS; // captured on demand, staged pairs only
 // The strongest requirement in a batch wins. A single filtered row with
 // k > 64 needs the full sort even if all other rows can take the shortcut.
@@ -1435,6 +1437,10 @@ static const char *solo_graphs(Engine *e, int first) {
             e->verify<5>();
         else if (q == 6)
             e->verify<6>();
+        else if (q == 7)
+            e->verify<7>();
+        else if (q == 8)
+            e->verify<8>();
         else if (q == SPARSE_DRAFT_GRAPH)
             e->propose(0, true);
         else
@@ -1754,14 +1760,32 @@ extern "C" const char *nc_verify(Engine *e, uint32_t token, int batch, uint32_t 
     for (int i = 0; i < batch - 1; i++) {
         TRY(cudaGraphLaunch(e->graph[DRAFT_GRAPH + i], cudaStreamPerThread));
         if (e->mode == Mtp) {
-            float p;
-            TRY(cudaMemcpy(&p, &s->list.probability, sizeof(float), cudaMemcpyDeviceToHost));
+            // The first draft always runs: it stores the input and primes its K/V. If it agrees
+            // with a long repeat of earlier text, copy the rest instead of drafting it.
+            const bool copy = !i && batch > 2;
+            if (copy) {
+                auto *index = s->step.draft_position;
+                copy_draft::matches<<<suffix::blocks, 256>>>(&s->list, index, s->winners);
+                copy_draft::fill<<<1, suffix::blocks>>>(&s->list, index, s->winners, s->step.ids,
+                                                        batch - 1);
+            }
+            struct {
+                float probability;
+                int copied;
+            } draft;
+            static_assert(offsetof(DraftList, copied) == offsetof(DraftList, probability) + 4);
+            TRY(cudaMemcpy(&draft, &s->list.probability, sizeof(draft), cudaMemcpyDeviceToHost));
+            if (copy && draft.copied) {
+                width = 2 + draft.copied;
+                break;
+            }
+            const float p = draft.probability;
             // An uncertain draft still primes K/V for the current input.
             // Avoid an extra target row, or stop extending a marginal draft.
             if (!(p >= (i < 3 ? 0.40f : 0.65f)))
                 break;
             width++;
-            if (p < (i < 2 ? 0.80f : 0.92f))
+            if (p < (i < 2 ? 0.80f : 0.92f) || width == MTP_ROWS)
                 break;
         } else {
             width++;

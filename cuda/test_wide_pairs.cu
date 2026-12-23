@@ -15,7 +15,9 @@ static_assert(sizeof(Workspace::Step::lanes) == 16 * sizeof(Lane));
 static_assert(sizeof(Workspace::Errors::target) == 16 * sizeof(int));
 static_assert(sizeof(Workspace::Errors::draft) == 8 * sizeof(int));
 static_assert(WIDE_PAIRS > DEFERRED + SLOTS / 2);
-constexpr size_t original_workspace = 203725824; // 270K profile before widening
+// 270K profile before widening, plus the rollback banks of copied draft rows 7 and 8.
+constexpr size_t original_workspace =
+    203725824 + (VERIFY - MTP_ROWS) * (GDP_BANK + TAP_BANK) * sizeof(float);
 static_assert(sizeof(Workspace) * SLOTS < original_workspace * SLOTS + (115ULL << 20));
 constexpr Lane edge{nullptr, nullptr, nullptr, nullptr, nullptr, WINDOW, WINDOW - 2, 0};
 static_assert(edge.decode_length(8) == WINDOW - 2 && edge.decode_length(7) == WINDOW - 1);

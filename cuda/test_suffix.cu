@@ -145,7 +145,57 @@ struct Test {
 };
 } // namespace
 
+// Copy drafts against a host search: latest longest repeat, at least `shortest` tokens,
+// agreeing with the first draft, never reading past the input at pos.
+int check_copies() {
+    DraftList *list;
+    int *index, *winners, cases = 0;
+    uint32_t *ids;
+    assert(!cudaMalloc(&list, sizeof(DraftList)) && !cudaMalloc(&index, sizeof(int)));
+    assert(!cudaMalloc(&winners, suffix::blocks * sizeof(int)) && !cudaMalloc(&ids, 9 * 4));
+    std::vector<uint32_t> p(CONTEXT);
+    for (int pos : {1, 11, 12, 13, 40, 300, 5000, 40000, CONTEXT - 9})
+        for (int period : {1, 3, 11, 12, 29, 257, 4096})
+            for (int broken : {0, 5, 11, 12, 13, 30})
+                for (bool agree : {true, false}) {
+                    for (int i = 0; i <= pos; i++)
+                        p[i] = 100 + i % period;
+                    if (broken && pos >= broken)
+                        p[pos - broken] = 7; // limits every match ending at pos
+                    int best = 0, from = 0;
+                    for (int j = 0; j < pos; j++) {
+                        int n = 0;
+                        while (n < copy_draft::longest && n <= j && p[j - n] == p[pos - n])
+                            n++;
+                        if (n && n >= best)
+                            best = n, from = j + 1;
+                    }
+                    uint32_t host[9], got[9];
+                    std::fill_n(host, 9, 999u);
+                    host[0] = p[pos];
+                    host[1] = agree ? p[from] : 5;
+                    int position = pos - 1, copied = 0, result;
+                    assert(!cudaMemcpy(list->prefix, p.data(), (pos + 1) * 4, cudaMemcpyHostToDevice));
+                    assert(!cudaMemcpy(index, &position, 4, cudaMemcpyHostToDevice));
+                    assert(!cudaMemcpy(ids, host, sizeof(host), cudaMemcpyHostToDevice));
+                    if (best >= copy_draft::shortest && agree)
+                        for (; copied + 1 < 7 && from + copied + 1 <= pos; copied++)
+                            host[copied + 2] = p[from + copied + 1];
+                    copy_draft::matches<<<suffix::blocks, 256>>>(list, index, winners);
+                    copy_draft::fill<<<1, suffix::blocks>>>(list, index, winners, ids, 7);
+                    assert(!cudaMemcpy(&result, &list->copied, 4, cudaMemcpyDeviceToHost));
+                    assert(!cudaMemcpy(got, ids, sizeof(got), cudaMemcpyDeviceToHost));
+                    assert(result == copied && !memcmp(host, got, sizeof(got)));
+                    cases += copied > 0;
+                }
+    cudaFree(list), cudaFree(index), cudaFree(winners), cudaFree(ids);
+    return cases;
+}
+
 int main() {
+    int copies = check_copies();
+    assert(copies > 100);
+    printf("Copy drafts match the host search; %d cases copied\n", copies);
     Test t;
     for (int pos : {1,     2,     5,     6,           7,          31,          32,
                     127,   255,   256,   257,         WINDOW - 1, WINDOW,      WINDOW + 1,
