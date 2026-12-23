@@ -471,6 +471,14 @@ impl JsonParser {
             .with_pattern_options(PatternOptions::regex().size_limit(MAX_PATTERN_BYTES))
             .build(&schema)
             .context("invalid JSON schema")?;
+        // By default llguidance allows endless whitespace between tokens, and greedy
+        // decoding can loop on it until max_tokens. Allow one line break and an indent.
+        if let Some(schema) = schema.as_object_mut() {
+            schema.insert(
+                "x-guidance".into(),
+                serde_json::json!({"whitespace_pattern": JSON_WHITESPACE}),
+            );
+        }
         let mut grammar = TopLevelGrammar::from_json_schema(schema);
         grammar.max_tokens = Some(65_536);
         let mut parser = tok.parsers()?.create_parser(grammar)?;
@@ -514,6 +522,8 @@ impl JsonParser {
         })
     }
 }
+
+const JSON_WHITESPACE: &str = r"[ \t]{1,8}|\r?\n[ \t]{0,64}";
 
 #[derive(Clone)]
 struct Json {
@@ -1440,6 +1450,44 @@ mod tests {
         ] {
             assert!(Grammar::compile(&TOK, Some(&f), None).is_err());
         }
+    }
+
+    #[test]
+    #[ignore = "set TEKKEN_JSON"]
+    fn json_whitespace_cannot_run_away() -> Result<()> {
+        let f = format(json!({"type":"object","properties":{"a":{"type":"array",
+            "items":{"type":"integer"}}},"required":["a"],"additionalProperties":false}));
+        let start = Grammar::compile(&TOK, Some(&f), None)?.unwrap();
+        for text in [
+            r#"{"a":[1,2]}"#,
+            r#"{"a": [1, 2]}"#,
+            "{\n  \"a\": [\n    1,\n    2\n  ]\n}",
+            "{\r\n\t\"a\": [\r\n\t\t1\r\n\t]\r\n}",
+        ] {
+            let mut g = start.clone();
+            feed(&mut g, text)?;
+            assert!(allowed(&g.mask()?, EOS), "{text:?}");
+        }
+        // Always prefer whitespace, as a looping model does. It must run out in every gap.
+        let blanks: Vec<u32> = ["\r\n", "\n", "\r", " ", "  ", "\t", "\r\n  ", "\n  "]
+            .iter()
+            .flat_map(|s| ids(s))
+            .collect();
+        for prefix in ["{", "{\"a\"", "{\"a\":", "{\"a\":[", "{\"a\":[1", "{\"a\":[1,", "{\"a\":[1]"] {
+            let mut g = start.clone();
+            feed(&mut g, prefix)?;
+            let mut run = 0;
+            loop {
+                let mask = g.mask()?;
+                let Some(&id) = blanks.iter().find(|&&id| allowed(&mask, id)) else {
+                    break;
+                };
+                g.advance(id)?;
+                run += 1;
+                assert!(run <= 80, "endless whitespace after {prefix:?}");
+            }
+        }
+        Ok(())
     }
 
     #[test]
