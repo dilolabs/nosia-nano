@@ -1,6 +1,26 @@
 #!/usr/bin/env bash
-# Only run with the disposable installation, model and user manager mocks.
 set -euo pipefail
+
+if [[ ${1:-} == --dist ]]; then
+    cd "$(dirname "$(dirname "$(realpath "$0")")")"
+    version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)
+    cmp scripts/release.sh dist/install.sh
+    [[ -x dist/install.sh ]] || { echo 'dist/install.sh is not executable' >&2; exit 1; }
+    expected_assets=(install.sh)
+    for flavor in source linux-aarch64; do
+        name=nosia-nano-$version-$flavor
+        expected_assets+=("$name.tar.gz")
+        tar -xOzf "dist/$name.tar.gz" "$name/install.sh" | cmp - install.sh
+        for helper in service.sh release.sh; do
+            tar -xOzf "dist/$name.tar.gz" "$name/scripts/$helper" | cmp - "scripts/$helper"
+        done
+    done
+    awk '{print $2}' dist/SHA256SUMS | sort | diff -u <(printf '%s\n' "${expected_assets[@]}" | sort) -
+    (cd dist && sha256sum --strict -c SHA256SUMS)
+    exit
+fi
+
+# Only run the remaining checks with the disposable installation, model and user manager mocks.
 pkg=$1 root=$2 tmp=${STATE%/*}
 [[ $tmp == /* && $HOME == "$tmp/home" && $pkg == "$tmp/release copy" &&
    $FIXTURES == "$tmp/files" && $STATE == "$tmp/state" && $XDG_CONFIG_HOME == "$tmp/config" &&

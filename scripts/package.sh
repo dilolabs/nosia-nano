@@ -50,6 +50,7 @@ for dir in "$src" "$pkg"; do
     tar --sort=name --mtime="@$epoch" --owner=0 --group=0 --numeric-owner \
         -C "$work" -cf - "${dir##*/}" | gzip -n > "$out/${dir##*/}.tar.gz"
 done
+install -m 755 "$src/scripts/release.sh" "$out/install.sh"
 cd "$out"
-sha256sum "$name-source.tar.gz" "$name-linux-aarch64.tar.gz" > SHA256SUMS
+sha256sum "$name-source.tar.gz" "$name-linux-aarch64.tar.gz" install.sh > SHA256SUMS
 sha256sum -c SHA256SUMS
