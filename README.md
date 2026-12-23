@@ -352,6 +352,86 @@ Pass `stream: true` for SSE. Use distinct `cache_salt` values to isolate
 prefix reuse. Send the headers and body within 30 seconds; long generations
 can continue beyond this deadline.
 
+### Anthropic Messages
+
+Nano natively supports two local Anthropic routes: `POST /v1/messages` and
+`POST /v1/messages/count_tokens`. Use these exact paths without a query
+string or trailing slash. Both require `Content-Type: application/json` and
+`anthropic-version: 2026-10-21` or `anthropic-version: 2023-06-01`.
+
+Point the Python SDK's `base_url` at the server root (omit `/v1`) and use
+the Nano model ID below. Send only your local Nano inference key, either as
+`x-api-key: <key>` or `Authorization: Bearer <key>`. Never send a cloud key.
+Unset `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN` before running this
+example (tested with `anthropic==2.25.0` and `0.75.0`). On a deliberately
+keyless loopback server, replace the key file read with `key = "local"`;
+the SDK needs a nonempty key.
+
+```python
+from pathlib import Path
+from anthropic import Anthropic
+
+key = Path("~/.config/nosia-nano/api-key").expanduser().read_text().strip()
+prompt = {
+    "model": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+    "messages": [{"role": "user", "content": "Explain prefix caching in one sentence."}],
+}
+with Anthropic(base_url="http://127.0.0.1:8888", api_key=key) as nano:
+    print(nano.messages.count_tokens(**prompt).input_tokens)
+    with nano.messages.stream(**prompt, max_tokens=512) as stream:
+        for text in stream.text_stream:
+            print(text, end="", flush=True)
+        print("\nStop:", stream.get_final_message().stop_reason)
+```
+
+For a single JSON reply, call `nano.messages.create(**prompt, max_tokens=512)`.
+
+**Supported inputs.** Both routes take `model` and `messages`, plus optional
+`system`, `tools` and `tool_choice`. Start and end the history with `user`.
+Use strings or text blocks for the top-level system prompt and user/assistant
+text. User messages can include up to four inline base64 `image` blocks per
+request (still PNG, JPEG or WebP). The [image limits](#image-attachments)
+are 16,384 pixels per side, 16 megapixels per image and 32 megapixels total.
+The 16 MiB body limit includes base64 and history.
+
+**Token counts.** `count_tokens` takes only those prompt fields and skips
+generation. Its `input_tokens` and the reply's `usage.input_tokens` count
+the full Tekken prompt, including the template, selected tools and image
+positions, even on cache hits. Nano uses low reasoning effort. Hidden
+reasoning and control tokens count toward `usage.output_tokens` and `max_tokens`.
+
+**Generation.** Supply a positive integer `max_tokens` that fits alongside
+the input in the active context. Both versions accept `stream: true` for SSE
+and `stop_sequences` (up to four strings, 1–256 UTF-8 bytes each). Only
+`2023-06-01` accepts `temperature` and `top_p` (0–1) and `top_k` (1–262,144).
+
+Normal completion gives `stop_reason: "end_turn"`. A stop string can match
+in text or hidden reasoning. Nano omits it from text, sets `stop_reason` to
+`"stop_sequence"` and returns the exact match in `stop_sequence`. On
+`stop_reason: "max_tokens"`, retry the original prompt with a larger budget.
+Both cutoffs suppress all tool calls and can leave `content` empty.
+
+**Client tools.** Give each custom tool a unique name and an object
+`input_schema`. Set `tool_choice.type` to `auto` (default), `none`, `any`
+or `tool` with a `name`. A named choice allows one call. For `auto` or `any`,
+set `disable_parallel_tool_use: true` inside the choice to limit calls to one.
+Nano checks tool names and JSON objects. `any`, named choices and enabled
+`strict: true` tools enforce [schema constraints](#structured-output) and
+disallow stop strings. Constrained turns allow up to 32 tools, 64 KiB of
+combined schemas and 32 calls.
+
+Text streams as generated. Nano withholds all `tool_use` blocks until it
+validates the whole turn, then sends one `input_json_delta` per call in SSE.
+Only the client runs tools. Wait for `stop_reason: "tool_use"` and, for SSE,
+the closing `message_stop`. Check permissions and arguments before execution.
+Replay the assistant content, then start the next user turn with one text
+`tool_result` per call. Match `tool_use_id` to the call's ID. Set `is_error: true`
+for a failed tool.
+
+**Unsupported.** Nano rejects `anthropic-beta`, `thinking`, `cache_control`,
+`cache_salt`, `output_config`, `metadata`, `service_tier`, citations,
+documents, remote images, server tools and unknown fields.
+
 ### Image attachments
 
 Attach still PNG, JPEG or WebP images to user messages. Send the bytes inline;
@@ -682,7 +762,9 @@ address. All non-loopback binds require a key file. Setting `NANO_API_KEY_FILE`
 also enables authentication on loopback. Use one random key of 32–256
 printable ASCII characters without spaces. The server reads it once
 at startup. All API requests except `GET /health` and `GET /ready` require
-`Authorization: Bearer <key>` when enabled. Example for a trusted LAN:
+a key when enabled. Use `Authorization: Bearer <key>`. The two
+[Messages routes](#anthropic-messages) also accept `x-api-key: <key>` in
+its place. Example for a trusted LAN:
 
 ```bash
 # Replace the example address with the Spark's LAN address.
@@ -921,6 +1003,18 @@ authentication when configured, warms up the engine, then measures five
 uncached requests and their cached replays. Compare the output hash and
 median timings with identical model, profile and libraries. This small
 HTTP comparison is independent of SparkIndex.
+
+To check the Anthropic and OpenAI Python SDKs and [agent tasks](#agent-tasks),
+set `TEKKEN_JSON` to the checkpoint's `tekken.json`. These three tests use
+temporary loopback servers and scripted tokens. They check HTTP behavior;
+model quality and throughput require separate live runs.
+
+```bash
+uv run --no-project --python 3.12 --with 'anthropic==2.25.0' \
+  --with 'openai>=2,<3' --with 'httpx>=0.27,<1' \
+  cargo test --locked --features sdk-tests server::sdk_tests:: \
+  -- --ignored --nocapture --test-threads=1
+```
 
 For the optional 512K profile:
 
