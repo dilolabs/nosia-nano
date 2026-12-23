@@ -1,6 +1,6 @@
 [package]
 name = "nosia-nano"
-version = "10.1.0"
+version = "10.2.0"
 edition = "2024"
 authors = ["Nosia-ai contributors"]
 description = "Rust and CUDA inference engine for NemoChonk Nano on NVIDIA DGX Spark GB10"

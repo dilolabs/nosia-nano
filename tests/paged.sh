@@ -17,7 +17,8 @@ assert service["image"].endswith("-1m-experimental")
 assert service["environment"].get("NANO_SESSIONS") is None
 '
 image=$(docker compose -f compose.yaml config --images)
-[[ $(docker image inspect "$image" --format '{{index .Config.Labels "org.opencontainers.image.version"}}') == 10.1.0 ]]
+version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)
+[[ $(docker image inspect "$image" --format '{{index .Config.Labels "org.opencontainers.image.version"}}') == "$version" ]]
 run=(docker run --gpus all --rm --pull=never --network none --read-only --cap-drop ALL)
 while read -r _ name; do
     run+=(--mount "type=bind,src=$MODEL_DIR/$name,dst=/model/$name,readonly")

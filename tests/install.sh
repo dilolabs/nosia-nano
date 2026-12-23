@@ -2,6 +2,7 @@
 # Exercise the real installer with a tiny checkpoint and no GPU or network.
 set -euo pipefail
 root=$(dirname "$(dirname "$(realpath "$0")")")
+version=$(sed -n 's/^version = "\(.*\)"/\1/p' "$root/Cargo.toml")
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
 export HOME="$tmp/home" XDG_CACHE_HOME="$tmp/cache"
@@ -65,7 +66,7 @@ reject() {
     if "$@" </dev/null > "$tmp/error" 2>&1; then fail "$@"; fi
 }
 install=(./install.sh --prefix "$prefix")
-./install.sh --help > /dev/null
+./install.sh --help | grep -Fq "Install Nosia Nano $version for Linux ARM64"
 "${install[@]}" --check --profile auto --model-dir "$FIXTURES" > "$tmp/check"
 grep -q '270k' "$tmp/check"
 [[ ! -e $prefix && ! -e $FIXTURES/requests ]]
@@ -98,7 +99,7 @@ grep -qx unrelated "$cli"
 rm "$cli"
 
 "${install[@]}" --offline --model-dir "$FIXTURES"
-"$cli" --version | grep -Fxq 'nosia-nano 10.1.0'
+"$cli" --version | grep -Fxq "nosia-nano $version"
 "$cli" doctor --verify > "$tmp/report"
 "$cli" budget | grep -Fxq 'sessions=8'
 NANO_SESSIONS=3 "$cli" budget | grep -Fxq 'sessions=3'

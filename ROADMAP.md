@@ -4,7 +4,11 @@ The target remains one DGX Spark GB10. Each milestone must keep the standard
 270,336-token and long 524,288-token profiles usable. The dates and thresholds
 for future releases depend on measurements on that hardware.
 
-## 10.1 candidate and remaining qualification
+## 10.2 candidate and remaining qualification
+
+On an idle GB10, exercise the [public installer](README.md#quick-start) with
+the full model. Check readiness, inference, draining an active stream on
+shutdown and recovery after an unsuccessful service update.
 
 The [10.1.0 cache checks](BENCHMARK.md#1010-prefix-cache-checks) cover prompt
 extensions inside and across a window. On an isolated GB10, compare live

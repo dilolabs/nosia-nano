@@ -1,4 +1,4 @@
-# Nosia Nano 10.1.0 — experimental candidate
+# Nosia Nano 10.2.0 — experimental candidate
 
 Run [NemoChonk Nano 95B-A7B Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)
 on one **NVIDIA DGX Spark GB10**. The Rust/CUDA engine serves an
@@ -11,38 +11,33 @@ by default in Docker. The [experimental 1M profile](#experimental-1m-context)
 requires a separate build and an isolated GB10 for qualification.
 Neither runtime requires Python, PyTorch or vLLM.
 
-Version 10.1 adds [prefix reuse](#prefix-reuse) across image and tool turns.
-Appending tokens can now reuse the full previous prompt, even below 2,048 tokens.
-
-Start with [native installation](#quick-start) or [Docker Compose](#docker-compose).
-Already installed? See [updates](#updates-and-diagnostics).
+Start with the [native user service](#quick-start), [foreground server](#foreground-server)
+or [Docker Compose](#docker-compose). Already installed? See [updates](#updates-and-diagnostics).
 
 ## Quick start
 
-On an idle Spark, use a trusted Git checkout or [verify](#installation-options)
-and extract a release archive:
-
-- `nosia-nano-<version>-linux-aarch64.tar.gz` — prebuilt 270K engine for GB10.
-- `nosia-nano-<version>-source.tar.gz` — all three build profiles and Docker Compose.
-
-The installer checks the GPU and libraries, verifies or builds the engine,
-and reads the whole checkpoint to verify [model.sha256](model.sha256).
-It reuses a local Hugging Face snapshot or asks before downloading **63.3 GB**.
-Read the [model license](MODEL-LICENSE.md) before accepting. Re-run to resume.
-
-### Optional user service
-
-From a checkout or extracted release that lists `--service` in `./install.sh --help`:
+On an idle DGX Spark with [CUDA 13 and a systemd user session](#native-requirements),
+run the installer from GitHub Releases. If you already run `nosia-nano serve`,
+stop it first.
 
 ```bash
-./install.sh --service
-nosia-nano start    # or ~/.local/bin/nosia-nano start
+curl -fsSL https://github.com/dilolabs/nosia-nano/releases/latest/download/install.sh | bash
+nosia-nano start
 ```
 
-To switch from foreground mode, stop `serve` and use `./install.sh --update --service`
-in the first step. Startup is manual: the installer registers a disabled
-systemd user service and leaves lingering unchanged. `start` prints the
-API URL when ready (default `http://127.0.0.1:8888/v1`).
+The command runs the publisher's script. To review it first, see
+[installation options](#installation-options). A fresh install verifies the
+prebuilt 270K archive and installs under `~/.local` without `sudo`. It reuses
+cached weights or asks before downloading **63.3 GB**. Read the
+[model license](MODEL-LICENSE.md) before accepting. Re-run to resume.
+
+The service starts manually. `start` prints `http://127.0.0.1:8888/v1` when
+ready. If `~/.local/bin` is outside your `PATH`, use `~/.local/bin/nosia-nano`
+for every command. The installer leaves shell profiles and lingering unchanged.
+
+**Upgrading from v10.1.0?** The same installer converts a native installation
+under `~/.local` to a service and keeps its model, profile, sessions and CUDA
+path. Update clients using the old default port `18765` to `8888`.
 
 - `nosia-nano stop` drains requests and stops the server.
 - `nosia-nano restart` reloads the model and waits for readiness.
@@ -60,15 +55,14 @@ absolute [key file](#authentication) path.
 
 ### Foreground server
 
-From the project directory:
+From a checkout or [verified archive](#installation-options):
 
 ```bash
 ./install.sh --profile auto
 ~/.local/bin/nosia-nano serve 8888
 ```
 
-The public v10.1.0 launcher defaults to port `18765`; service-capable builds
-default to `8888`. Both bind to `127.0.0.1` without authentication by default.
+The native server binds to `127.0.0.1` without authentication by default.
 Keep the API private.
 
 For the original 270K default, run `./install.sh`. Choose `--profile 512k`
@@ -148,11 +142,20 @@ limits how many long conversations can run together.
 
 ## Installation options
 
-Before extracting an archive, put `SHA256SUMS` from the same trusted release
-beside it. Run `sha256sum --strict --ignore-missing -c SHA256SUMS` and confirm
-the chosen file passed. If the release offers a **standalone** `install.sh`,
-verify it the same way, review it and run `bash install.sh` to install the
-latest 270K user service under `~/.local` on a fresh system.
+Download `SHA256SUMS` and your chosen file from the same
+[GitHub release](https://github.com/dilolabs/nosia-nano/releases/latest).
+Run `sha256sum --strict --ignore-missing -c SHA256SUMS` in that directory
+and confirm the file passed before using it.
+
+- `install.sh` — review the standalone script and run `bash install.sh` to
+  install the latest user service.
+- `nosia-nano-<version>-linux-aarch64.tar.gz` — prebuilt 270K engine for GB10.
+- `nosia-nano-<version>-source.tar.gz` — all three build profiles and Docker Compose.
+
+From a checkout or extracted archive, use `./install.sh --service` for a new
+service or `./install.sh --update --service` to convert a foreground install.
+The installer checks the GPU and libraries, verifies or builds the engine,
+and reads the whole checkpoint to verify [model.sha256](model.sha256).
 
 The full installer in a checkout or archive supports these options:
 
@@ -168,7 +171,7 @@ The default prefix is `~/.local`. Repeat a custom `--prefix` for archive
 updates and removal. Files live in `lib/nosia-nano/` under the prefix.
 Add `bin/` under that prefix to `PATH` to run `nosia-nano` by name.
 Service prefixes allow ASCII letters, digits, spaces and `/._+-`.
-GitHub updates require real `bin/` and `lib/` directories.
+Service installs and updates require real `bin/` and `lib/` directories.
 
 The checkpoint revision is
 [`9cd610c3f4de49ebdaed5ca745acee74757713d6`](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/tree/9cd610c3f4de49ebdaed5ca745acee74757713d6).
@@ -850,7 +853,7 @@ For the standard native server, merge the following into `opencode.json`:
       "models": {
         "nano": {
           "modelID": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
-          "name": "Nosia Nano 10.1.0",
+          "name": "Nosia Nano 10.2.0",
           "capabilities": { "tools": true, "input": ["text", "image"], "output": ["text"] },
           "compatibility": { "reasoningField": "reasoning_content" },
           "limit": { "context": 270336, "output": 8192 }

@@ -4,10 +4,10 @@ die() { echo "nosia-nano: $*" >&2; exit 1; }
 launcher=$(realpath -e -- "$0")
 dir=$(dirname "$launcher")
 case ${1:-} in
-    --version|-V) echo 'nosia-nano 10.1.0'; exit ;;
+    --version|-V) echo 'nosia-nano 10.2.0'; exit ;;
     ''|--help|-h)
         cat <<'EOF'
-Nosia Nano 10.1.0 — NemoChonk Nano on DGX Spark GB10
+Nosia Nano 10.2.0 — NemoChonk Nano on DGX Spark GB10
 Usage: nosia-nano COMMAND
   doctor [--verify]               Check runtime, model and memory; optionally hash all weights
   budget [--gib]                  Full memory budget in JSON, or rounded GiB

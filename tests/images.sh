@@ -13,7 +13,9 @@ check_image() {
         exit 1
     fi
 }
-release=ghcr.io/dilolabs/nosia-nano:10.1.0
+registry=ghcr.io/dilolabs/nosia-nano
+# Compose uses the published images. Local builds use the source version.
+release=$registry:10.1.0
 check_image "$release-512k"
 NANO_PROFILE=270k check_image "$release-270k"
 NANO_PROFILE=1m-experimental check_image "$release-1m-experimental"
@@ -22,7 +24,8 @@ for profile in 270k 512k 1m-experimental; do
 done
 if git rev-parse --verify HEAD >/dev/null 2>&1; then
     prefix=$(bash scripts/docker-images.sh --print)
-    [[ $prefix == "$release-$(git rev-parse --short=12 HEAD)" ]]
+    version=$(git show HEAD:Cargo.toml | sed -n 's/^version = "\(.*\)"/\1/p')
+    [[ $prefix == "$registry:$version-$(git rev-parse --short=12 HEAD)" ]]
     NANO_IMAGE_PREFIX=$prefix check_image "$prefix-512k"
     if bash scripts/docker-images.sh --print unexpected 2>/dev/null; then exit 1; fi
 fi

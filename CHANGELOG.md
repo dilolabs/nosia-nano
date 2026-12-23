@@ -1,5 +1,17 @@
 # Nosia Nano releases
 
+## 10.2.0 — GitHub installer and native user service
+
+- [Install from GitHub Releases](README.md#quick-start) or run `./install.sh --service`
+  from an archive. Start, stop and restart the systemd user service with
+  `nosia-nano`. Startup is manual. Uninstall keeps weights, settings and keys.
+- `nosia-nano update` verifies the latest release, keeps the selected profile
+  and restarts only a running service. If startup fails, the installer tries
+  to restore the previous version and checks readiness.
+- The default API port changes from `18765` to `8888`. Compose now pulls the
+  published 10.1.0 images from GitHub Container Registry and sets port `8888`
+  explicitly. The inference engine is unchanged.
+
 ## 10.1.0 — Prefix reuse for continuations and images
 
 - Resume from the end of a saved prompt, including prompts shorter than

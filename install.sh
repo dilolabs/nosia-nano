@@ -7,7 +7,7 @@ Usage: ./install.sh [--check | --update] [--service] [--prefix DIR] [--model-dir
                     [--offline | --download] [--profile auto|270k|512k]
        ./install.sh [--prefix DIR] --uninstall
 
-Install Nosia Nano 10.1.0 for Linux ARM64 / DGX Spark GB10.
+Install Nosia Nano 10.2.0 for Linux ARM64 / DGX Spark GB10.
   --prefix DIR      Install in DIR/bin and DIR/lib (default: ~/.local)
   --model-dir DIR   Use an existing checkpoint, without modifying it
   --check           Check requirements and local model without changing files
