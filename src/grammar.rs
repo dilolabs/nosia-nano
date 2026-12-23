@@ -472,7 +472,7 @@ impl JsonParser {
             .build(&schema)
             .context("invalid JSON schema")?;
         // By default llguidance allows endless whitespace between tokens, and greedy
-        // decoding can loop on it until max_tokens. Allow one line break and an indent.
+        // decoding can loop on it until max_tokens. Allow a blank line and an indent.
         if let Some(schema) = schema.as_object_mut() {
             schema.insert(
                 "x-guidance".into(),
@@ -523,7 +523,7 @@ impl JsonParser {
     }
 }
 
-const JSON_WHITESPACE: &str = r"[ \t]{1,8}|\r?\n[ \t]{0,64}";
+const JSON_WHITESPACE: &str = r"[ \t]{1,8}|[ \t]{0,8}(\r?\n){1,2}[ \t]{0,64}";
 
 #[derive(Clone)]
 struct Json {
@@ -1454,6 +1454,27 @@ mod tests {
 
     #[test]
     #[ignore = "set TEKKEN_JSON"]
+    fn whitespace_inside_json_strings_is_not_limited() -> Result<()> {
+        let spaces = " ".repeat(200);
+        let f = format(json!({"type":"object","properties":{"a":{"type":"string"},
+            "k          k":{"const":spaces}},"required":["a"],"additionalProperties":false}));
+        let start = Grammar::compile(&TOK, Some(&f), None)?.unwrap();
+        for value in [
+            spaces.clone(),
+            format!("x{spaces}y"),
+            "\n\n\n\t\t".repeat(50),
+            "def f():\n            return 1\n\n\n\n".into(),
+        ] {
+            let mut g = start.clone();
+            let text = json!({"a":value, "k          k":spaces}).to_string();
+            feed(&mut g, &text)?;
+            assert!(allowed(&g.mask()?, EOS), "{text:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "set TEKKEN_JSON"]
     fn json_whitespace_cannot_run_away() -> Result<()> {
         let f = format(json!({"type":"object","properties":{"a":{"type":"array",
             "items":{"type":"integer"}}},"required":["a"],"additionalProperties":false}));
@@ -1463,6 +1484,7 @@ mod tests {
             r#"{"a": [1, 2]}"#,
             "{\n  \"a\": [\n    1,\n    2\n  ]\n}",
             "{\r\n\t\"a\": [\r\n\t\t1\r\n\t]\r\n}",
+            "{ \n\n  \"a\": [1, \r\n\r\n 2]\n}",
         ] {
             let mut g = start.clone();
             feed(&mut g, text)?;
