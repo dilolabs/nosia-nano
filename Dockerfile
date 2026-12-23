@@ -12,7 +12,7 @@ COPY --from=rust /usr/local/cargo/registry/ /cargo/registry/
 ENV PATH="/opt/rust/bin:${PATH}" CARGO_HOME=/cargo CUDA_HOME=/usr/local/cuda
 COPY Cargo.toml Cargo.lock build.rs ./
 COPY cuda/engine.cu cuda/*.cuh cuda/
-COPY src/*.rs src/
+COPY src/ src/
 ARG PROFILE=512k
 RUN --network=none case "$PROFILE" in \
       270k) set -- ;; \

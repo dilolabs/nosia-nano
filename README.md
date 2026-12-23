@@ -359,6 +359,9 @@ Nano natively supports two local Anthropic routes: `POST /v1/messages` and
 string or trailing slash. Both require `Content-Type: application/json` and
 `anthropic-version: 2026-10-21` or `anthropic-version: 2023-06-01`.
 
+This example requires a Nano build with Messages support; the default Compose
+image predates this feature (see [Local Docker builds](#local-docker-builds)).
+
 Point the Python SDK's `base_url` at the server root (omit `/v1`) and use
 the Nano model ID below. Send only your local Nano inference key, either as
 `x-api-key: <key>` or `Authorization: Bearer <key>`. Never send a cloud key.

@@ -4,7 +4,7 @@
 !build.rs
 !cuda/*.cuh
 !cuda/engine.cu
-!src/*.rs
+!src/**/*.rs
 !test_sessions.py
 !LICENSE
 !NOTICE
