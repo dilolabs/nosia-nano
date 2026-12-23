@@ -138,6 +138,33 @@ fn anthropic_headers_gate_body_and_continue() -> Result<()> {
 }
 
 #[test]
+fn anthropic_request_line_errors_precede_continue_and_body() -> Result<()> {
+    let access = Access::new(Ipv4Addr::LOCALHOST, None)?;
+    for route in [CREATE, COUNT] {
+        for suffix in [
+            b"".as_slice(),
+            b" HTTP/2.0",
+            b" HTTP/1.x",
+            b" HTTP/1.\xff",
+            b" HTTP/1.1 private",
+        ] {
+            let mut req = route.as_bytes().to_vec();
+            req.extend_from_slice(suffix);
+            // Deliberately omit the promised body.
+            write!(
+                req,
+                "\r\n{CURRENT}{JSON}Expect: 100-continue\r\nContent-Length: 2\r\n\r\n"
+            )?;
+            let mut out = vec![];
+            assert!(read_request(req.as_slice(), &mut out, &access)?.is_none());
+            let data = check_error(&String::from_utf8(out)?, 400, "invalid_request_error")?;
+            assert_eq!(data["error"]["message"], "expected HTTP/1.x");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn anthropic_headers_reject_bad_requests_before_continue() -> Result<()> {
     let key = "abcdefgh".repeat(8);
     let bad = "wrong-key".repeat(8);
@@ -274,6 +301,20 @@ fn anthropic_headers_are_scoped_to_the_two_post_routes() -> Result<()> {
         assert!(reply.starts_with("HTTP/1.1 401 "));
         let data: Value = serde_json::from_str(reply.split_once("\r\n\r\n").unwrap().1)?;
         assert!(data.get("type").is_none());
+
+        let bad = format!("{route} HTTP/1.1 extra\r\n\r\n");
+        let mut out = vec![];
+        let err = read_request(bad.as_bytes(), &mut out, &access).unwrap_err();
+        assert_eq!(err.to_string(), "expected HTTP/1.x");
+        assert!(out.is_empty());
+        let mut bad = route.as_bytes().to_vec();
+        bad.extend_from_slice(b" HTTP/1.\xff\r\n\r\n");
+        let err = read_request(bad.as_slice(), &mut out, &access).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(out.is_empty());
     }
     let req = format!(
         "POST /v1/chat/completions/?model=demo HTTP/1.1\r\nAuthorization: Bearer {key}\u{a0}\r\n\
@@ -493,11 +534,11 @@ fn check_stop(
     visible: &str,
     generated: usize,
 ) -> Result<()> {
-    v["stop_sequences"] = json!(["END"]);
+    v["stop_sequences"] = json!(["never", "END"]);
     for stream in [false, true] {
         v["stream"] = json!(stream);
         let (status, wire) = exchange(tok, CREATE, &v, Some(ids))?;
-        assert_eq!(status, 200);
+        assert_eq!(status, 200, "{wire}");
         assert!(!wire.contains("tool_use") && !wire.contains("hidden"));
         let stop = if stream {
             let frames = events(&wire)?;
@@ -535,6 +576,24 @@ fn anthropic_generation_hidden_stop_overrides_completed_call() -> Result<()> {
     stopped.push(THINK);
     tok.encode("hidden END", &mut stopped)?;
     check_stop(&tok, with_tools(), &stopped, "", stopped.len())
+}
+
+#[test]
+#[ignore = "set TEKKEN_JSON"]
+fn anthropic_generation_hidden_stop_overrides_invalid_calls() -> Result<()> {
+    let tok = tokenizer()?;
+    for (name, args) in [("read", ""), ("read", "{"), ("unknown", "{}")] {
+        let mut ids = vec![];
+        tok.encode("go", &mut ids)?;
+        call(&tok, &mut ids, "read", "{}")?;
+        call(&tok, &mut ids, name, args)?;
+        ids.push(THINK);
+        tok.encode("hidden END", &mut ids)?;
+        let generated = ids.len();
+        ids.push(EOS);
+        check_stop(&tok, with_tools(), &ids, "go", generated)?;
+    }
+    Ok(())
 }
 
 #[test]
@@ -665,34 +724,73 @@ fn anthropic_disconnect_cancels_the_job_without_a_terminal_event() -> Result<()>
     Ok(())
 }
 
-#[test]
-#[ignore = "set TEKKEN_JSON"]
-fn anthropic_generation_suppresses_calls_on_cutoff_and_error() -> Result<()> {
-    let tok = tokenizer()?;
-    let mut v = with_tools();
-    let mut calls = vec![];
-    call(&tok, &mut calls, "read", "{}")?;
-    call(&tok, &mut calls, "read", "{")?;
-    let mut bad = calls.clone();
+fn check_rejected_calls(tok: &Tekken, mut v: Value, calls: &[u32], reason: &str) -> Result<()> {
+    let mut bad = calls.to_vec();
     bad.push(EOS);
     for stream in [false, true] {
         v["stream"] = json!(stream);
         v["max_tokens"] = json!(calls.len());
-        let (status, cut) = exchange(&tok, CREATE, &v, Some(&calls))?;
+        let (status, cut) = exchange(tok, CREATE, &v, Some(calls))?;
         assert_eq!(status, 200);
-        assert!(cut.contains("max_tokens") && !cut.contains("tool_use"));
-        v["max_tokens"] = json!(64);
-        let (status, error) = exchange(&tok, CREATE, &v, Some(&bad))?;
-        assert_eq!(status, if stream { 200 } else { 500 });
-        assert!(error.contains("api_error") && !error.contains("tool_use"));
-        assert!(!error.contains("message_stop"));
+        assert!(!cut.contains("read") && !cut.contains("tool_use"));
         if stream {
-            let frames = events(&error)?;
-            assert_eq!(frames.len(), 2);
-            assert_eq!(frames[1]["type"], "error");
+            let frames = events(&cut)?;
+            assert_eq!(frames.len(), 3, "{cut}");
+            assert_eq!(frames[0]["message"]["content"], json!([]));
+            assert_eq!(frames[1]["delta"]["stop_reason"], "max_tokens");
+            assert_eq!(frames[1]["usage"]["output_tokens"], calls.len());
+            assert_eq!(frames[2]["type"], "message_stop");
+        } else {
+            let msg: Value = serde_json::from_str(&cut)?;
+            assert_eq!(msg["content"], json!([]));
+            assert_eq!(msg["stop_reason"], "max_tokens");
+            assert_eq!(msg["usage"]["output_tokens"], calls.len());
         }
+
+        v["max_tokens"] = json!(bad.len());
+        let (status, wire) = exchange(tok, CREATE, &v, Some(&bad))?;
+        assert_eq!(status, if stream { 200 } else { 500 }, "{wire}");
+        assert!(!wire.contains("read") && !wire.contains("tool_use"));
+        let error = if stream {
+            let frames = events(&wire)?;
+            assert_eq!(frames.len(), 2);
+            assert_eq!(frames[0]["type"], "message_start");
+            assert_eq!(frames[0]["message"]["content"], json!([]));
+            frames[1].clone()
+        } else {
+            serde_json::from_str(&wire)?
+        };
+        let message = if stream { "generation failed" } else { reason };
+        assert_eq!(
+            error,
+            json!({"type":"error","error":{"type":"api_error","message":message}})
+        );
     }
     Ok(())
+}
+
+#[test]
+#[ignore = "set TEKKEN_JSON"]
+fn anthropic_generation_keeps_undeclared_and_disabled_calls_private() -> Result<()> {
+    let tok = tokenizer()?;
+    let mut disabled = with_tools();
+    disabled["tool_choice"] = json!({"type":"none"});
+    let mut calls = vec![];
+    call(&tok, &mut calls, "read", r#"{"n":123}"#)?;
+    for v in [create(), disabled] {
+        check_rejected_calls(&tok, v, &calls, "unknown generated tool")?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "set TEKKEN_JSON"]
+fn anthropic_generation_suppresses_calls_on_cutoff_and_error() -> Result<()> {
+    let tok = tokenizer()?;
+    let mut calls = vec![];
+    call(&tok, &mut calls, "read", "{}")?;
+    call(&tok, &mut calls, "read", "{")?;
+    check_rejected_calls(&tok, with_tools(), &calls, "invalid JSON tool arguments")
 }
 
 #[test]

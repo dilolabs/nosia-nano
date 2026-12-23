@@ -146,20 +146,20 @@ fn read_request(
     access: &Access,
 ) -> Result<Option<Incoming>> {
     let mut headers = input.by_ref().take(MAX_HEADERS);
-    let mut line = String::new();
-    headers.read_line(&mut line)?;
-    let mut request = line.split_ascii_whitespace();
-    let method = request.next().context("missing method")?;
-    let target = request.next().context("missing path")?;
+    // Identify the route even when the HTTP version contains invalid UTF-8.
+    let mut line = vec![];
+    headers.read_until(b'\n', &mut line)?;
+    let mut request = line
+        .split(u8::is_ascii_whitespace)
+        .filter(|s| !s.is_empty());
+    let text = |s| str::from_utf8(s).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e));
+    let method = text(request.next().context("missing method")?)?;
+    let target = text(request.next().context("missing path")?)?;
     let path = target
         .split('?')
         .next()
         .unwrap_or_default()
         .trim_end_matches('/');
-    ensure!(
-        matches!(request.next(), Some("HTTP/1.0" | "HTTP/1.1")) && request.next().is_none(),
-        "expected HTTP/1.x"
-    );
     let mut route = format!("{method} {path}");
     // Keep the existing path normalization for OpenAI, but require literal Messages targets.
     if path != target && messages_route(&route) {
@@ -176,7 +176,17 @@ fn read_request(
             Api::OpenAI
         },
     };
-    let head = match read_headers(headers, &route, access, &mut http) {
+    let parsed = match (request.next(), request.next()) {
+        (Some(b"HTTP/1.0" | b"HTTP/1.1"), None) => read_headers(headers, &route, access, &mut http),
+        _ => {
+            // Invalid UTF-8 remains an I/O error on other routes.
+            if !is_messages {
+                text(&line)?;
+            }
+            Err(anyhow::anyhow!("expected HTTP/1.x"))
+        }
+    };
+    let head = match parsed {
         Ok(Some(head)) => head,
         Ok(None) => return Ok(None),
         Err(e) if is_messages && !e.is::<io::Error>() => {
@@ -780,6 +790,8 @@ impl Request {
         }
         let mut response = Completion::new(chat);
         let anthropic = matches!(http.api, Api::Messages);
+        // Messages must recognize disallowed calls to keep their names and arguments private.
+        let parse_calls = anthropic || (chat && self.chat.tools_enabled());
         let echo = if self.echo {
             decode_prompt(tok, &ids)?
         } else {
@@ -810,7 +822,7 @@ impl Request {
                 score,
             });
             replies.push(ChoiceReply {
-                reply: Reply::new(chat, chat && self.chat.tools_enabled(), stops.clone()),
+                reply: Reply::new(chat, parse_calls, stops.clone()),
                 sent: StreamPosition::default(),
                 visible: 0,
                 probabilities: OutputScores::new(chat, offset),
@@ -887,7 +899,11 @@ impl Request {
                 }
             }
             let stopped = state.reply.stop_sequence.is_some();
-            if stopped || chunk.finished {
+            if anthropic && stopped {
+                // Reply::push flushed the text. Messages discard all calls on a stop,
+                // including incomplete ones that finish or validate_reply would reject.
+                state.reason = Some("stop");
+            } else if stopped || chunk.finished {
                 let reason = state.reply.finish(eos)?;
                 if chat && reason != "length" {
                     self.chat.validate_reply(&state.reply)?;
