@@ -466,7 +466,11 @@ impl Request {
         );
         if chat {
             ensure!(self.prompt.is_none(), "expected messages only");
-            return self.chat.encode_with_images(tok, images);
+            return self.chat.encode_with_images(
+                tok,
+                images,
+                self.controls.response_format.as_ref(),
+            );
         }
         ensure!(!self.chat.has_messages(), "expected prompt only");
         match self.prompt.as_ref().context("missing prompt")? {

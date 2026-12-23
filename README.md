@@ -431,6 +431,12 @@ completion endpoints and `batch`. Unsupported constraints fail explicitly.
 Do not combine a grammar with `stop`, `ignore_eos: true`, `echo: true` or
 `min_tokens > 0`. Choose either a JSON response or enabled tools for a turn.
 
+For chat requests, the server also shows a `json_schema` to the model, in a
+system block before the first user message. It counts as prompt tokens. The
+constraint alone does not tell the model which fields to plan for. Text
+completions, `batch` and `json_object` prompts are not changed: describe the
+expected JSON in the prompt.
+
 The supported JSON Schema subset includes types, properties, required
 fields, `additionalProperties`, arrays, `enum`, `const`, numeric bounds
 and local `$defs` references. Use draft 2020-12. Unknown keywords,

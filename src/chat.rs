@@ -312,6 +312,36 @@ impl Chat {
         Ok(())
     }
 
+    // The grammar only filters tokens. Unless the model also reads the schema, it plans
+    // other values, and what remains after filtering degrades into blanks and repeats.
+    // Before the first user message, the block keeps its place in every later turn.
+    fn response_schema(
+        &self,
+        tok: &Tekken,
+        format: Option<&Value>,
+        ids: &mut Vec<u32>,
+    ) -> Result<()> {
+        let Some(schema) = format
+            .filter(|f| f["type"] == "json_schema")
+            .and_then(|f| f["json_schema"].get("schema"))
+        else {
+            return Ok(());
+        };
+        let selection = self.selected_tools()?;
+        if selection.required {
+            return Ok(()); // the turn must be a call
+        }
+        let rule = if selection.functions.is_empty() {
+            "Reply only with JSON matching this schema:"
+        } else {
+            "Unless you call a tool, reply only with JSON matching this schema:"
+        };
+        ids.push(17);
+        tok.encode(&format!("{rule}\n{schema}"), ids)?;
+        ids.push(18);
+        Ok(())
+    }
+
     fn settings(&self, tok: &Tekken, ids: &mut Vec<u32>) -> Result<()> {
         let selection = self.selected_tools()?;
         if !selection.functions.is_empty() {
@@ -342,7 +372,7 @@ impl Chat {
     #[cfg(test)]
     pub fn encode(&self, tok: &Tekken) -> Result<Vec<u32>> {
         let mut images = vec![];
-        let ids = self.encode_with_images(tok, &mut images)?;
+        let ids = self.encode_with_images(tok, &mut images, None)?;
         ensure!(images.is_empty(), "expected text prompt");
         Ok(ids)
     }
@@ -351,6 +381,7 @@ impl Chat {
         &self,
         tok: &Tekken,
         images: &mut Vec<crate::images::Image>,
+        response_format: Option<&Value>,
     ) -> Result<Vec<u32>> {
         let messages = self.messages.as_deref().context("missing messages")?;
         let mut ids = vec![1];
@@ -369,6 +400,7 @@ impl Chat {
                 }
                 "user" => {
                     if first_user {
+                        self.response_schema(tok, response_format, &mut ids)?;
                         self.settings(tok, &mut ids)?;
                         first_user = false;
                     }
@@ -726,7 +758,7 @@ mod tests {
         ]}]});
         let mut images = vec![];
         let ids =
-            serde_json::from_value::<Chat>(req.clone())?.encode_with_images(&tok, &mut images)?;
+            serde_json::from_value::<Chat>(req.clone())?.encode_with_images(&tok, &mut images, None)?;
         assert_eq!(images.len(), 2);
         let (a, b) = (images[0].key.start, images[1].key.start);
         assert_eq!(&ids[a..a + 3], &[10, 10, 13]);
@@ -738,7 +770,7 @@ mod tests {
             req["messages"][0]["role"] = json!(role);
             assert!(
                 serde_json::from_value::<Chat>(req.clone())?
-                    .encode_with_images(&tok, &mut vec![])
+                    .encode_with_images(&tok, &mut vec![], None)
                     .is_err()
             );
         }
@@ -804,6 +836,51 @@ mod tests {
             lengths.into_iter().filter(|&n| n <= common).max(),
             Some(18_432)
         );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "set TEKKEN_JSON to NemoChonk Nano's tekken.json"]
+    fn response_schema_is_shown_before_the_first_user_message() -> Result<()> {
+        let tok = Tekken::load(std::path::Path::new(
+            &std::env::var_os("TEKKEN_JSON").context("missing tokenizer")?,
+        ))?;
+        let encode = |req: &Value, format: Option<Value>| {
+            serde_json::from_value::<Chat>(req.clone())?.encode_with_images(
+                &tok,
+                &mut vec![],
+                format.as_ref(),
+            )
+        };
+        let block = |rule: &str| -> Result<Vec<u32>> {
+            let mut ids = vec![17];
+            tok.encode(&format!("{rule}\n{{\"type\":\"object\",\"title\":\"a\"}}"), &mut ids)?;
+            ids.push(18);
+            Ok(ids)
+        };
+        let schema = json!({"type":"json_schema",
+            "json_schema":{"name":"x","schema":{"type":"object","title":"a"}}});
+        let mut req = json!({"messages":[{"role":"system","content":"Be brief."},
+            {"role":"user","content":"Bonjour"},{"role":"assistant","content":"{}"},
+            {"role":"user","content":"Encore"}]});
+        let plain = encode(&req, None)?;
+        for format in [json!({"type":"text"}), json!({"type":"json_object"})] {
+            assert_eq!(encode(&req, Some(format))?, plain);
+        }
+        // One block, after the caller's system text; nothing else moves.
+        let shown = block("Reply only with JSON matching this schema:")?;
+        let at = plain.iter().position(|&id| id == 18).unwrap() + 1;
+        let expected = [&plain[..at], &shown[..], &plain[at..]].concat();
+        assert_eq!(encode(&req, Some(schema.clone()))?, expected);
+
+        req["tools"] = json!([{"type":"function",
+            "function":{"name":"run","parameters":{"type":"object"}}}]);
+        let plain = encode(&req, None)?;
+        let shown = block("Unless you call a tool, reply only with JSON matching this schema:")?;
+        let expected = [&plain[..at], &shown[..], &plain[at..]].concat();
+        assert_eq!(encode(&req, Some(schema.clone()))?, expected);
+        req["tool_choice"] = json!("required");
+        assert_eq!(encode(&req, Some(schema))?, encode(&req, None)?);
         Ok(())
     }
 
