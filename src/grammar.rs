@@ -522,6 +522,19 @@ struct Json {
 }
 
 impl Json {
+    fn mask(&mut self) -> Result<SimpleVob> {
+        let mask = self.parser.matcher.compute_mask_or_eos()?;
+        ensure!(
+            self.parser.matcher.stop_reason().is_ok(),
+            "JSON parser stopped unexpectedly"
+        );
+        ensure!(
+            (0..SPECIAL).all(|id| id == EOS || !mask.is_allowed(id)),
+            "unexpected JSON control token"
+        );
+        Ok(mask)
+    }
+
     fn push(&mut self, id: u32) -> Result<()> {
         let env = self.parser.matcher.tok_env()?;
         self.bytes.extend_from_slice(env.tok_trie().token(id));
@@ -560,6 +573,8 @@ pub struct Grammar {
     // Tool names and selection stay request-local. Only immutable compiled
     // JSON templates can be shared across requests.
     tools: Vec<(Vec<u32>, Arc<JsonParser>)>,
+    // With optional tools, a turn is either calls or this JSON response.
+    response: Option<Arc<JsonParser>>,
     remaining_calls: usize,
     allowed: Option<SimpleVob>,
 }
@@ -576,14 +591,19 @@ impl Grammar {
             .unwrap_or_default();
         let mut tools = Vec::new();
         let mut remaining_calls = 0;
-        let phase = if let Some(schema) = format.map(response_schema).transpose()?.flatten() {
-            ensure!(
-                selection.functions.is_empty(),
-                "JSON response_format conflicts with tools"
-            );
-            Phase::Json(JsonParser::compile(tok, schema)?.start())
+        let mut response = format
+            .map(response_schema)
+            .transpose()?
+            .flatten()
+            .map(|schema| JsonParser::compile(tok, schema))
+            .transpose()?;
+        let phase = if let Some(parser) = response.take_if(|_| selection.functions.is_empty()) {
+            Phase::Json(parser.start())
         } else {
-            if !selection.required && !selection.functions.iter().any(|f| f.strict) {
+            if response.is_none()
+                && !selection.required
+                && !selection.functions.iter().any(|f| f.strict)
+            {
                 return Ok(None);
             }
             ensure!(
@@ -617,6 +637,8 @@ impl Grammar {
                 tools.push((name, JsonParser::compile(tok, schema)?));
             }
             if selection.required {
+                // The turn must end in a call, so the response schema is only validated.
+                response = None;
                 Phase::Required
             } else {
                 Phase::Text
@@ -625,6 +647,7 @@ impl Grammar {
         Ok(Some(Self {
             phase,
             tools,
+            response,
             remaining_calls,
             allowed: None,
         }))
@@ -640,6 +663,12 @@ impl Grammar {
         };
         let mut mask = match &mut self.phase {
             Phase::Required => return Ok(controls(&[TOOL_CALL])),
+            Phase::Text if let Some(response) = &self.response => {
+                let mut mask = response.clone().start().mask()?;
+                mask.allow_token(THINK);
+                mask.allow_token(TOOL_CALL);
+                return Ok(mask);
+            }
             Phase::Text => controls(&[THINK, TOOL_CALL, EOS]),
             Phase::Thinking => controls(&[END_THINK]),
             Phase::Name(prefix) => {
@@ -652,15 +681,7 @@ impl Grammar {
                 return Ok(mask);
             }
             Phase::Json(json) => {
-                let mut mask = json.parser.matcher.compute_mask_or_eos()?;
-                ensure!(
-                    json.parser.matcher.stop_reason().is_ok(),
-                    "JSON parser stopped unexpectedly"
-                );
-                ensure!(
-                    (0..SPECIAL).all(|id| id == EOS || !mask.is_allowed(id)),
-                    "unexpected JSON control token"
-                );
+                let mut mask = json.mask()?;
                 if self.remaining_calls > 0 && mask.is_allowed(EOS) {
                     mask.allow_token(TOOL_CALL);
                 }
@@ -722,6 +743,13 @@ impl Grammar {
                     .find(|(n, _)| *n == name)
                     .context("unknown tool name")?;
                 Phase::Json(template.clone().start())
+            }
+            (_, Phase::Text) if let Some(response) = self.response.take() => {
+                // The model chose to answer: no tool call may follow the JSON.
+                self.remaining_calls = 0;
+                let mut json = response.start();
+                json.push(id)?;
+                Phase::Json(json)
             }
             (_, Phase::Json(mut json)) => {
                 json.push(id)?;
@@ -1495,9 +1523,89 @@ mod tests {
         assert!(!none.encode(&TOK)?.contains(&5));
         assert_eq!(a.encode(&TOK)?, chat(json!("auto"), true).encode(&TOK)?);
         let f = json!({"type":"json_object"});
-        assert!(Grammar::compile(&TOK, Some(&f), Some(&a)).is_err());
-        assert!(Grammar::compile(&TOK, Some(&f), Some(&none))?.is_some());
+        let mut g = Grammar::compile(&TOK, Some(&f), Some(&none))?.unwrap();
+        assert!(!allowed(&g.mask()?, TOOL_CALL));
         Ok(())
+    }
+
+    #[test]
+    #[ignore = "set TEKKEN_JSON"]
+    fn response_format_with_auto_tools_allows_json_or_calls() -> Result<()> {
+        let f = format(json!({"type":"object","properties":{"n":{"const":1}},
+            "required":["n"],"additionalProperties":false}));
+        for strict in [false, true] {
+            let c = chat(json!("auto"), strict);
+            let start = Grammar::compile(&TOK, Some(&f), Some(&c))?.unwrap();
+
+            // Answer immediately or after reasoning. Prose is never allowed.
+            for think in [false, true] {
+                let mut g = start.clone();
+                if think {
+                    g.advance(THINK)?;
+                    feed(&mut g, "plan {")?;
+                    assert!(!allowed(&g.mask()?, EOS));
+                    g.advance(END_THINK)?;
+                }
+                let mask = g.mask()?;
+                assert!(allowed(&mask, THINK) && allowed(&mask, TOOL_CALL));
+                assert!(!allowed(&mask, EOS) && !allowed(&mask, ids("OK")[0]));
+                feed(&mut g, r#"{"n":"#)?;
+                let mask = g.mask()?;
+                assert!(!allowed(&mask, ids("2")[0]));
+                assert!(!allowed(&mask, THINK) && !allowed(&mask, TOOL_CALL));
+                feed(&mut g, "1}")?;
+                let mask = g.mask()?;
+                assert!(allowed(&mask, EOS) && !allowed(&mask, TOOL_CALL));
+                g.advance(EOS)?;
+                assert!(g.mask().is_err());
+            }
+
+            // Or call tools, in parallel, without a JSON response afterwards.
+            let mut g = start.clone();
+            for _ in 0..2 {
+                g.advance(TOOL_CALL)?;
+                feed(&mut g, "read")?;
+                g.advance(ARGS)?;
+                feed(&mut g, r#"{"path":"a"}"#)?;
+                let mask = g.mask()?;
+                assert!(allowed(&mask, TOOL_CALL) && !allowed(&mask, ids("{")[0]));
+            }
+            g.advance(EOS)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "set TEKKEN_JSON"]
+    fn response_format_with_forced_tools_still_requires_a_call() -> Result<()> {
+        let f = json!({"type":"json_object"});
+        for choice in [json!("required"), named("read")] {
+            let c = chat(choice, false);
+            let mut g = Grammar::compile(&TOK, Some(&f), Some(&c))?.unwrap();
+            let mask = g.mask()?;
+            assert!(allowed(&mask, TOOL_CALL));
+            assert_eq!(mask.iter().map(|w| w.count_ones()).sum::<u32>(), 1);
+            // An unsupported response schema is still reported.
+            let bad = format(json!({"uniqueItems":true}));
+            assert!(Grammar::compile(&TOK, Some(&bad), Some(&c)).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "set TEKKEN_JSON"]
+    fn response_format_with_tools_honors_single_call() -> Result<()> {
+        let c: Chat = serde_json::from_value(json!({"parallel_tool_calls":false,
+            "tools":[{"type":"function",
+            "function":{"name":"run","parameters":{"type":"object"}}}]}))?;
+        let f = json!({"type":"json_object"});
+        let mut g = Grammar::compile(&TOK, Some(&f), Some(&c))?.unwrap();
+        g.advance(TOOL_CALL)?;
+        feed(&mut g, "run")?;
+        g.advance(ARGS)?;
+        feed(&mut g, "{}")?;
+        assert!(!allowed(&g.mask()?, TOOL_CALL));
+        g.advance(EOS)
     }
 
     #[test]

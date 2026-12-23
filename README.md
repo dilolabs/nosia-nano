@@ -429,7 +429,11 @@ Even a `logit_bias` of +100 cannot override an exclusion. The engine validates
 the completed JSON independently. The same mechanism applies to both
 completion endpoints and `batch`. Unsupported constraints fail explicitly.
 Do not combine a grammar with `stop`, `ignore_eos: true`, `echo: true` or
-`min_tokens > 0`. Choose either a JSON response or enabled tools for a turn.
+`min_tokens > 0`.
+
+With tools and `tool_choice: "auto"`, each turn is either tool calls or a JSON
+response matching `response_format`, optionally after reasoning. Free text is
+not allowed in either case. `required` or a named tool still forces a call.
 
 The supported JSON Schema subset includes types, properties, required
 fields, `additionalProperties`, arrays, `enum`, `const`, numeric bounds
