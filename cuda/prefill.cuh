@@ -129,6 +129,48 @@ struct GdpStream {
     cudaError_t join() { return cudaStreamWaitEvent(cudaStreamPerThread, done); }
 };
 
+// Runs the decode expert branch beside the mixer of the preceding layer. A wait
+// on an event from a capturing stream brings this stream into the capture, and
+// join() brings it back. All calls come from the thread that owns the engine.
+struct BranchStream : GdpStream {
+    // The stream for the branch's launches: the side stream only inside run().
+    cudaStream_t at = cudaStreamPerThread;
+    bool pending = false;
+    // run() and join() return true on failure and only then write error.
+    template <class F> bool run(cudaError_t &error, F &&branch) {
+        auto rc = cudaEventRecord(ready, cudaStreamPerThread);
+        if (!rc)
+            rc = cudaStreamWaitEvent(stream, ready);
+        if (!rc) {
+            pending = true;
+            at = stream;
+            branch();
+            at = cudaStreamPerThread;
+            rc = cudaEventRecord(done, stream);
+        }
+        if (rc)
+            error = rc;
+        return rc;
+    }
+    bool join(cudaError_t &error) {
+        pending = false;
+        auto rc = GdpStream::join();
+        if (rc)
+            error = rc;
+        return rc;
+    }
+};
+// An early return must not leave the branch unjoined, above all in a capture.
+struct BranchJoin {
+    BranchStream &side;
+    ~BranchJoin() {
+        if (side.pending) {
+            side.pending = false;
+            static_cast<GdpStream &>(side).join();
+        }
+    }
+};
+
 // Each lane owns the same coordinates as norm<D>. Feed the next projection
 // from registers after rounding all three updated residuals to BF16.
 template <bool Pack = false, bool SaveIndex = false>

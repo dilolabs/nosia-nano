@@ -45,13 +45,14 @@ __global__ void apply(const BF *__restrict__ first, const BF *__restrict__ down,
 }
 
 template <int Batch, int Limit, bool Expand>
-inline void launch(const BF *first, const BF *down, const float *x, float *out, float *latent) {
+inline void launch(const BF *first, const BF *down, const float *x, float *out, float *latent,
+                   cudaStream_t stream = cudaStreamPerThread) {
     constexpr int tile = std::min(Batch, Limit);
     constexpr int rows = Expand ? D : 512 + 768;
     constexpr int warps = 4;
     dim3 grid(rows / warps, (Batch + tile - 1) / tile);
     apply<tile, Expand, (Batch % tile != 0)>
-        <<<grid, warps * 32>>>(first, down, x, out, latent, Batch);
+        <<<grid, warps * 32, 0, stream>>>(first, down, x, out, latent, Batch);
 }
 
 template <int Batch, bool Expand>
