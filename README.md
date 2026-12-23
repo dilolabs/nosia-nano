@@ -19,12 +19,48 @@ Already installed? See [updates](#updates-and-diagnostics).
 
 ## Quick start
 
-Use a Git checkout or extract one of these archives:
+On an idle Spark, use a trusted Git checkout or [verify](#installation-options)
+and extract a release archive:
 
-- `nosia-nano-10.1.0-linux-aarch64.tar.gz` — prebuilt 270K engine for GB10.
-- `nosia-nano-10.1.0-source.tar.gz` — all three build profiles and Docker Compose.
+- `nosia-nano-<version>-linux-aarch64.tar.gz` — prebuilt 270K engine for GB10.
+- `nosia-nano-<version>-source.tar.gz` — all three build profiles and Docker Compose.
 
-From the project directory on an idle Spark, install and start:
+The installer checks the GPU and libraries, verifies or builds the engine,
+and reads the whole checkpoint to verify [model.sha256](model.sha256).
+It reuses a local Hugging Face snapshot or asks before downloading **63.3 GB**.
+Read the [model license](MODEL-LICENSE.md) before accepting. Re-run to resume.
+
+### Optional user service
+
+From a checkout or extracted release that lists `--service` in `./install.sh --help`:
+
+```bash
+./install.sh --service
+nosia-nano start    # or ~/.local/bin/nosia-nano start
+```
+
+To switch from foreground mode, stop `serve` and use `./install.sh --update --service`
+in the first step. Startup is manual: the installer registers a disabled
+systemd user service and leaves lingering unchanged. `start` prints the
+API URL when ready (default `http://127.0.0.1:8888/v1`).
+
+- `nosia-nano stop` drains requests and stops the server.
+- `nosia-nano restart` reloads the model and waits for readiness.
+- `nosia-nano update` checks the latest [GitHub release](https://github.com/dilolabs/nosia-nano/releases)
+  tag (`vX.Y.Z`) and verifies the archive's SHA-256 before installing a newer
+  270K binary or building 512K from source. Only an active service restarts.
+  If startup fails, the installer tries to restore and restart the previous version.
+- `nosia-nano uninstall` removes the service and program, keeping models,
+  configuration and keys.
+
+Optionally set `NANO_PORT`, `NANO_BIND` and `NANO_SESSIONS` in
+`~/.config/nosia-nano/service.env` (one `NAME=value` per line), then restart.
+Off loopback, set `NANO_API_KEY_FILE` or `NANO_CLIENT_KEYS_FILE` to an
+absolute [key file](#authentication) path.
+
+### Foreground server
+
+From the project directory (including the public v10.1.0 archives):
 
 ```bash
 ./install.sh --profile auto
@@ -35,18 +71,10 @@ For the original 270K default, run `./install.sh`. Choose `--profile 512k`
 for four long sessions from source. Automatic selection never enables 1M.
 To check an existing local checkpoint and host first, run `./install.sh --check`.
 
-The installer checks the GPU and libraries, verifies the executable or
-compiles it, then checks the model files against [model.sha256](model.sha256).
-It uses an existing Hugging Face snapshot if available. Otherwise it asks
-before downloading **63.3 GB**. Read the [model license](MODEL-LICENSE.md)
-before accepting. Re-run the installer to resume an interrupted transfer.
-Checking the weights reads the entire checkpoint once.
-
-No `sudo`, shell profile edits or automatic service startup. The first
-server load takes about one minute on the tested system. The server runs
-in the foreground; stop it with Ctrl+C. By default it binds to `127.0.0.1:8888`
-without authentication. Keep it private. To choose another port, pass it
-to `serve`, for example `nosia-nano serve 9000`.
+No `sudo` or shell profile edits are needed. Use `nosia-nano serve 9000`
+to change the port. Stop with Ctrl+C. The first server load takes about one
+minute on the tested system. Both modes default to `127.0.0.1:8888` without
+authentication. Keep it private.
 
 Try a request from another terminal:
 
@@ -68,17 +96,17 @@ curl -fsS http://127.0.0.1:8888/v1/chat/completions \
 ~/.local/bin/nosia-nano doctor        # check an installed engine without loading the GPU
 ~/.local/bin/nosia-nano doctor --verify  # also read and hash all seven model files
 ~/.local/bin/nosia-nano budget        # full-occupancy estimate in bytes, as JSON
+journalctl --user -u nosia-nano.service  # user service logs
 ./install.sh --update                 # from the new trusted source or binary release
 ```
 
 `--update` validates the replacement before switching the installed files.
 It keeps the model directory, CUDA location, resolved profile and session count.
-Use the original `--prefix` for a custom installation. For a legacy installation
-without a recorded profile, specify `--update --profile 270k` or `--update
---profile 512k`. An explicit `--model-dir` or `MODEL_DIR` changes the model
-location. A prebuilt 270K archive cannot update a 512K installation in place
-unless you explicitly choose the smaller profile. Running processes keep their
-current executable until you restart them.
+If a legacy install lacks a saved profile, use `--update --profile 270k`
+or `--update --profile 512k`. An explicit `--model-dir` or `MODEL_DIR`
+changes the model location. A 270K archive can update a 512K installation
+only if you explicitly choose the smaller profile. Archive updates also
+restart an active user service. Restart foreground servers yourself.
 
 Automatic selection reads `MemAvailable` from Linux, allowing 72 GiB for
 engine, model and headroom plus 7 GiB per 512K session or 4 GiB per 270K
@@ -104,9 +132,10 @@ server is running. Neither diagnostic sends network requests or reads API keys.
 
 | Installation | Required software |
 |---|---|
-| Both | Linux AArch64, GB10 (SM121, 128 GB unified memory), NVIDIA driver supporting CUDA 13, `nvidia-smi`, CUDA 13 runtime, cuBLAS and cuBLASLt 13, Bash, GNU coreutils, `flock`, `ldd`. Use `curl` for downloads. |
+| All | Linux AArch64, GB10 (SM121, 128 GB unified memory), NVIDIA driver supporting CUDA 13, `nvidia-smi`, CUDA 13 runtime, cuBLAS and cuBLASLt 13, Bash, GNU coreutils, `flock`, `ldd` and `cmp` (diffutils) for prefix checks. Use `curl` for downloads. |
 | Binary archive | glibc 2.38+ and libstdc++. No compiler required. |
 | Source or Git | CUDA Toolkit 13 with `nvcc`, CUB and cuRAND headers, compatible `g++`, Rust 1.88+ with Cargo, access to crates.io or pre-cached crates. |
+| User service | A running systemd user manager (`systemctl --user`), `ss` (iproute2) and `curl`. The standalone installer and `nosia-nano update` also need GNU tar and gzip. |
 
 Tested with CUDA 13.0, driver 580.196.07, glibc 2.39 and Rust 1.100.
 Set `CUDA_HOME` if the toolkit is outside `/usr/local/cuda`. Leave at least
@@ -116,18 +145,27 @@ limits how many long conversations can run together.
 
 ## Installation options
 
+Before extracting an archive, put `SHA256SUMS` from the same trusted release
+beside it. Run `sha256sum --strict --ignore-missing -c SHA256SUMS` and confirm
+the chosen file passed. If the release offers a **standalone** `install.sh`,
+verify it the same way, review it and run `bash install.sh` to install the
+latest 270K user service under `~/.local` on a fresh system.
+
+The full installer in a checkout or archive supports these options:
+
 ```bash
 ./install.sh --help
 ./install.sh --download                         # noninteractive opt-in
 ./install.sh --offline --model-dir /data/nano   # local checkpoint only
 ./install.sh --prefix "$HOME/apps/nano"          # custom destination
-./install.sh --uninstall                         # keep the model
+./install.sh --uninstall                         # keep models, configuration and keys
 ```
 
-The default prefix is `~/.local`. Use the same `--prefix` when uninstalling.
-The command is in `bin/` and its files are in `lib/nosia-nano/` under the
-prefix. Keep or re-extract the installer for removal. To invoke `nosia-nano`
-without a path, include the prefix's `bin` directory in `PATH`.
+The default prefix is `~/.local`. Repeat a custom `--prefix` for archive
+updates and removal. Files live in `lib/nosia-nano/` under the prefix.
+Add `bin/` under that prefix to `PATH` to run `nosia-nano` by name.
+Service prefixes allow ASCII letters, digits, spaces and `/._+-`.
+GitHub updates require real `bin/` and `lib/` directories.
 
 The checkpoint revision is
 [`9cd610c3f4de49ebdaed5ca745acee74757713d6`](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/tree/9cd610c3f4de49ebdaed5ca745acee74757713d6).
@@ -137,10 +175,7 @@ manifest. Otherwise the installer checks `HF_HUB_CACHE`, or `HF_HOME/hub`
 `${XDG_CACHE_HOME:-$HOME/.cache}/nosia-nano/<revision>`. Downloaded files
 are kept in that separate cache. Keep the chosen model directory in place.
 For offline source installation, run `cargo fetch --locked` while connected
-on the build machine first. To check a downloaded archive before extraction,
-put `SHA256SUMS` in the same directory and run
-`sha256sum --strict --ignore-missing -c SHA256SUMS`. Check that the output
-lists the archive you plan to use.
+on the build machine first.
 
 ## Docker Compose
 
@@ -1171,8 +1206,8 @@ recognize `tail`, `split-mtp` and `throughput-split-sparse` (the measured V8
 switches plus split verification).
 
 Maintainers can run `./scripts/package.sh` from a clean Git checkout with
-Rust documentation, GNU tar, gzip and binutils installed. It creates both
-archives and a checksum list in `dist/`.
+Rust documentation, GNU tar, gzip and binutils installed. Verify both archives,
+the standalone installer and `dist/SHA256SUMS` with `bash tests/release.sh --dist`.
 
 ### Agent tasks
 
