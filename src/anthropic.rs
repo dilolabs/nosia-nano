@@ -3,6 +3,7 @@ use blocks::history;
 use serde_json::{Value, json};
 
 mod blocks;
+pub(crate) mod output;
 #[cfg(test)]
 mod tests;
 

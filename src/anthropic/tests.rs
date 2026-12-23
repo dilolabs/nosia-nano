@@ -1,4 +1,5 @@
 use super::*;
+use crate::chat::{ARGS, END_THINK, EOS, Reply, THINK, TOOL_CALL};
 
 fn conversation() -> Value {
     json!({"model":"m", "system":[{"type":"text","text":"brief"}], "messages":[
@@ -223,25 +224,27 @@ fn adapt(v: &Value, ver: Version, count: bool) -> Result<Value> {
 
 #[test]
 fn request_count_and_create_share_the_prompt() -> Result<()> {
-    let mut v = conversation();
-    v["tools"] = json!([{"name":"read","input_schema":{"type":"object"},"strict":true}]);
-    v["tool_choice"] = json!({"type":"any","disable_parallel_tool_use":true});
-    let count = adapt(&v, Version::Current, true)?;
-    assert_eq!(count["model"], "m");
-    assert_eq!(count["messages"], Value::Array(history(&v)?));
-    assert_eq!(count["tool_choice"], "required");
-    assert_eq!(count["parallel_tool_calls"], false);
-    assert_eq!(count["tools"][0]["function"]["strict"], true);
-    assert_eq!(count["chat_template_kwargs"]["enable_thinking"], false);
-    assert!(adapt(&v, Version::Current, false).is_err());
-    v["max_tokens"] = json!(40);
-    assert!(adapt(&v, Version::Current, true).is_err());
-    let mut create = adapt(&v, Version::Current, false)?;
-    assert_eq!(
-        create.as_object_mut().unwrap().remove("max_tokens"),
-        Some(json!(40))
-    );
-    assert_eq!(create, count);
+    for ver in [Version::Current, Version::Legacy] {
+        let mut v = conversation();
+        v["tools"] = json!([{"name":"read","input_schema":{"type":"object"},"strict":true}]);
+        v["tool_choice"] = json!({"type":"any","disable_parallel_tool_use":true});
+        let count = adapt(&v, ver, true)?;
+        assert_eq!(count["model"], "m");
+        assert_eq!(count["messages"], Value::Array(history(&v)?));
+        assert_eq!(count["tool_choice"], "required");
+        assert_eq!(count["parallel_tool_calls"], false);
+        assert_eq!(count["tools"][0]["function"]["strict"], true);
+        assert_eq!(count["chat_template_kwargs"]["enable_thinking"], false);
+        assert!(adapt(&v, ver, false).is_err());
+        v["max_tokens"] = json!(40);
+        assert!(adapt(&v, ver, true).is_err());
+        let mut create = adapt(&v, ver, false)?;
+        assert_eq!(
+            create.as_object_mut().unwrap().remove("max_tokens"),
+            Some(json!(40))
+        );
+        assert_eq!(create, count, "{ver:?}");
+    }
     Ok(())
 }
 
@@ -415,4 +418,225 @@ fn request_rejects_unrepresentable_options() {
             v[key]
         );
     }
+}
+
+#[test]
+fn output_keeps_calls_until_the_whole_turn_succeeds() -> Result<()> {
+    let mut r = Reply::new(true, true, vec![]);
+    let mut sent = 0;
+    for (id, piece) in [
+        (THINK, ""),
+        (1000, "private"),
+        (END_THINK, ""),
+        (1000, "hi"),
+        (TOOL_CALL, ""),
+        (1000, "read"),
+        (ARGS, ""),
+        (1000, "{}"),
+    ] {
+        r.push(id, piece.as_bytes(), true);
+    }
+    let live = output::text(&r.content, &mut sent);
+    assert_eq!(live.len(), 2);
+    assert_eq!(live[1]["delta"]["text"], "hi");
+    assert!(output::text(&r.content, &mut sent).is_empty());
+    r.push(TOOL_CALL, b"", true);
+    let reason = r.finish(false)?;
+    let cut = output::message("chatcmpl-a", "m", 15, 9, &r, reason)?;
+    assert_eq!(cut["stop_reason"], "max_tokens");
+    assert_eq!(cut["content"], json!([{"type":"text","text":"hi"}]));
+    assert!(!cut.to_string().contains("private"));
+    assert_eq!(
+        output::end(&cut)?,
+        [
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"message_delta","delta":{"stop_reason":"max_tokens","stop_sequence":null},
+                "usage":{"output_tokens":9}}),
+            json!({"type":"message_stop"}),
+        ]
+    );
+
+    r.push(1000, b"read", true);
+    r.push(ARGS, b"", true);
+    r.push(1000, br#"{"n":1}"#, true);
+    r.push(EOS, b"", true);
+    let reason = r.finish(true)?;
+    let full = output::message("chatcmpl-a", "m", 15, 13, &r, reason)?;
+    assert_eq!(full["content"][2]["input"], json!({"n":1}));
+    assert_eq!(full["stop_reason"], "tool_use");
+    let end = output::end(&full)?;
+    assert_eq!(end.len(), 9);
+    assert_eq!(end[0], json!({"type":"content_block_stop","index":0}));
+    assert_eq!(end[1]["content_block"]["id"], full["content"][1]["id"]);
+    assert_eq!(end[2]["delta"]["partial_json"], "{}");
+    assert_eq!(end[3], json!({"type":"content_block_stop","index":1}));
+    assert_eq!(end[4]["content_block"]["id"], full["content"][2]["id"]);
+    assert_eq!(end[5]["delta"]["partial_json"], r#"{"n":1}"#);
+    assert_eq!(end[6], json!({"type":"content_block_stop","index":2}));
+    assert_eq!(end[7]["usage"]["output_tokens"], 13);
+    assert_eq!(end[8]["type"], "message_stop");
+    assert!(!json!([live, end, full]).to_string().contains("private"));
+    Ok(())
+}
+
+#[test]
+fn output_empty_stop_in_reasoning() -> Result<()> {
+    let mut r = Reply::new(true, false, vec!["END".into()]);
+    r.push(THINK, b"", true);
+    r.push(1000, b"hidden END", true);
+    let reason = r.finish(false)?;
+    let full = output::message("chatcmpl-a", "m", 7, 2, &r, reason)?;
+    let start = output::start("chatcmpl-a", "m", 7);
+    assert_eq!(start["message"]["id"], full["id"]);
+    assert_eq!(
+        start["message"]["usage"],
+        json!({"input_tokens":7,"output_tokens":0})
+    );
+    assert_eq!(full["content"], json!([]));
+    assert_eq!(full["stop_reason"], "stop_sequence");
+    assert_eq!(full["stop_sequence"], "END");
+    let end = output::end(&full)?;
+    assert_eq!(end.len(), 2);
+    assert_eq!(end[0]["delta"]["stop_sequence"], "END");
+    assert_eq!(end[0]["usage"]["output_tokens"], 2);
+    assert!(!json!([start, end, full]).to_string().contains("hidden"));
+    Ok(())
+}
+
+#[test]
+fn output_stop_after_call_suppresses_the_call() -> Result<()> {
+    let mut r = Reply::new(true, true, vec!["END".into()]);
+    for (id, piece) in [
+        (TOOL_CALL, ""),
+        (1000, "read"),
+        (ARGS, ""),
+        (1000, "{}"),
+        (THINK, ""),
+        (1000, "hidden END"),
+    ] {
+        r.push(id, piece.as_bytes(), true);
+    }
+    let reason = r.finish(false)?;
+    assert_eq!(reason, "tool_calls"); // Existing Chat Completions behavior.
+    let msg = output::message("chatcmpl-a", "m", 7, 6, &r, reason)?;
+    assert_eq!(msg["stop_reason"], "stop_sequence");
+    assert_eq!(msg["stop_sequence"], "END");
+    assert_eq!(msg["content"], json!([]));
+    let end = output::end(&msg)?;
+    assert_eq!(end.len(), 2);
+    assert_eq!(end[0]["delta"]["stop_reason"], "stop_sequence");
+    assert_eq!(end[0]["delta"]["stop_sequence"], "END");
+    assert_eq!(end[1]["type"], "message_stop");
+    Ok(())
+}
+
+#[test]
+fn output_streams_unicode_text_once_across_token_boundaries() -> Result<()> {
+    let mut r = Reply::new(true, false, vec![]);
+    let mut sent = 0;
+    r.push(1000, b"\xc3", true);
+    assert!(output::text(&r.content, &mut sent).is_empty());
+    r.push(1000, b"\xa9", true);
+    assert_eq!(
+        output::text(&r.content, &mut sent),
+        [
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"é"}}),
+        ]
+    );
+    r.push(1000, "界".as_bytes(), true);
+    assert_eq!(
+        output::text(&r.content, &mut sent),
+        [json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"界"}})]
+    );
+    assert_eq!(sent, "é界".len());
+    r.push(EOS, b"", true);
+    let reason = r.finish(true)?;
+    assert!(output::text(&r.content, &mut sent).is_empty());
+    let msg = output::message("chatcmpl-a", "m", 7, 4, &r, reason)?;
+    assert_eq!(msg["content"], json!([{"type":"text","text":"é界"}]));
+    let end = output::end(&msg)?;
+    assert_eq!(end.len(), 3);
+    assert_eq!(end[0], json!({"type":"content_block_stop","index":0}));
+    assert_eq!(end[1]["delta"]["stop_reason"], "end_turn");
+    assert_eq!(end[2]["type"], "message_stop");
+    Ok(())
+}
+
+#[test]
+fn output_tool_only_starts_at_zero_with_one_complete_json_delta() -> Result<()> {
+    let mut r = Reply::new(true, true, vec![]);
+    r.push(TOOL_CALL, b"", true);
+    r.push(1000, b"read", true);
+    r.push(ARGS, b"", true);
+    r.push(1000, br#"{"n":"#, true);
+    r.push(1000, b"1}", true);
+    r.push(EOS, b"", true);
+    let reason = r.finish(true)?;
+    let msg = output::message("chatcmpl-a", "m", 7, 6, &r, reason)?;
+    let id = format!("toolu_{}", required(&r.message()["tool_calls"][0], "id")?);
+    assert_eq!(
+        msg["content"],
+        json!([{"type":"tool_use","id":id,"name":"read","input":{"n":1}}])
+    );
+    assert_eq!(
+        output::end(&msg)?,
+        [
+            json!({"type":"content_block_start","index":0,
+                "content_block":{"type":"tool_use","id":id,"name":"read","input":{}}}),
+            json!({"type":"content_block_delta","index":0,
+                "delta":{"type":"input_json_delta","partial_json":r#"{"n":1}"#}}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},
+                "usage":{"output_tokens":6}}),
+            json!({"type":"message_stop"}),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn output_rejects_invalid_tool_inputs_only_on_completed_turns() -> Result<()> {
+    for input in ["{", "[]"] {
+        let mut r = Reply::new(true, true, vec![]);
+        r.push(TOOL_CALL, b"", true);
+        r.push(1000, b"read", true);
+        r.push(ARGS, b"", true);
+        r.push(1000, input.as_bytes(), true);
+        let reason = r.finish(false)?;
+        let cut = output::message("chatcmpl-a", "m", 7, 4, &r, reason)?;
+        assert_eq!(cut["stop_reason"], "max_tokens");
+        assert_eq!(cut["content"], json!([]));
+        let reason = r.finish(true)?;
+        assert!(output::message("chatcmpl-a", "m", 7, 4, &r, reason).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn output_plain_eos_has_no_content_block() -> Result<()> {
+    let mut r = Reply::new(true, false, vec![]);
+    r.push(EOS, b"", true);
+    let reason = r.finish(true)?;
+    let msg = output::message("chatcmpl-a", "m", 7, 1, &r, reason)?;
+    assert_eq!(
+        output::start("chatcmpl-a", "m", 7),
+        json!({"type":"message_start","message":{"type":"message","role":"assistant",
+            "id":"msg_a","model":"m","content":[],"stop_reason":null,"stop_sequence":null,
+            "usage":{"input_tokens":7,"output_tokens":0}}})
+    );
+    assert_eq!(
+        msg,
+        json!({"type":"message","role":"assistant","id":"msg_a","model":"m","content":[],
+            "stop_reason":"end_turn","stop_sequence":null,"usage":{"input_tokens":7,"output_tokens":1}})
+    );
+    assert_eq!(
+        output::end(&msg)?,
+        [
+            json!({"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},
+                "usage":{"output_tokens":1}}),
+            json!({"type":"message_stop"}),
+        ]
+    );
+    Ok(())
 }
