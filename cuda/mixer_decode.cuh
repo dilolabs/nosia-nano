@@ -1,6 +1,9 @@
 #pragma once
 #include "low.cuh"
 #include <cassert>
+#include <memory>
+#include <new>
+#include <utility>
 
 namespace mixer_decode {
 constexpr int mode(int rows) { return rows == 1 || rows == 7 ? 3 : 4; }
@@ -143,3 +146,54 @@ inline void launch(int mode, Matrices w, Weights a, const float *x, const int8_t
     }
 }
 } // namespace mixer_decode
+
+// Instantiate a captured decode graph so that free slots go to the short serial
+// kernels before the two bulk weight streamers, expert_mv and the mixer
+// projection. Only the priority differs; the dependencies are the captured ones.
+// Kernels are told apart by function, not size: a one-row W2 expert grid (960
+// blocks) is smaller than a 4096-row low::project (1024) that must stay high.
+template <int... B>
+inline bool bulk_streamer(const void *f, std::integer_sequence<int, B...>) {
+    const void *bulk[] = {reinterpret_cast<const void *>(&expert_mv<false, false>),
+                          reinterpret_cast<const void *>(&expert_mv<true, false>),
+                          reinterpret_cast<const void *>(&expert_mv<false, true>),
+                          reinterpret_cast<const void *>(&expert_mv<true, true>),
+                          reinterpret_cast<const void *>(
+                              &mixer_decode::project<(B < SLOTS ? B + 1 : DECODE_ROWS)>)...};
+    for (const void *k : bulk)
+        if (f == k)
+            return true;
+    return false;
+}
+
+// The B list is the launched mixer widths: 1..SLOTS and the wide verifier.
+inline cudaError_t instantiate_prioritized(cudaGraphExec_t *exec, cudaGraph_t graph) {
+    int least = 0, greatest = 0;
+    size_t count = 0;
+    cudaError_t rc = cudaDeviceGetStreamPriorityRange(&least, &greatest);
+    if (!rc)
+        rc = cudaGraphGetNodes(graph, nullptr, &count);
+    // The callers return through extern "C" into Rust, so an exception must not escape.
+    std::unique_ptr<cudaGraphNode_t[]> nodes;
+    if (!rc) {
+        nodes.reset(new (std::nothrow) cudaGraphNode_t[count]);
+        rc = nodes ? cudaGraphGetNodes(graph, nodes.get(), &count) : cudaErrorMemoryAllocation;
+    }
+    for (size_t i = 0; !rc && i < count; ++i) {
+        cudaGraphNodeType type;
+        rc = cudaGraphNodeGetType(nodes[i], &type);
+        if (rc || type != cudaGraphNodeTypeKernel)
+            continue;
+        cudaKernelNodeParams params{};
+        rc = cudaGraphKernelNodeGetParams(nodes[i], &params);
+        if (rc)
+            break;
+        cudaKernelNodeAttrValue value{};
+        bool bulk = bulk_streamer(params.func, std::make_integer_sequence<int, SLOTS + 1>{});
+        value.priority = bulk ? least : greatest;
+        rc = cudaGraphKernelNodeSetAttribute(nodes[i], cudaKernelNodeAttributePriority, &value);
+    }
+    if (rc)
+        return rc;
+    return cudaGraphInstantiate(exec, graph, cudaGraphInstantiateFlagUseNodePriority);
+}

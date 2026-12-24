@@ -389,6 +389,7 @@ struct Engine {
     }
     void *scratch = nullptr;
     GdpStream gdp;
+    BranchStream side;
     cublasHandle_t handle = nullptr;
     cublasLtHandle_t lt = nullptr;
     uint8_t *low = nullptr;
@@ -673,10 +674,10 @@ struct Engine {
         dim3 up = draft ? dim3(512, 10) : dim3(32, 10 * batch, 16);
         dim3 down = draft ? dim3(96, 10) : dim3(4, 10 * batch, 24);
         if (native_expert) {
-            expert_mv<false, true><<<up, 256>>>(base + w[15], base + w[16], latent, routes,
-                                                intermediate, 4096, 768);
-            expert_mv<true, true><<<down, 256>>>(base + w[17], base + w[18], intermediate, routes,
-                                                 bank, 768, 4096);
+            expert_mv<false, true><<<up, 256, 0, side.at>>>(
+                base + w[15], base + w[16], latent, routes, intermediate, 4096, 768);
+            expert_mv<true, true><<<down, 256, 0, side.at>>>(
+                base + w[17], base + w[18], intermediate, routes, bank, 768, 4096);
         } else {
             expert_mv<false><<<up, 256>>>(base + w[15], base + w[16], latent, routes,
                                           intermediate, 4096, 768);
@@ -692,8 +693,9 @@ struct Engine {
     void decode_route(const uint64_t *w, Rows<Capacity> *r, int *invalid, bool tuned) {
         if (tuned) {
             batched_bf16::launch<Batch, Batch >= 8 ? 4 : Batch, false>(
-                weight(w[10]), weight(w[12]), r->shortcut, r->router, r->latent);
-            routing::launch(512, Batch, r->router, scales(w[11]), r->route, invalid, Batch > 1);
+                weight(w[10]), weight(w[12]), r->shortcut, r->router, r->latent, side.at);
+            routing::launch(512, Batch, r->router, scales(w[11]), r->route, invalid, Batch > 1,
+                            side.at);
         } else {
             matvec<true><<<dim3(64, Batch), 256>>>(weight(w[10]), r->shortcut, r->router, 512, D);
             top10<<<Batch, 512>>>(r->router, scales(w[11]), r->route, invalid, Batch > 1);
@@ -704,8 +706,8 @@ struct Engine {
     template <int Batch, int Capacity>
     void decode_expand(const uint64_t *w, Rows<Capacity> *r, bool tuned) {
         if (tuned)
-            batched_bf16::launch<Batch, Batch >= 8 ? 4 : Batch, true>(weight(w[14]), nullptr,
-                                                                      r->latent, r->extra, nullptr);
+            batched_bf16::launch<Batch, Batch >= 8 ? 4 : Batch, true>(
+                weight(w[14]), nullptr, r->latent, r->extra, nullptr, side.at);
         else
             matvec<<<dim3(D / 8, Batch), 256>>>(weight(w[14]), r->latent, r->extra, D, 768);
     }
@@ -827,10 +829,10 @@ struct Engine {
                            s->paired_lanes);
     }
 
-    static void decode_latent(const float *bank, const Route *route, const BF *weight,
-                              float *latent, int n, bool fused) {
+    void decode_latent(const float *bank, const Route *route, const BF *weight, float *latent,
+                       int n, bool fused) {
         if (fused)
-            latent_norm::wide<false><<<n, 768>>>(bank, route, weight, latent, nullptr);
+            latent_norm::wide<false><<<n, 768, 0, side.at>>>(bank, route, weight, latent, nullptr);
         else {
             combine<<<dim3(3, n), 256>>>(bank, route, latent);
             norm<768><<<n, 256>>>(latent, nullptr, weight, latent);
@@ -923,6 +925,7 @@ struct Engine {
                 return CUBLAS_STATUS_INVALID_VALUE;
         }
         Gemm gemm{handle, prompt, n};
+        BranchJoin branch_join{side};
         const bool fast = block && (mode == Fp4 || mode == Fp4q8);
         if (n > PAIR_ROWS && !fast)
             return CUBLAS_STATUS_INVALID_VALUE;
@@ -1013,6 +1016,16 @@ struct Engine {
                                                    weight(shortcut[9]), r->shortcut);
                 else
                     normalize(r->x);
+                if (paired && gb10_kernels && native_expert && side.stream) {
+                    if (side.run(sampling_error, [&] {
+                        decode_route<Batch>(shortcut, r, s->errors.target, true);
+                        expert_pair(shortcut, r->route, r->latent, r->intermediate, r->bank, Batch,
+                                    false);
+                        decode_latent(r->bank, r->route, weight(shortcut[13]), r->latent, n, true);
+                        decode_expand<Batch>(shortcut, r, true);
+                    }))
+                        return CUBLAS_STATUS_EXECUTION_FAILED;
+                }
                 input(r->x, D);
                 if (shortcut && !paired)
                     norm<D><<<n, 256>>>(r->streams, weight(shortcut[8]), weight(shortcut[9]),
@@ -1193,6 +1206,9 @@ struct Engine {
                             width = 768;
                             project(14, r->extra, D);
                         }
+                    } else if (side.pending) {
+                        if (side.join(sampling_error))
+                            return CUBLAS_STATUS_EXECUTION_FAILED;
                     } else {
                         decode_route<Batch>(w, r, s->errors.target, gb10_kernels && compressed);
                         // Interleave expert slots by weight footprint. W2
@@ -1377,6 +1393,7 @@ extern "C" const char *nc_open(Engine **handle, size_t bytes, const Layer *layer
     TRY(cudaMalloc(&e->quantized, extra));
     TRY(cudaMalloc(&e->low, fp4));
     TRY(e->gdp.open());
+    TRY(e->side.open());
     if (cublasCreate(&e->handle) != CUBLAS_STATUS_SUCCESS ||
         cublasLtCreate(&e->lt) != CUBLAS_STATUS_SUCCESS ||
         cublasSetStream(e->handle, cudaStreamPerThread) != CUBLAS_STATUS_SUCCESS)
@@ -1444,7 +1461,7 @@ static const char *solo_graphs(Engine *e, int first) {
             cudaGraphDestroy(graph);
             return cudaGetErrorString(e->sampling_error);
         }
-        auto status = cudaGraphInstantiate(&e->graph[q], graph, 0);
+        auto status = instantiate_prioritized(&e->graph[q], graph);
         cudaGraphDestroy(graph);
         TRY(status);
         TRY(cudaGraphUpload(e->graph[q], cudaStreamPerThread));
@@ -1685,7 +1702,7 @@ static const char *batch_graph(Engine *e, int batch) {
         cudaGraphDestroy(graph);
         return cudaGetErrorString(e->sampling_error);
     }
-    auto status = cudaGraphInstantiate(&exec, graph, 0);
+    auto status = instantiate_prioritized(&exec, graph);
     cudaGraphDestroy(graph);
     TRY(status);
     return nullptr;
