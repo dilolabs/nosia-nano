@@ -327,6 +327,7 @@ impl Chat {
         else {
             return Ok(());
         };
+        let schema = crate::grammar::schema_text(schema)?;
         let selection = self.selected_tools()?;
         if selection.required {
             return Ok(()); // the turn must be a call
@@ -336,7 +337,6 @@ impl Chat {
         } else {
             "Unless you call a tool, reply only with JSON matching this schema:"
         };
-        let schema = crate::grammar::schema_text(schema)?;
         ids.push(17);
         tok.encode(&format!("{rule}\n{schema}"), ids)?;
         ids.push(18);
@@ -896,8 +896,13 @@ mod tests {
             json!({"type":"json_schema","json_schema":{"schema":{"title":title}}})
         };
         assert!(encode(&req, Some(sized(65_536))).is_ok());
-        let error = encode(&req, Some(sized(65_537))).unwrap_err();
-        assert!(error.to_string().contains("exceeds 64 KiB"));
+        // A forced call hides the schema, but the limit still applies.
+        let named = json!({"type":"function","function":{"name":"run"}});
+        for choice in [json!("auto"), json!("required"), named] {
+            req["tool_choice"] = choice;
+            let error = encode(&req, Some(sized(65_537))).unwrap_err();
+            assert!(error.to_string().contains("exceeds 64 KiB"));
+        }
         Ok(())
     }
 
