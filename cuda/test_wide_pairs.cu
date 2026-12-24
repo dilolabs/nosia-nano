@@ -166,7 +166,7 @@ static void check_expert_launches(Engine *e, int draft_rows, int target_rows, F 
     assert(!cudaGraphGetNodes(graph, nullptr, &count));
     std::vector<cudaGraphNode_t> nodes(count);
     assert(!cudaGraphGetNodes(graph, nodes.data(), &count));
-    int drafts = 0, targets = 0;
+    int drafts = 0, targets = 0, dense = 0, sparse = 0;
     for (auto node : nodes) {
         cudaGraphNodeType type;
         assert(!cudaGraphNodeGetType(node, &type));
@@ -176,6 +176,8 @@ static void check_expert_launches(Engine *e, int draft_rows, int target_rows, F 
         assert(!cudaGraphKernelNodeGetParams(node, &p));
         const bool one = p.func == reinterpret_cast<void *>(&expert_mv<false, true>);
         const bool two = p.func == reinterpret_cast<void *>(&expert_mv<false, true, 2>);
+        dense += p.func == reinterpret_cast<void *>(&expert_mv<true, true>);
+        sparse += p.func == reinterpret_cast<void *>(&::sparse_w2::project<4>);
         auto grid = [&](unsigned x, unsigned y, unsigned z) {
             return p.gridDim.x == x && p.gridDim.y == y && p.gridDim.z == z;
         };
@@ -192,6 +194,9 @@ static void check_expert_launches(Engine *e, int draft_rows, int target_rows, F 
     }
     assert(!cudaGraphDestroy(graph));
     assert(drafts == (draft_rows > 0) && targets == (target_rows ? 28 : 0));
+    // Every W2 launch, in the draft and the target, uses the column copy if there is one.
+    const int all = drafts + targets;
+    assert(dense == (e->w2_columns[1] ? 0 : all) && sparse == all - dense);
 }
 
 // Synthetic graphs for one session. The commit, copy search and rollback are the real ones.
@@ -400,11 +405,15 @@ int main() {
             assert(!e->side.open());
             e->gb10_kernels = e->gb10_fusion = true;
         }
-        check_expert_launches(e, 1, 0, [&] { e->propose(0); });
-        check_expert_launches(e, 0, 1, [&] { e->forward(&s->row, 1, s->step.ids, true, true); });
-        check_expert_launches(e, 0, 2, [&] { e->together<2>(); });
-        check_expert_launches(e, 0, 4, [&] { e->pairs<2>(); });
-        check_expert_launches(e, SLOTS, 2 * SLOTS, [&] { e->pairs<SLOTS>(); });
+        for (bool columns : {false, true}) {
+            std::fill_n(e->w2_columns, 74, columns ? reinterpret_cast<uint8_t *>(e->base) : nullptr);
+            check_expert_launches(e, 1, 0, [&] { e->propose(0); });
+            check_expert_launches(e, 0, 1,
+                                  [&] { e->forward(&s->row, 1, s->step.ids, true, true); });
+            check_expert_launches(e, 0, 2, [&] { e->together<2>(); });
+            check_expert_launches(e, 0, 4, [&] { e->pairs<2>(); });
+            check_expert_launches(e, SLOTS, 2 * SLOTS, [&] { e->pairs<SLOTS>(); });
+        }
     }
     puts("Expert launches: two W1 rows per warp only for target batches, on both paths");
     check_copied_drafts(e);
