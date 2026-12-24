@@ -471,6 +471,14 @@ impl JsonParser {
             .with_pattern_options(PatternOptions::regex().size_limit(MAX_PATTERN_BYTES))
             .build(&schema)
             .context("invalid JSON schema")?;
+        // By default llguidance allows endless whitespace between tokens, and greedy
+        // decoding can loop on it until max_tokens. Allow a blank line and an indent.
+        if let Some(schema) = schema.as_object_mut() {
+            schema.insert(
+                "x-guidance".into(),
+                serde_json::json!({"whitespace_pattern": JSON_WHITESPACE}),
+            );
+        }
         let mut grammar = TopLevelGrammar::from_json_schema(schema);
         grammar.max_tokens = Some(65_536);
         let mut parser = tok.parsers()?.create_parser(grammar)?;
@@ -514,6 +522,8 @@ impl JsonParser {
         })
     }
 }
+
+const JSON_WHITESPACE: &str = r"[ \t]{1,8}|[ \t]{0,8}(\r?\n){1,2}[ \t]{0,64}";
 
 #[derive(Clone)]
 struct Json {
@@ -1468,6 +1478,149 @@ mod tests {
         ] {
             assert!(Grammar::compile(&TOK, Some(&f), None).is_err());
         }
+    }
+
+    #[test]
+    #[ignore = "set TEKKEN_JSON"]
+    fn whitespace_inside_json_strings_is_not_limited() -> Result<()> {
+        let spaces = " ".repeat(200);
+        let f = format(json!({"type":"object","properties":{"a":{"type":"string"},
+            "k          k":{"const":spaces}},"required":["a"],"additionalProperties":false}));
+        let start = Grammar::compile(&TOK, Some(&f), None)?.unwrap();
+        for value in [
+            spaces.clone(),
+            format!("x{spaces}y"),
+            "\n\n\n\t\t".repeat(50),
+            "def f():\n            return 1\n\n\n\n".into(),
+        ] {
+            let mut g = start.clone();
+            let text = json!({"a":value, "k          k":spaces}).to_string();
+            feed(&mut g, &text)?;
+            assert!(allowed(&g.mask()?, EOS), "{text:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "set TEKKEN_JSON"]
+    fn json_whitespace_cannot_run_away() -> Result<()> {
+        let f = format(json!({"type":"object","properties":{"a":{"type":"array",
+            "items":{"type":"integer"}}},"required":["a"],"additionalProperties":false}));
+        let start = Grammar::compile(&TOK, Some(&f), None)?.unwrap();
+        for text in [
+            r#"{"a":[1,2]}"#,
+            r#"{"a": [1, 2]}"#,
+            "{\n  \"a\": [\n    1,\n    2\n  ]\n}",
+            "{\r\n\t\"a\": [\r\n\t\t1\r\n\t]\r\n}",
+            "{ \n\n  \"a\": [1, \r\n\r\n 2]\n}",
+        ] {
+            let mut g = start.clone();
+            feed(&mut g, text)?;
+            assert!(allowed(&g.mask()?, EOS), "{text:?}");
+        }
+        // Always prefer whitespace, as a looping model does. It must run out in every gap.
+        let blanks: Vec<u32> = ["\r\n", "\n", "\r", " ", "  ", "\t", "\r\n  ", "\n  "]
+            .iter()
+            .flat_map(|s| ids(s))
+            .collect();
+        for prefix in [
+            "{",
+            "{\"a\"",
+            "{\"a\":",
+            "{\"a\":[",
+            "{\"a\":[1",
+            "{\"a\":[1,",
+            "{\"a\":[1]",
+        ] {
+            let mut g = start.clone();
+            feed(&mut g, prefix)?;
+            let mut run = 0;
+            loop {
+                let mask = g.mask()?;
+                let Some(&id) = blanks.iter().find(|&&id| allowed(&mask, id)) else {
+                    break;
+                };
+                g.advance(id)?;
+                run += 1;
+                assert!(run <= 80, "endless whitespace after {prefix:?}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "set TEKKEN_JSON"]
+    fn json_whitespace_stops_at_each_limit() -> Result<()> {
+        let f = format(
+            json!({"type":"object","properties":{"a":{"type":"integer"}},
+            "required":["a"],"additionalProperties":false}),
+        );
+        let start = Grammar::compile(&TOK, Some(&f), None)?.unwrap();
+        let token = |text: &str| {
+            let ids = ids(text);
+            assert_eq!(ids.len(), 1, "{text:?}");
+            ids[0]
+        };
+        let repeat = |g: &mut Grammar, id: u32, n: usize| -> Result<()> {
+            for i in 0..n {
+                assert!(allowed(&g.mask()?, id), "{i} of {n}");
+                g.advance(id)?;
+            }
+            Ok(())
+        };
+        let blocked = |g: &mut Grammar, texts: &[&str]| -> Result<()> {
+            let mask = g.mask()?;
+            for text in texts {
+                assert!(!allowed(&mask, token(text)), "{text:?}");
+            }
+            Ok(())
+        };
+        let finish = |mut g: Grammar| -> Result<()> {
+            feed(&mut g, r#""a":1}"#)?;
+            g.advance(EOS)
+        };
+        let (space, tab, newline) = (token(" "), token("\t"), token("\n"));
+        for blank in [space, tab] {
+            // Without a line break: 8, also when one token would cross the limit.
+            let mut g = start.clone();
+            feed(&mut g, "{")?;
+            repeat(&mut g, blank, 7)?;
+            blocked(&mut g, &["  ", "    "])?;
+            repeat(&mut g, blank, 1)?;
+            blocked(&mut g, &[" ", "\t", "  "])?;
+            finish(g.clone())?;
+
+            // Then two line breaks and 64 characters of indent.
+            repeat(&mut g, newline, 1)?;
+            finish(g.clone())?;
+            repeat(&mut g, newline, 1)?;
+            blocked(&mut g, &["\n", "\r"])?;
+            repeat(&mut g, blank, 63)?;
+            blocked(&mut g, &["  ", "    "])?;
+            repeat(&mut g, blank, 1)?;
+            blocked(&mut g, &[" ", "\t", "  ", "\n"])?;
+            finish(g)?;
+        }
+
+        let mut g = start.clone();
+        feed(&mut g, "{\r\n\r\n")?;
+        blocked(&mut g, &["\r", "\n"])?;
+        finish(g)?;
+
+        // The other constrained modes: any JSON object, and tool arguments.
+        let object = Grammar::compile(&TOK, Some(&json!({"type":"json_object"})), None)?.unwrap();
+        let tools = chat(json!("required"), true);
+        let mut call = Grammar::compile(&TOK, None, Some(&tools))?.unwrap();
+        call.advance(TOOL_CALL)?;
+        feed(&mut call, "read")?;
+        call.advance(ARGS)?;
+        for mut g in [object, call] {
+            feed(&mut g, "{")?;
+            repeat(&mut g, space, 8)?;
+            blocked(&mut g, &[" ", "\t", "  "])?;
+            feed(&mut g, r#""path":"a"}"#)?;
+        }
+        Ok(())
     }
 
     #[test]
