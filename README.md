@@ -1176,6 +1176,8 @@ Use the seven standard SparkModelBench lanes for leaderboard comparisons.
 corresponding joined configurations. The [attention graph trials](tests/decode_heads.md)
 measure the scorer and mixer together. The new path uses the original
 FP32 accumulation order, 256-thread softmax reduction and BF16 rounding.
+`sparse-w2` enables `NANO_NATIVE_EXPERT=1` and `NANO_GB10_SPARSE_W2=1`.
+`throughput-attention-w2` adds the latter to `throughput-attention`.
 Both decode paths read live positions on the GPU. The server chooses a
 graph using the longest active prefix including provisional MTP rows.
 Through 2048 tokens it uses dense attention. From 2049 through 16384 it

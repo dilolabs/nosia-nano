@@ -232,6 +232,14 @@ VARIANTS["throughput-split-sparse"] = {
     **VARIANTS["split-mtp"],
 }
 VARIANTS["tail"] = {"nosia_prefix_tail_enabled": 1}
+VARIANTS["sparse-w2"] = {
+    **VARIANTS["native-expert"],
+    "nosia_gb10_sparse_w2_enabled": 1,
+}
+VARIANTS["throughput-attention-w2"] = {
+    **VARIANTS["throughput-attention"],
+    **VARIANTS["sparse-w2"],
+}
 
 
 def verify_switches(version, switches, variant):
