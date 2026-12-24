@@ -673,8 +673,9 @@ struct Engine {
     // Keep the original launch grids for each so the reference is unchanged.
     void expert_pair(const uint64_t *w, const Route *routes, float *latent, float *intermediate,
                      float *bank, int batch, bool draft) {
-        dim3 up = draft ? dim3(512, 10) : dim3(32, 10 * batch, 16);
-        dim3 down = draft ? dim3(96, 10) : dim3(4, 10 * batch, 24);
+        const bool single = draft && batch == 1;
+        dim3 up = single ? dim3(512, 10) : dim3(32, 10 * batch, 16);
+        dim3 down = single ? dim3(96, 10) : dim3(4, 10 * batch, 24);
         if (native_expert) {
             // Two rows per warp measured faster only for W1 on batches that share experts;
             // W2, the draft and single token rows keep one.
@@ -746,7 +747,7 @@ struct Engine {
         compressed_mv<Batch, true>(packed[73][4], r->x, r->ff, 4096, D);
         compressed_mv<Batch, true, true>(packed[73][5], r->ff, r->update, D, 4096);
         decode_route<Batch>(w, r, s->errors.draft, gb10_kernels);
-        expert_pair(w, r->route, r->latent, r->intermediate, r->bank, Batch, Batch == 1);
+        expert_pair(w, r->route, r->latent, r->intermediate, r->bank, Batch, true);
         decode_latent(r->bank, r->route, weight(w[13]), r->latent, Batch, gb10_fusion);
         decode_expand<Batch>(w, r, gb10_kernels);
         add_residual<<<Batch * D / 256, 256>>>(r->streams, r->update, r->extra);

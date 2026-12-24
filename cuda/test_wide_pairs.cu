@@ -153,6 +153,44 @@ __global__ void target(Workspace *s) {
     s->hidden[(row + 1) * D] = ws->last[0] + 2;
 }
 
+// The W1 launches of the real captures: only the verifier may take two rows per warp.
+// Nothing runs, so the missing weights do not matter.
+template <class F> static void check_expert_launches(Engine *e, int batch, F &&body) {
+    cudaGraph_t graph;
+    e->sampling_error = cudaSuccess;
+    assert(!cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeThreadLocal));
+    body();
+    assert(!cudaStreamEndCapture(cudaStreamPerThread, &graph) && !e->sampling_error);
+    size_t count = 0;
+    assert(!cudaGraphGetNodes(graph, nullptr, &count));
+    std::vector<cudaGraphNode_t> nodes(count);
+    assert(!cudaGraphGetNodes(graph, nodes.data(), &count));
+    int drafts = 0, verifiers = 0;
+    for (auto node : nodes) {
+        cudaGraphNodeType type;
+        assert(!cudaGraphNodeGetType(node, &type));
+        if (type != cudaGraphNodeTypeKernel)
+            continue;
+        cudaKernelNodeParams p{};
+        assert(!cudaGraphKernelNodeGetParams(node, &p));
+        const bool one = p.func == reinterpret_cast<void *>(&expert_mv<false, true>);
+        const bool two = p.func == reinterpret_cast<void *>(&expert_mv<false, true, 2>);
+        auto grid = [&](unsigned x, unsigned y, unsigned z) {
+            return p.gridDim.x == x && p.gridDim.y == y && p.gridDim.z == z;
+        };
+        if (two) {
+            assert(grid(16, 20 * batch, 16));
+            verifiers++;
+        } else if (one) {
+            assert(batch == 1 ? grid(512, 10, 1) : grid(32, 10 * batch, 16));
+            drafts++;
+        }
+    }
+    assert(!cudaGraphDestroy(graph));
+    printf("W1 launches, %d draft rows: %d one-row, %d two-row\n", batch, drafts, verifiers);
+    assert(drafts == 1 && verifiers == (batch > 1 ? 28 : 0));
+}
+
 // Synthetic graphs for one session. The commit, copy search and rollback are the real ones.
 __global__ void one_draft(Workspace *s, int i, uint32_t id, float probability) {
     if (!i)
@@ -346,6 +384,12 @@ int main() {
                 assert(read_value(r->mixed + i * 4096) == 1.f);
         }
     }
+    e->bind(e->sessions[0], WINDOW);
+    e->native_expert = true;
+    for (int i = 0; i < 72; ++i) // 28 expert layers, each after its mixer
+        e->layer[i].kind = i >= 56 ? '-' : i % 2 ? 'E' : 'M';
+    check_expert_launches(e, 1, [&] { e->propose(0); });
+    check_expert_launches(e, SLOTS, [&] { e->pairs<SLOTS>(); });
     check_copied_drafts(e);
     nc_close(e);
     puts("Wide pairs: 16 outputs, draft history, attention, EOS, rejection and rollback OK");
