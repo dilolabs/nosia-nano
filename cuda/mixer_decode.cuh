@@ -1,8 +1,9 @@
 #pragma once
 #include "low.cuh"
 #include <cassert>
+#include <memory>
+#include <new>
 #include <utility>
-#include <vector>
 
 namespace mixer_decode {
 constexpr int mode(int rows) { return rows == 1 || rows == 7 ? 3 : 4; }
@@ -172,9 +173,12 @@ inline cudaError_t instantiate_prioritized(cudaGraphExec_t *exec, cudaGraph_t gr
     cudaError_t rc = cudaDeviceGetStreamPriorityRange(&least, &greatest);
     if (!rc)
         rc = cudaGraphGetNodes(graph, nullptr, &count);
-    std::vector<cudaGraphNode_t> nodes(count);
-    if (!rc)
-        rc = cudaGraphGetNodes(graph, nodes.data(), &count);
+    // The callers return through extern "C" into Rust, so an exception must not escape.
+    std::unique_ptr<cudaGraphNode_t[]> nodes;
+    if (!rc) {
+        nodes.reset(new (std::nothrow) cudaGraphNode_t[count]);
+        rc = nodes ? cudaGraphGetNodes(graph, nodes.get(), &count) : cudaErrorMemoryAllocation;
+    }
     for (size_t i = 0; !rc && i < count; ++i) {
         cudaGraphNodeType type;
         rc = cudaGraphNodeGetType(nodes[i], &type);
