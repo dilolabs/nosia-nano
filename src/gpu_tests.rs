@@ -1124,3 +1124,80 @@ fn gpu_rates() -> Result<()> {
     }
     Ok(())
 }
+
+// NANO_PRECISE_PREFILL must give the same rows for every pass size, with or
+// without the GB10 switches, and from a checkpoint.
+#[test]
+#[ignore = "exclusive GB10 only: set NANO_TEST_DIR"]
+fn gpu_precise_prefill() -> Result<()> {
+    let root = PathBuf::from(std::env::var_os("NANO_TEST_DIR").expect("NANO_TEST_DIR"));
+    let tok = Tekken::load(&root.join("tekken.json"))?;
+    let mut ids = vec![1];
+    tok.encode(include_str!("scheduler.rs"), &mut ids)?;
+    ids.truncate(16384);
+    assert_eq!(ids.len(), 16384);
+    let settings = |all: bool| crate::Tuning {
+        precise_prefill: true,
+        fused_prefill: all,
+        native_expert: all,
+        gb10_kernels: all,
+        shared_int4: all,
+        gb10_pipeline: all,
+        gb10_fusion: all,
+        gb10_projections: all,
+        gb10_decode_attention: all,
+        ..Default::default()
+    };
+    crate::TUNING
+        .set(settings(true))
+        .expect("run this test on its own");
+    let mut engine = Engine::load_reserved(&Plan::load(&root)?, 2)?;
+    let run = |engine: &mut Engine, ids: &[u32], from: usize, step: usize| {
+        let (mut at, mut token) = (from, None);
+        while at < ids.len() {
+            let end = if step == 0 || from > 0 {
+                crate::scheduler::prefill_end(at, ids.len())
+            } else {
+                (at + step).min(ids.len())
+            };
+            let mode = if from > 0 && at == from {
+                PrefillMode::Resume
+            } else if step == 4096 {
+                PrefillMode::ColdPair
+            } else {
+                PrefillMode::Standard
+            };
+            let options = Decoding::default();
+            token = engine.prefill_input(1, (ids, None), options, at..end, mode, &mut [])?;
+            at = end;
+        }
+        let logits = engine.slot_logits(1)?;
+        let mut out = vec![token.unwrap()];
+        while out.len() < 48 {
+            let step = engine.decode_batch(&[1], &out[out.len() - 1..], &[48 - out.len()])?;
+            out.extend(step.into_iter().flatten());
+        }
+        Ok::<_, anyhow::Error>((logits, out))
+    };
+    let expected = run(&mut engine, &ids, 0, 8192)?;
+    for step in [4096, 0] {
+        assert!(run(&mut engine, &ids, 0, step)? == expected, "step {step}");
+    }
+    // Share the first two windows, then resume with a different suffix.
+    let mut other = ids[..4096].to_vec();
+    other.extend(ids[9000..12001].iter().rev());
+    let cold = run(&mut engine, &other, 0, 0)?;
+    run(&mut engine, &ids[..6000], 0, 0)?;
+    assert!(run(&mut engine, &other, 4096, 0)? == cold, "resumed");
+
+    engine.set_trials(settings(false))?;
+    assert!(
+        run(&mut engine, &ids, 0, 0)? == expected,
+        "without GB10 switches"
+    );
+    engine.set_trials(settings(true))?;
+    // The switch must change the prompt path.
+    engine.set_precise(0)?;
+    assert!(run(&mut engine, &ids, 0, 8192)?.0 != expected.0);
+    Ok(())
+}

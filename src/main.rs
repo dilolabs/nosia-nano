@@ -48,6 +48,38 @@ enum PrefixPolicy {
     Tail,
 }
 
+// Dense projections that decode keeps at eight bits instead of INT4.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Q8Decode {
+    #[default]
+    Off,
+    // The groups that lose the most: feed-forward layers, gates and outputs.
+    Main,
+    // The mixer Q/K/V too.
+    All,
+}
+
+impl Q8Decode {
+    fn parse(value: Option<&str>) -> Result<Self> {
+        match value {
+            None | Some("0") => Ok(Self::Off),
+            Some("1") => Ok(Self::Main),
+            Some("all") => Ok(Self::All),
+            _ => bail!("expected 0, 1 or all for NANO_Q8_DECODE"),
+        }
+    }
+
+    // INT4 groups, see Engine::variant in cuda/engine.cu. The vocabulary shortlist
+    // stays at INT4: its leading candidates are always rescored in BF16.
+    fn variant(self) -> i32 {
+        match self {
+            Self::Off => 15,
+            Self::Main => 1 | 4,
+            Self::All => 1,
+        }
+    }
+}
+
 // Read the performance switches once, before allocating a model or starting workers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Tuning {
@@ -58,6 +90,8 @@ struct Tuning {
     sparse_draft: bool,
     partial: bool,
     fast_top_k: bool,
+    q8_decode: Q8Decode,
+    precise_prefill: bool,
     fused_prefill: bool,
     native_expert: bool,
     gb10_kernels: bool,
@@ -79,6 +113,12 @@ fn tuning() -> Tuning {
 }
 
 impl Tuning {
+    // Engine::precise: every group of prompt layers except the mixer's Q/K/V,
+    // which cost the most time and lose the least.
+    fn precise_mask(&self) -> i32 {
+        if self.precise_prefill { 59 } else { 0 }
+    }
+
     fn parse(read: impl Fn(&str) -> Option<String>) -> Result<Self> {
         let flag = |name| match read(name).as_deref() {
             None | Some("0") => Ok(false),
@@ -96,6 +136,11 @@ impl Tuning {
         ensure!(
             !(wide_mtp && split_mtp),
             "NANO_WIDE_MTP and NANO_SPLIT_MTP are mutually exclusive"
+        );
+        let precise_prefill = flag("NANO_PRECISE_PREFILL")?;
+        ensure!(
+            !(precise_prefill && group_prefill),
+            "NANO_PRECISE_PREFILL and NANO_GROUP_PREFILL are mutually exclusive"
         );
         let sparse_draft = flag("NANO_SPARSE_DRAFT")?;
         ensure!(
@@ -115,6 +160,8 @@ impl Tuning {
             sparse_draft,
             partial: flag("NANO_PARTIAL_TOP_K")?,
             fast_top_k: flag("NANO_FAST_TOP_K")?,
+            q8_decode: Q8Decode::parse(read("NANO_Q8_DECODE").as_deref())?,
+            precise_prefill,
             fused_prefill: flag("NANO_FUSED_PREFILL")?,
             native_expert: flag("NANO_NATIVE_EXPERT")?,
             gb10_kernels: flag("NANO_GB10_KERNELS")?,
@@ -715,6 +762,41 @@ mod tests {
         );
         for bad in ["", "2", "false", "-1", " 1"] {
             assert!(parse(bad).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn precision_switches_are_explicit_and_independent() -> Result<()> {
+        let parse = |key: &str, v: &str| Tuning::parse(|k| (k == key).then(|| v.to_owned()));
+        let off = Tuning::default();
+        for key in ["NANO_PRECISE_PREFILL", "NANO_Q8_DECODE"] {
+            assert_eq!(parse(key, "0")?, off);
+            for bad in ["", "2", "true", "-1", " 1", "ALL"] {
+                assert!(parse(key, bad).is_err(), "accepted {key}={bad:?}");
+            }
+        }
+        let precise = parse("NANO_PRECISE_PREFILL", "1")?;
+        assert_eq!(
+            precise,
+            Tuning {
+                precise_prefill: true,
+                ..off
+            }
+        );
+        assert_eq!((off.precise_mask(), precise.precise_mask()), (0, 59));
+        assert!(parse("NANO_PRECISE_PREFILL", "all").is_err());
+        assert!(
+            Tuning::parse(|k| {
+                matches!(k, "NANO_PRECISE_PREFILL" | "NANO_GROUP_PREFILL").then(|| "1".into())
+            })
+            .is_err()
+        );
+        assert_eq!(off.q8_decode.variant(), 15);
+        for (value, q8_decode, variant) in [("1", Q8Decode::Main, 5), ("all", Q8Decode::All, 1)] {
+            let q8 = parse("NANO_Q8_DECODE", value)?;
+            assert_eq!(q8, Tuning { q8_decode, ..off });
+            assert_eq!(q8.q8_decode.variant(), variant);
         }
         Ok(())
     }
