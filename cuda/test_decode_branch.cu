@@ -297,6 +297,25 @@ void priorities(BranchStream &side) {
     auto expected = t.launch(plain);
     for (int round = 0; round < 3; ++round)
         assert(t.launch(prioritized) == expected);
+
+    // An executable that enforces priorities refuses a changed one; without
+    // cudaGraphInstantiateFlagUseNodePriority it is ignored.
+    for (auto node : nodes) {
+        cudaGraphNodeType type;
+        assert(!cudaGraphNodeGetType(node, &type));
+        if (type != cudaGraphNodeTypeKernel)
+            continue;
+        cudaKernelNodeAttrValue value{};
+        assert(!cudaGraphKernelNodeGetAttribute(node, cudaKernelNodeAttributePriority, &value));
+        value.priority = value.priority == least ? greatest : least;
+        assert(!cudaGraphKernelNodeSetAttribute(node, cudaKernelNodeAttributePriority, &value));
+        break;
+    }
+    cudaGraphExecUpdateResultInfo info{};
+    assert(!cudaGraphExecUpdate(plain, graph, &info));
+    assert(cudaGraphExecUpdate(prioritized, graph, &info) == cudaErrorGraphExecUpdateFailure);
+    assert(info.result == cudaGraphExecUpdateErrorAttributesChanged);
+    cudaGetLastError(); // the refusal above
     assert(!cudaGraphExecDestroy(plain));
     assert(!cudaGraphExecDestroy(prioritized));
     assert(!cudaGraphDestroy(graph));
