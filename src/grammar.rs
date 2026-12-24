@@ -1495,7 +1495,15 @@ mod tests {
             .iter()
             .flat_map(|s| ids(s))
             .collect();
-        for prefix in ["{", "{\"a\"", "{\"a\":", "{\"a\":[", "{\"a\":[1", "{\"a\":[1,", "{\"a\":[1]"] {
+        for prefix in [
+            "{",
+            "{\"a\"",
+            "{\"a\":",
+            "{\"a\":[",
+            "{\"a\":[1",
+            "{\"a\":[1,",
+            "{\"a\":[1]",
+        ] {
             let mut g = start.clone();
             feed(&mut g, prefix)?;
             let mut run = 0;
@@ -1508,6 +1516,62 @@ mod tests {
                 run += 1;
                 assert!(run <= 80, "endless whitespace after {prefix:?}");
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "set TEKKEN_JSON"]
+    fn json_whitespace_stops_at_each_limit() -> Result<()> {
+        let f = format(
+            json!({"type":"object","properties":{"a":{"type":"integer"}},
+            "required":["a"],"additionalProperties":false}),
+        );
+        let start = Grammar::compile(&TOK, Some(&f), None)?.unwrap();
+        let token = |text: &str| {
+            let ids = ids(text);
+            assert_eq!(ids.len(), 1, "{text:?}");
+            ids[0]
+        };
+        let repeat = |g: &mut Grammar, id: u32, n: usize| -> Result<()> {
+            for i in 0..n {
+                assert!(allowed(&g.mask()?, id), "{i} of {n}");
+                g.advance(id)?;
+            }
+            Ok(())
+        };
+        let blocked = |g: &mut Grammar, texts: &[&str]| -> Result<()> {
+            let mask = g.mask()?;
+            for text in texts {
+                assert!(!allowed(&mask, token(text)), "{text:?}");
+            }
+            Ok(())
+        };
+        let finish = |mut g: Grammar| -> Result<()> {
+            feed(&mut g, r#""a":1}"#)?;
+            g.advance(EOS)
+        };
+        let (space, tab, newline) = (token(" "), token("\t"), token("\n"));
+        for blank in [space, tab] {
+            // Without a line break: 8, also when one token would cross the limit.
+            let mut g = start.clone();
+            feed(&mut g, "{")?;
+            repeat(&mut g, blank, 7)?;
+            blocked(&mut g, &["  ", "    "])?;
+            repeat(&mut g, blank, 1)?;
+            blocked(&mut g, &[" ", "\t", "  "])?;
+            finish(g.clone())?;
+
+            // Then two line breaks and 64 characters of indent.
+            repeat(&mut g, newline, 1)?;
+            finish(g.clone())?;
+            repeat(&mut g, newline, 1)?;
+            blocked(&mut g, &["\n", "\r"])?;
+            repeat(&mut g, blank, 63)?;
+            blocked(&mut g, &["  ", "    "])?;
+            repeat(&mut g, blank, 1)?;
+            blocked(&mut g, &[" ", "\t", "  ", "\n"])?;
+            finish(g)?;
         }
         Ok(())
     }
