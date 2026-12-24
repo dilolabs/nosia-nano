@@ -8,6 +8,7 @@ from pathlib import Path
 from statistics import median
 
 LENGTHS = (32768, 500000)
+MAX_DRAFTS = 7  # engine::VERIFY - 1, reached only by copied drafts
 
 
 def require(ok, reason):
@@ -113,7 +114,7 @@ def trace_counts(trace):
             "invalid MTP step",
         )
         draft, good = pair
-        require(0 <= good <= draft <= min(5, remaining - 1), "impossible MTP step")
+        require(0 <= good <= draft <= min(MAX_DRAFTS, remaining - 1), "impossible MTP step")
         proposed += draft
         accepted += good
         remaining -= 1 + good
