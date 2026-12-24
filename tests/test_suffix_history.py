@@ -2,7 +2,7 @@ import hashlib
 import json
 import unittest
 
-from suffix_history import summarize
+from suffix_history import summarize, trace_counts
 
 
 def example():
@@ -62,6 +62,19 @@ class Compare(unittest.TestCase):
         ):
             with self.assertRaises(ValueError, msg=a):
                 summarize(log.replace(a, b, 1), refs)
+
+    def test_copied_drafts(self):
+        # 63 intervals: each step yields its accepted drafts and one more token.
+        self.assertEqual(trace_counts([[7, 7]] * 7 + [[6, 6]]), (55, 55))
+        self.assertEqual(trace_counts([[6, 6]] * 9), (54, 54))
+        self.assertEqual(trace_counts([[7, 0]] * 7 + [[7, 7]] * 7), (98, 49))
+        for bad in (
+            [[8, 8]] * 7,
+            [[8, 0]] + [[1, 1]] * 31,
+            [[7, 7]] * 7 + [[7, 6]],
+        ):
+            with self.assertRaisesRegex(ValueError, "impossible MTP step"):
+                trace_counts(bad)
 
 
 if __name__ == "__main__":

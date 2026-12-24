@@ -15,7 +15,9 @@ static_assert(sizeof(Workspace::Step::lanes) == 16 * sizeof(Lane));
 static_assert(sizeof(Workspace::Errors::target) == 16 * sizeof(int));
 static_assert(sizeof(Workspace::Errors::draft) == 8 * sizeof(int));
 static_assert(WIDE_PAIRS > DEFERRED + SLOTS / 2);
-constexpr size_t original_workspace = 203725824; // 270K profile before widening
+// 270K profile before widening, plus the rollback banks of copied draft rows 7 and 8.
+constexpr size_t original_workspace =
+    203725824 + (VERIFY - MTP_ROWS) * (GDP_BANK + TAP_BANK) * sizeof(float);
 static_assert(sizeof(Workspace) * SLOTS < original_workspace * SLOTS + (115ULL << 20));
 constexpr Lane edge{nullptr, nullptr, nullptr, nullptr, nullptr, WINDOW, WINDOW - 2, 0};
 static_assert(edge.decode_length(8) == WINDOW - 2 && edge.decode_length(7) == WINDOW - 1);
@@ -151,6 +153,88 @@ __global__ void target(Workspace *s) {
     s->hidden[(row + 1) * D] = ws->last[0] + 2;
 }
 
+// Synthetic graphs for one session. The commit, copy search and rollback are the real ones.
+__global__ void one_draft(Workspace *s, int i, uint32_t id, float probability) {
+    if (!i)
+        s->list.remember(s->step.ids[0], s->step.position);
+    s->step.ids[i + 1] = id;
+    s->list.probability = probability;
+}
+__global__ void solo_target(Workspace *s, int rows, int wrong) {
+    for (int i = 0; i < rows; ++i) {
+        s->result.token[i] = i == wrong || i + 1 == rows ? 9000 + i : int(s->step.ids[i + 1]);
+        s->hidden[i * D] = 50 + i;
+    }
+}
+__global__ void solo_state(Workspace *s, int pos, int period) {
+    for (int i = 0; i < pos; ++i)
+        s->list.prefix[i] = 100 + i % period;
+    for (int i = 0; i < VERIFY; ++i)
+        s->recurrent_state[i * GDP_BANK] = s->history[i * TAP_BANK] = i;
+}
+
+static void check_copied_drafts(Engine *e) {
+    constexpr int pos = 200, period = 40;
+    e->bind(e->sessions[0], WINDOW);
+    e->mode = Mtp;
+    auto *s = e->s;
+    auto text = [](int i) { return 100u + i % period; };
+    auto capture = [&](int q, auto body) {
+        cudaGraph_t graph;
+        if (e->graph[q])
+            assert(!cudaGraphExecDestroy(e->graph[q]));
+        assert(!cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeThreadLocal));
+        body();
+        assert(!cudaStreamEndCapture(cudaStreamPerThread, &graph));
+        assert(!cudaGraphInstantiate(&e->graph[q], graph, 0));
+        assert(!cudaGraphDestroy(graph));
+    };
+    auto run = [&](float probability, bool agree, int rows, int wrong, int batch = VERIFY) {
+        // Every draft graph that exists. A predicted run must not need another one.
+        for (int i = 0; DRAFT_GRAPH + i < GRAPHS; ++i)
+            capture(DRAFT_GRAPH + i, [&] {
+                one_draft<<<1, 1>>>(s, i, agree ? text(pos + 1 + i) : 7000 + i, probability);
+            });
+        capture(rows, [&] {
+            solo_target<<<1, 1>>>(s, rows, wrong);
+            if (rows > 1)
+                finish_verify<<<D / 256, 256>>>(s, rows);
+        });
+        solo_state<<<1, 1>>>(s, pos, period);
+        e->position = pos;
+        uint32_t out[VERIFY]{};
+        int count = 0, proposed = -1;
+        assert(!nc_verify(e, text(pos), batch, out, &count, &proposed));
+        const int n = wrong < 0 ? rows : wrong + 1;
+        assert(proposed == rows - 1 && count == n && e->position == pos + n);
+        for (int i = 0; i < n; ++i)
+            assert(out[i] == (i == wrong || i + 1 == rows ? 9000u + i
+                              : agree                     ? text(pos + 1 + i)
+                                                          : 7000u + i));
+        // Bank n holds the state after n rows; a full batch is already in bank zero.
+        const float bank = n < rows ? n : 0;
+        assert(read_value(s->recurrent_state) == bank && read_value(s->history) == bank);
+        if (rows > 1)
+            assert(read_value(s->last) == 50 + n - 1);
+        for (int i = 0; i < n; ++i)
+            assert(read_value(s->list.prefix + pos + i) == (i ? out[i - 1] : text(pos)));
+    };
+    // Seven copied proposals: all accepted, or rejected at each row.
+    for (int wrong = -1; wrong < VERIFY - 1; ++wrong)
+        run(.99f, true, VERIFY, wrong);
+    run(.01f, true, VERIFY, 5);  // an uncertain draft that agrees is still copied
+    // Never past the caller's limit. Two rows leave nothing to copy and must ignore the last count.
+    for (int batch = 2; batch < VERIFY; ++batch) {
+        run(.99f, true, batch, -1, batch);
+        run(.99f, true, VERIFY, -1);
+    }
+    run(0.f, true, 1, -1); // an invalid one is not
+    run(NAN, true, 1, -1);
+    run(.99f, false, MTP_ROWS, -1);
+    run(.99f, false, MTP_ROWS, 3);
+    puts("Copied drafts: seven proposals, late rejection, rollback and invalid drafts OK");
+}
+
 int main() {
     auto *e = new Engine;
     size_t slots[SLOTS], remaining[SLOTS];
@@ -262,6 +346,7 @@ int main() {
                 assert(read_value(r->mixed + i * 4096) == 1.f);
         }
     }
+    check_copied_drafts(e);
     nc_close(e);
     puts("Wide pairs: 16 outputs, draft history, attention, EOS, rejection and rollback OK");
 }
