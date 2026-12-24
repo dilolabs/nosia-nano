@@ -11,8 +11,9 @@ for test in test_pages test_cache test_pairs test_select test_filter test_advanc
     args=()
     if [[ $test == test_select ]]; then args=(--test); fi
     for tool in memcheck initcheck; do
-        # The branch test provokes a refused graph update, which memcheck counts as an error.
-        if [[ $test == test_decode_branch && $tool == memcheck ]]; then continue; fi
-        compute-sanitizer --tool "$tool" --error-exitcode 42 "target/${test}_paged" "${args[@]}"
+        flags=()
+        # The branch test checks that CUDA refuses a graph update. Do not count that refusal.
+        if [[ $test == test_decode_branch && $tool == memcheck ]]; then flags=(--report-api-errors no); fi
+        compute-sanitizer --tool "$tool" "${flags[@]}" --error-exitcode 42 "target/${test}_paged" "${args[@]}"
     done
 done
