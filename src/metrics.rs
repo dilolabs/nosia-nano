@@ -237,6 +237,17 @@ impl Metrics {
         );
         metric!(
             gauge,
+            "nosia_precise_prefill_enabled",
+            u8::from(settings.precise_prefill)
+        );
+        // Bits: head shortlist, FFN, mixer Q/K/V, remaining projections.
+        metric!(
+            gauge,
+            "nosia_decode_int4_groups",
+            settings.q8_decode.variant()
+        );
+        metric!(
+            gauge,
             "nosia_native_expert_enabled",
             u8::from(settings.native_expert)
         );
@@ -527,6 +538,12 @@ mod tests {
             1
         );
         assert_eq!(text.matches("\nnosia_fast_min_p_enabled 0\n").count(), 1);
+        for line in [
+            "\nnosia_precise_prefill_enabled 0\n",
+            "\nnosia_decode_int4_groups 15\n",
+        ] {
+            assert_eq!(text.matches(line).count(), 1, "{line}");
+        }
         assert_eq!(
             text.matches("\nnosia_gb10_projections_enabled 0\n").count(),
             1

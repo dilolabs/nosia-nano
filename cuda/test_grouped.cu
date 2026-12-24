@@ -113,6 +113,53 @@ __global__ void unpack_panels(const Groups *groups, const unsigned *src, unsigne
     }
 }
 
+__global__ void latent_rows(BF *x) {
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned value = (i * 19778339u) ^ (i + 93221u);
+    value ^= value >> 13;
+    // Vary the magnitude by group and include all-zero groups.
+    int e = i / 32 % 11;
+    x[i] = BF(e == 10 ? 0.f : ldexpf(int(value % 2001) - 1000, -12 - e % 5));
+}
+
+// The FP8 projection sums its products in a different order from the BF16
+// reference, so a value at a rounding boundary can move by one FP4 step.
+__global__ void compare_precise(const Groups *groups, const BF *ref, const uint8_t *panel,
+                                int *counts) {
+    if (blockIdx.x >= groups->size)
+        return;
+    Group g = groups->tiles[blockIdx.x];
+    int total = 0, moved = 0, wrong = 0;
+    for (int i = threadIdx.x; i < g.count * 128; i += blockDim.x) {
+        int assign = i / 128, block = i % 128, stripe = block / 4, warp = block % 4;
+        auto *x = ref + groups->slots[g.begin + assign] * 4096 + block * 32;
+        auto *base = panel + (blockIdx.x * 32 + stripe) * expert_stripe;
+        float peak = 0;
+        for (int j = 0; j < 32; j++)
+            peak = fmaxf(peak, float(x[j]));
+        unsigned e = base[1024 + 4 * assign + warp];
+        int want = cold_experts::exponent(peak);
+        float scale = ldexpf(1, int(e) - 127);
+        // A peak at a power of two may select either neighbouring scale.
+        if (abs(int(e) - want) > 1)
+            ++wrong;
+        for (int j = 0; j < 32; j += 2) {
+            uint8_t code = base[assign * 64 + 16 * (j / 8) + 4 * warp + j % 8 / 2];
+            float2 got = native_pair(code);
+            auto expected = [&](float v) {
+                return static_cast<float2>(__nv_fp4x2_e2m1(make_float2(v / scale, 0.f))).x;
+            };
+            float a = e ? expected(float(x[j])) : 0.f, b = e ? expected(float(x[j + 1])) : 0.f;
+            total += 2;
+            moved += (a != got.x) + (b != got.y);
+            wrong += (fabsf(a - got.x) > 2) + (fabsf(b - got.y) > 2);
+        }
+    }
+    atomicAdd(counts, total);
+    atomicAdd(counts + 1, moved);
+    atomicAdd(counts + 2, wrong);
+}
+
 struct Test {
     size_t bytes;
     uint8_t *w, *s;
@@ -218,7 +265,7 @@ struct Test {
             assert(params.blockDim.x == 128 && params.gridDim.y == group_limit(n));
             assert(params.blockDim.y == 1 && params.blockDim.z == 1 && !params.sharedMemBytes);
             if (params.gridDim.x == 1 && params.gridDim.z == 32) {
-                assert(params.func == reinterpret_cast<void *>(cold_experts::up));
+                assert(params.func == reinterpret_cast<void *>(cold_experts::up<false>));
                 projections |= 1;
             }
             if (params.gridDim.x == 6 && params.gridDim.z == 1) {
@@ -261,6 +308,29 @@ struct Test {
         assert(!cudaFree(storage));
         if (limit)
             printf("%d: %d panels, last expert 511\n", n, tiles);
+    }
+
+    void compare_fp8(int n) {
+        auto *latent = allocate<BF>(n * 768), *mid = allocate<BF>(size_t(n) * 10 * 4096);
+        auto *packed = allocate<uint8_t>(n * precise_pitch);
+        auto *panel = allocate<uint8_t>(group_limit(n) * expert_panel);
+        auto *counts = allocate<int>(3);
+        assert(!cudaMemset(counts, 0, 3 * sizeof(int)));
+        group_routes<16><<<1, 512>>>(routes, groups, n);
+        latent_rows<<<n * 3, 256>>>(latent);
+        quant_precise<<<(n * 3 + 1) / 2, 128>>>(latent, packed, n);
+        cold_experts::up<true><<<dim3(1, group_limit(n), 32), 128>>>(w, s, packed, groups, panel);
+        prompt_mx<<<n * 6, 128>>>(latent);
+        grouped_mv<false><<<dim3(1, group_limit(n), 64), 128>>>(w, s, latent, groups, mid, 4096,
+                                                                768);
+        compare_precise<<<group_limit(n), 256>>>(groups, mid, panel, counts);
+        int result[3];
+        assert(!cudaGetLastError());
+        assert(!cudaMemcpy(result, counts, sizeof(result), cudaMemcpyDeviceToHost));
+        fprintf(stderr, "FP8 W1 rows=%d values=%d moved=%d wrong=%d\n", n, result[0], result[1], result[2]);
+        assert(result[0] == n * 10 * 4096 && !result[2] && result[1] < result[0] / 1000);
+        for (void *p : {(void *)latent, (void *)mid, (void *)packed, (void *)panel, (void *)counts})
+            assert(!cudaFree(p));
     }
 
     void compare(int n) {
@@ -359,6 +429,9 @@ int main(int argc, char **argv) {
             t.compare_panels(CHUNK, true);
         return 0;
     }
+    if (!bench && !wide)
+        for (int n : {1, 17, 257, WINDOW})
+            t.compare_fp8(n);
     if (sample) {
         t.compare_panels(17);
         t.compare_panels(257);
