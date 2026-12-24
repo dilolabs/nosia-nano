@@ -28,6 +28,7 @@ services:
       - NANO_PARALLEL_MASKS
       - NANO_PARTIAL_TOP_K
       - NANO_FAST_TOP_K
+      - NANO_FAST_MIN_P
       - NANO_FUSED_PREFILL
       - NANO_NATIVE_EXPERT
       - NANO_GB10_KERNELS

@@ -8,14 +8,21 @@ int main() {
     sampling::Options ordinary{};
     sampling::Options small{7, 0.7f, 0, 40, 0.9};
     sampling::Options large{7, 0.7f, 0, 65, 0.9};
+    sampling::Options min_p{7, 0.7f, 0, VOCAB, 1, 0.005f};
+    sampling::Options both{7, 0.7f, 0, 40, 1, 0.005f};
     assert(filter_kind(ordinary, true) == Filter::Off);
+    assert(filter_kind(min_p, true) == Filter::MinP && filter_kind(min_p, false) == Filter::MinP);
+    assert(filter_kind(both, true) == Filter::Partial && filter_kind(both, false) == Filter::Full);
+    assert(std::max(filter_kind(min_p, true), filter_kind(small, true)) == Filter::Partial);
+    min_p.temperature = 0;
+    assert(filter_kind(min_p, true) == Filter::Off);
     assert(filter_kind(small, false) == Filter::Full);
     assert(filter_kind(small, true) == Filter::Partial);
     assert(filter_kind(large, true) == Filter::Full);
     assert(std::max(filter_kind(ordinary, true), filter_kind(small, true)) == Filter::Partial);
     assert(std::max(filter_kind(small, true), filter_kind(large, true)) == Filter::Full);
     std::array<bool, GRAPH_SETS> visited{};
-    for (auto kind : {Filter::Off, Filter::Partial, Filter::Full}) {
+    for (auto kind : {Filter::Off, Filter::MinP, Filter::Partial, Filter::Full}) {
         e->filter = kind;
         for (auto dense : {false, true}) {
             e->dense_only = dense;

@@ -77,6 +77,14 @@ impl Controls {
         Ok(())
     }
 
+    // Let the target sampler apply min-p, so that MTP can still verify its draws.
+    // Requests that need this struct for other reasons keep filtering there.
+    pub fn fast_min_p(&self, decoding: &mut Decoding) {
+        if decoding.temperature > 0.0 {
+            decoding.min_p = self.min_p.unwrap_or_default() as f32;
+        }
+    }
+
     pub fn prepare(
         &self,
         ids: &[u32],
@@ -106,7 +114,7 @@ impl Controls {
         let resample = grammar.is_some()
             || need_counts
             || bias.is_some()
-            || (min_p > 0.0 && decoding.temperature > 0.0);
+            || (min_p > 0.0 && decoding.temperature > 0.0 && decoding.min_p == 0.0);
         if !resample && top.is_none() {
             return Ok(None);
         }
@@ -425,6 +433,30 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn fast_min_p_keeps_speculation_unless_the_scores_change() -> Result<()> {
+        let controls: Controls = serde_json::from_value(json!({"min_p":0.005}))?;
+        let sampled = Decoding::new(Some(1.0), Some(42), None, None)?;
+        // Off by default: every token goes through the advanced sampler.
+        assert!(controls.prepare(&[1], sampled, None, None)?.is_some());
+        let mut fast = sampled;
+        controls.fast_min_p(&mut fast);
+        assert_eq!(fast.min_p, 0.005);
+        assert!(controls.prepare(&[1], fast, None, None)?.is_none());
+        // Token scores are read after the target has already drawn with min-p.
+        let scored = controls.prepare(&[1], fast, None, Some(2))?.unwrap();
+        assert!(!scored.resample && scored.target(fast).min_p == 0.005);
+        // Penalties change the scores first, so min-p has to follow them.
+        let both: Controls = serde_json::from_value(json!({"min_p":0.005,"presence_penalty":0.5}))?;
+        let state = both.prepare(&[1], fast, None, None)?.unwrap();
+        assert!(state.resample && state.options.min_p == 0.005);
+        assert_eq!(state.target(fast).min_p, 0.0);
+        let mut greedy = Decoding::default();
+        controls.fast_min_p(&mut greedy);
+        assert_eq!(greedy.min_p, 0.0);
+        Ok(())
     }
 
     #[test]

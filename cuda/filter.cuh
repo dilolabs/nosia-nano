@@ -126,12 +126,68 @@ template <bool Adjusted = false> __global__ void rank(Filters *ws, const float *
 }
 } // namespace partial_top_k
 
+// min-p keeps scores within this distance of the leader. Same comparison as
+// advanced::detail::prepare, so both samplers keep the same tokens.
+__device__ inline double min_p_delta(const Options &opt) {
+    return log(double(opt.min_p)) * opt.temperature;
+}
+
+// Without top-k or top-p, min-p only needs the leading score, not an order.
+// Return the lowest float it keeps. All tokens tied with it stay eligible.
+__device__ inline Candidate min_p_cut(const Options &opt, float peak) {
+    if (!isfinite(peak))
+        return {-INFINITY, VOCAB};
+    double delta = min_p_delta(opt);
+    float low = nextafterf(float(peak + delta), -INFINITY);
+    while (double(low) - peak < delta)
+        low = nextafterf(low, INFINITY);
+    return {low, VOCAB};
+}
+
+// Both min-p and top-k keep a prefix of the ranked scores.
+__device__ inline int kept(const Options &opt, const float *sorted) {
+    int k = opt.top_k;
+    if (!(opt.min_p > 0) || !isfinite(sorted[0]))
+        return k;
+    double delta = min_p_delta(opt);
+    int lo = 1;
+    while (lo < k) {
+        int mid = (lo + k) / 2;
+        if (double(sorted[mid]) - sorted[0] >= delta)
+            lo = mid + 1;
+        else
+            k = mid;
+    }
+    return k;
+}
+
+// Reduce the group maxima left by partial_top_k::maxima.
+__global__ void find_min_p_cut(Filters *ws) {
+    int row = blockIdx.x, t = threadIdx.x;
+    auto opt = ws->rows[row].options;
+    Candidate cut{-INFINITY, VOCAB};
+    if (opt.filtered()) {
+        float peak = -INFINITY;
+#pragma unroll
+        for (int i = t; i < partial_top_k::groups; i += 256)
+            peak = fmaxf(peak, ws->keys[row][i]);
+        peak = reduce<true>(peak);
+        if (!t)
+            cut = min_p_cut(opt, peak);
+    }
+    if (!t)
+        ws->cuts[row] = cut;
+}
+
 // Only the first K scores contribute to the nucleus. Accumulate in double
 // so that long, low-probability tails survive the prefix sum.
 __global__ void tile_mass(Filters *ws) {
     int row = blockIdx.y, first = blockIdx.x * tile;
     auto opt = ws->rows[row].options;
     if (!opt.filtered() || opt.top_p == 0 || opt.top_p == 1 || first >= opt.top_k)
+        return;
+    opt.top_k = kept(opt, ws->sorted[row]);
+    if (first >= opt.top_k)
         return;
     using Scan = cub::BlockScan<double, 256>;
     __shared__ typename Scan::TempStorage storage;
@@ -161,6 +217,13 @@ __global__ void find_cut(Filters *ws) {
             ws->cuts[row] = {-INFINITY, VOCAB};
         return;
     }
+    // The partial ranking stops at 64 tokens, but min-p alone can keep more.
+    if (!opt.ranked()) {
+        if (!t)
+            ws->cuts[row] = min_p_cut(opt, ws->sorted[row][0]);
+        return;
+    }
+    opt.top_k = kept(opt, ws->sorted[row]);
     int rank = opt.top_p == 0 ? 0 : opt.top_k - 1;
     if (opt.top_p > 0 && opt.top_p < 1) {
         using Scan = cub::BlockScan<double, tiles>;
@@ -199,13 +262,19 @@ __global__ void find_cut(Filters *ws) {
         ws->cuts[row] = {ws->sorted[row][rank], ws->ranks[row][rank]};
 }
 
-// A partial graph requires 1 <= top_k <= max_partial on every filtered
-// row at every replay. Unfiltered and greedy rows may be interleaved freely.
+// A partial graph requires 1 <= top_k <= max_partial on every row filtered by
+// top-k or top-p at every replay. A min-p graph allows neither of the two.
+// Unfiltered and greedy rows may be interleaved freely.
 inline cudaError_t filter(Filters *ws, size_t bytes, const float *logits, int rows,
-                          bool partial = false) {
+                          bool partial = false, bool min_p = false) {
     constexpr size_t offset = (sizeof(Filters) + 255) & ~size_t(255);
     if (bytes <= offset || rows < 1 || rows > SLOTS)
         return cudaErrorInvalidValue;
+    if (min_p) {
+        partial_top_k::maxima<<<dim3(partial_top_k::groups, rows), 256>>>(ws, logits);
+        find_min_p_cut<<<rows, 256>>>(ws);
+        return cudaGetLastError();
+    }
     if (partial) {
         partial_top_k::maxima<<<dim3(partial_top_k::groups, rows), 256>>>(ws, logits);
         partial_top_k::rank<<<rows, 256>>>(ws, logits);

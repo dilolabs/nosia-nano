@@ -19,11 +19,12 @@
 using namespace sampling;
 constexpr size_t bytes = 64 << 20;
 
-cudaGraphExec_t capture(Filters *ws, const float *scores, int n, bool partial = false) {
+cudaGraphExec_t capture(Filters *ws, const float *scores, int n, bool partial = false,
+                        bool min_p = false) {
     cudaGraph_t graph;
     cudaGraphExec_t exec;
     CHECK(cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeThreadLocal));
-    CHECK(filter(ws, bytes, scores, n, partial));
+    CHECK(filter(ws, bytes, scores, n, partial, min_p));
     CHECK(cudaStreamEndCapture(cudaStreamPerThread, &graph));
     CHECK(cudaGraphInstantiate(&exec, graph, 0));
     CHECK(cudaGraphDestroy(graph));
@@ -178,6 +179,99 @@ void check_partial(Filters *ws, float *scores, Candidate *scratch, int *out, int
         CHECK(cudaGraphExecDestroy(graph));
 }
 
+// Check the tokens kept on every path that accepts min-p against a CPU sort.
+void check_min_p(Filters *ws, float *scores, int n) {
+    enum Path { Sorted, Partial, Unranked };
+    cudaGraphExec_t graphs[] = {capture(ws, scores, n), capture(ws, scores, n, true),
+                                capture(ws, scores, n, false, true)};
+    std::vector<float> logits(n * VOCAB);
+    FilterRow rows[SLOTS];
+    auto set = [&](int i, float min_p, int k = VOCAB, double p = 1, float t = 1, bool mask = false) {
+        rows[i % n] = {{123, t, 0, k, p, min_p}, mask};
+    };
+    auto check = [&](Path path) {
+        CHECK(cudaMemcpy(scores, logits.data(), logits.size() * sizeof(float),
+                         cudaMemcpyHostToDevice));
+        CHECK(cudaMemcpy(ws->rows, rows, n * sizeof(FilterRow), cudaMemcpyHostToDevice));
+        CHECK(cudaMemset(ws->cuts, 0xff, n * sizeof(Candidate)));
+        CHECK(cudaGraphLaunch(graphs[path], cudaStreamPerThread));
+        Candidate cuts[SLOTS];
+        CHECK(cudaMemcpy(cuts, ws->cuts, n * sizeof(Candidate), cudaMemcpyDeviceToHost));
+        for (int i = 0; i < n; ++i) {
+            auto [opt, mask] = rows[i];
+            const float *v = logits.data() + i * VOCAB;
+            std::vector<int> ids;
+            for (int id = 0; id < VOCAB; ++id)
+                if (!(mask && id == 2))
+                    ids.push_back(id);
+            std::stable_sort(ids.begin(), ids.end(), [&](int a, int b) { return v[a] > v[b]; });
+            if (opt.temperature > 0) {
+                ids.resize(std::min(ids.size(), size_t(opt.top_k)));
+                double delta = std::log(double(opt.min_p)) * opt.temperature, peak = v[ids[0]];
+                if (opt.min_p > 0)
+                    while (v[ids.back()] - peak < delta)
+                        ids.pop_back();
+                double mass = 0, sum = 0;
+                for (int id : ids)
+                    mass += std::exp((v[id] - peak) / opt.temperature);
+                size_t keep = 0;
+                while (opt.top_p < 1 && keep < ids.size()) {
+                    sum += std::exp((v[ids[keep++]] - peak) / opt.temperature);
+                    if (sum >= opt.top_p * mass)
+                        break;
+                }
+                if (opt.top_p < 1)
+                    ids.resize(keep);
+            }
+            std::vector<bool> kept(VOCAB);
+            for (int id : ids)
+                kept[id] = true;
+            for (int id = 0; id < VOCAB; ++id)
+                if (!(mask && id == 2))
+                    assert(kept[id] == (v[id] > cuts[i].score ||
+                                        (v[id] == cuts[i].score && id <= cuts[i].id)));
+        }
+    };
+    for (int i = 0; i < n * VOCAB; ++i)
+        logits[i] = float((uint32_t(i) * 2654435761u) >> 20) / 256.f - 4.f; // tied scores
+    for (int i = 0; i < n; ++i) {
+        logits[i * VOCAB + 2] = 15.f; // EOS leads unless it is masked
+        logits[i * VOCAB + VOCAB - 1 - i] = 12.5f;
+    }
+    const float limits[] = {0.005f, 1.f, 0.05f, 1e-6f, 0.5f, 1e-30f, 0.3f, 0.005f};
+    for (int i = 0; i < n; ++i)
+        set(i, limits[i], VOCAB, 1, i == 6 ? 2.f : 0.25f * (i + 1), i % 2);
+    for (auto path : {Unranked, Partial, Sorted})
+        check(path);
+    // Greedy and unfiltered rows keep everything, next to filtered ones.
+    set(0, 0.005f, VOCAB, 1, 0);
+    if (n > 1)
+        set(1, 0);
+    for (auto path : {Unranked, Partial, Sorted})
+        check(path);
+    // Small top-k rows share the partial graph with rows that only use min-p.
+    for (int i = 0; i < n; ++i)
+        set(i, limits[i], i % 3 ? 1 + 9 * i : VOCAB, i % 3 == 2 ? 0.7 : 1, 1.3f, i % 2);
+    for (auto path : {Partial, Sorted})
+        check(path);
+    for (int i = 0; i < n; ++i)
+        set(i, limits[i], i % 2 ? 5000 : VOCAB, 0.2 + 0.1 * i, 0.5f * (i % 4 + 1), i % 2);
+    check(Sorted);
+    // Broken rows keep an open cut: the draw reports the invalid scores.
+    std::fill_n(logits.data(), VOCAB, -INFINITY);
+    CHECK(cudaMemcpy(scores, logits.data(), VOCAB * sizeof(float), cudaMemcpyHostToDevice));
+    set(0, 0.005f);
+    CHECK(cudaMemcpy(ws->rows, rows, sizeof(FilterRow), cudaMemcpyHostToDevice));
+    for (auto path : {Unranked, Partial, Sorted}) {
+        CHECK(cudaGraphLaunch(graphs[path], cudaStreamPerThread));
+        Candidate cut;
+        CHECK(cudaMemcpy(&cut, ws->cuts, sizeof(cut), cudaMemcpyDeviceToHost));
+        assert(cut.score == -INFINITY && cut.id == VOCAB);
+    }
+    for (auto graph : graphs)
+        CHECK(cudaGraphExecDestroy(graph));
+}
+
 int main() {
     // Three leaders have probabilities 0.5, 0.3 and 0.2. The last row
     // exercises the whole vocabulary, including ties across tile boundaries.
@@ -275,8 +369,10 @@ int main() {
     }
     for (int width = 1; width <= n; ++width)
         check_partial(ws, scores, scratch, out, width);
+    for (int width : {1, 2, n})
+        check_min_p(ws, scores, width);
     std::printf("Filters: %.4f vs 0.625; full/partial top-k, seeded draws, nucleus, mixed rows, "
-                "EOS, ties, errors and replay OK\n",
+                "EOS, ties, min-p, errors and replay OK\n",
                 double(hits) / draws);
     cudaGraphExecDestroy(exec);
     cudaFree(out);
