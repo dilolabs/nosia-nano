@@ -14,6 +14,10 @@ series. Row metrics are scheduler counter deltas. first_token_s and elapsed_s
 start at enqueue; client_elapsed_s covers the entire HTTP request. Output
 parity checks UTF-8 text and usage (HTTP does not expose generated token IDs).
 
+Protocol 2 reports have prompts without the response_format schema and compare
+only with 7.3.0. If the server shows the schema to the model, the report uses
+protocol 3 and compares with a newer reference in its default configuration.
+
 Comparison requires matching settings and output, >=3% median gain on
 each --target (default: all) and <=2% regression elsewhere, in BOTH series.
 Exit 0: pass; 1: inconclusive, retest; 2: invalid evidence or run failure.
@@ -139,6 +143,7 @@ def workloads(http, context):
     ) + [4, 34, 35]
     cold = {}
     specs = {}
+    protocol = 2
     for name in CASES:
         params = options(name)
         if name in PREFILL:
@@ -150,12 +155,15 @@ def workloads(http, context):
             # The server shows a response_format schema to the model.
             keys = ("messages", "chat_template_kwargs", "response_format")
             ids = tokenize(**{k: params[k] for k in keys if k in params})
+            if name == "schema":
+                plain = tokenize(**{k: params[k] for k in keys[:2]})
+                protocol = 2 if ids == plain else 3
         specs[name] = {
             "options": params,
             "prompt_tokens": len(ids),
             "prompt_sha256": digest(canonical(ids)),
         }
-    return specs, cold
+    return specs, cold, protocol
 
 
 REFERENCE = "Nosia Nano 7.3.0"
@@ -504,9 +512,9 @@ def benchmark(
             "nosia_sparse_draft_enabled" in before["switches"],
             "missing sparse draft switch",
         )
-    specs, cold = workloads(http, before["context"])
+    specs, cold, protocol = workloads(http, before["context"])
     settings = {
-        "protocol": 2,
+        "protocol": protocol,
         "toolchain": os.environ.get(
             "NANO_BENCH_TOOLCHAIN", "Rust 1.100.0, CUDA 13.0.2"
         ),
@@ -562,7 +570,14 @@ def validate(report, salts):
         "invalid version",
     )
     check_profile(settings)
-    require(settings["protocol"] == 2, "unsupported performance report")
+    protocol = settings["protocol"]
+    require(
+        type(protocol) is int and protocol in (2, 3), "unsupported performance report"
+    )
+    require(
+        protocol == 2 or report["version"] != REFERENCE,
+        "7.3.0 does not show the schema",
+    )
     verify_switches(report["version"], report["switches"], report["variant"])
     for k in ("checkpoint", "flags", "toolchain"):
         require(isinstance(settings[k], str) and settings[k].strip(), f"missing {k}")
@@ -658,7 +673,16 @@ def summarize(series, name):
 
 
 def compare(ref, new, targets=None, variant="default"):
-    require(ref["version"] == REFERENCE, "reference must be Nosia Nano 7.3.0")
+    protocol = ref["settings"]["protocol"]
+    require(
+        new["settings"]["protocol"] == protocol,
+        "reports use different benchmark protocols",
+    )
+    if protocol == 2:
+        require(ref["version"] == REFERENCE, "reference must be Nosia Nano 7.3.0")
+    require(
+        ref["variant"] == "default", "reference must use the default configuration"
+    )
     require(new["variant"] == variant, "different variant under test")
     targets = targets or CASES
     require(set(targets) <= set(CASES), "unknown target")
@@ -725,7 +749,8 @@ def self_test():
 
     test = TestCase()
 
-    def run(candidate=False, fault=None):
+    def run(candidate=False, fault=None, shown=False):
+        # shown: a release that shows the response_format schema to the model.
         stats = {
             "nosia_context_tokens": 524288,
             "nosia_sessions": 4,
@@ -749,7 +774,7 @@ def self_test():
         ):
             stats[f"vllm:{name}_seconds_sum"] = 10
             stats[f"vllm:{name}_seconds_count"] = 2
-        if candidate:
+        if candidate or shown:
             stats["nosia_prefix_snapshots_per_session"] = 6
             stats["nosia_constrained_mtp_enabled"] = int(fault == "hidden pairs")
             stats["nosia_sparse_draft_enabled"] = 0
@@ -790,12 +815,16 @@ def self_test():
                 return BytesIO(("# TYPE nosia_sessions gauge\n" + lines).encode())
             if path == "/version":
                 version = "7.4.0" if candidate else "7.3.0"
+                if shown:
+                    version = "10.4.0" if candidate else "10.3.0"
                 return response(
                     {"engine": "nosia-nano", "version": "Nosia Nano " + version}
                 )
             if path == "/v1/tokenize":
                 if fault == "during setup":
                     stats['nosia_requests_total{outcome="cancelled"}'] += 1
+                if not shown:
+                    body = {k: v for k, v in body.items() if k != "response_format"}
                 ids = [1000 + b for b in json.dumps(body, sort_keys=True).encode()]
                 return response(
                     {"tokens": ids, "count": len(ids), "max_model_len": 524288}
@@ -806,7 +835,7 @@ def self_test():
             if chat:
                 test.assertFalse(body["chat_template_kwargs"]["enable_thinking"])
                 prompt = {k: body[k] for k in ("messages", "chat_template_kwargs")}
-                if schema:
+                if schema and shown:
                     prompt["response_format"] = body["response_format"]
                 size = len(json.dumps(prompt, sort_keys=True).encode())
             else:
@@ -910,6 +939,30 @@ def self_test():
     test.assertEqual(ref["settings"].get("snapshots_per_session"), 6)
     with test.assertRaisesRegex(ValueError, "7.3.0"):
         compare(dict(ref, version="Nosia Nano 7.4.0"), new)
+    test.assertEqual(ref["settings"]["protocol"], 2)
+    test.assertEqual(new["settings"]["protocol"], 2)
+    base, later = run(shown=True), run(True, shown=True)
+    test.assertEqual(base["settings"]["protocol"], 3)
+    test.assertEqual(compare(base, later)["verdict"], "pass")
+    test.assertGreater(
+        base["settings"]["workloads"]["schema"]["prompt_tokens"],
+        ref["settings"]["workloads"]["schema"]["prompt_tokens"],
+    )
+    for left, right in ((ref, later), (base, new)):
+        with test.assertRaisesRegex(ValueError, "protocols"):
+            compare(left, right, ["decode"])
+    with test.assertRaisesRegex(ValueError, "does not show"):
+        validate(dict(base, version=REFERENCE, switches={}), set())
+    for protocol in (1, 4, 3.0, True, None):
+        bad = dict(base, settings={**base["settings"], "protocol": protocol})
+        with test.assertRaisesRegex(ValueError, "unsupported"):
+            validate(bad, set())
+    tuned = deepcopy(base)
+    tuned["variant"] = "native-expert"
+    tuned["switches"].update(VARIANTS["native-expert"])
+    validate(tuned, set())
+    with test.assertRaisesRegex(ValueError, "default configuration"):
+        compare(tuned, later)
     for fault in (
         "hidden pairs",
         "missing sparse",
