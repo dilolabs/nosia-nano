@@ -171,7 +171,8 @@ struct Graphs {
         fill_values<<<EXPERTS * HIDDEN / 256, 256>>>(x, nullptr, EXPERTS * HIDDEN);
         fill_values<<<layer_words / 32 / 256, 256>>>(nullptr, scales, layer_words / 32);
         fill_values<<<96 * D / 256, 256>>>(nullptr, coeff, 96 * D);
-        fill_values<<<DECODE_ROWS * D / 64 / 256, 256>>>(xs, nullptr, DECODE_ROWS * D / 64);
+        constexpr int count = DECODE_ROWS * D / 64; // 1.5 blocks in the long and paged profiles
+        fill_values<<<(count + 255) / 256, 256>>>(xs, nullptr, count);
         Route host{};
         for (int j = 0; j < EXPERTS; ++j) {
             host.id[j] = (j * 3) % EXPERTS;
