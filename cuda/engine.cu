@@ -41,7 +41,9 @@ constexpr int LP_TILE = 256;
 constexpr size_t SCRATCH_BYTES =
     std::max(size_t(SELECT_BYTES), LP_TILE *size_t(VOCAB) * sizeof(float));
 
-constexpr int VERIFY = 6, DRAFT_GRAPH = VERIFY + 1, GRAPHS = 2 * VERIFY;
+constexpr int VERIFY = 8, DRAFT_GRAPH = VERIFY + 1;
+// Predicted drafts stop at MTP_ROWS target rows; copied ones can fill all VERIFY.
+constexpr int MTP_ROWS = 6, GRAPHS = DRAFT_GRAPH + MTP_ROWS - 1;
 constexpr int SPARSE_DRAFT_GRAPH = GRAPHS; // captured on demand, staged pairs only
 // The strongest requirement in a batch wins. A single filtered row with
 // k > 64 needs the full sort even if all other rows can take the shortcut.
@@ -389,6 +391,7 @@ struct Engine {
     }
     void *scratch = nullptr;
     GdpStream gdp;
+    BranchStream side;
     cublasHandle_t handle = nullptr;
     cublasLtHandle_t lt = nullptr;
     uint8_t *low = nullptr;
@@ -670,13 +673,22 @@ struct Engine {
     // Keep the original launch grids for each so the reference is unchanged.
     void expert_pair(const uint64_t *w, const Route *routes, float *latent, float *intermediate,
                      float *bank, int batch, bool draft) {
-        dim3 up = draft ? dim3(512, 10) : dim3(32, 10 * batch, 16);
-        dim3 down = draft ? dim3(96, 10) : dim3(4, 10 * batch, 24);
+        const bool single = draft && batch == 1;
+        dim3 up = single ? dim3(512, 10) : dim3(32, 10 * batch, 16);
+        dim3 down = single ? dim3(96, 10) : dim3(4, 10 * batch, 24);
         if (native_expert) {
-            expert_mv<false, true><<<up, 256>>>(base + w[15], base + w[16], latent, routes,
-                                                intermediate, 4096, 768);
-            expert_mv<true, true><<<down, 256>>>(base + w[17], base + w[18], intermediate, routes,
-                                                 bank, 768, 4096);
+            // Two rows per warp measured faster only for W1 on batches that share experts;
+            // W2, the draft and single token rows keep one.
+            if (batch >= 2 && !draft) {
+                up.x /= 2;
+                expert_mv<false, true, 2><<<up, 256, 0, side.at>>>(
+                    base + w[15], base + w[16], latent, routes, intermediate, 4096, 768);
+            } else {
+                expert_mv<false, true><<<up, 256, 0, side.at>>>(
+                    base + w[15], base + w[16], latent, routes, intermediate, 4096, 768);
+            }
+            expert_mv<true, true><<<down, 256, 0, side.at>>>(
+                base + w[17], base + w[18], intermediate, routes, bank, 768, 4096);
         } else {
             expert_mv<false><<<up, 256>>>(base + w[15], base + w[16], latent, routes,
                                           intermediate, 4096, 768);
@@ -692,8 +704,9 @@ struct Engine {
     void decode_route(const uint64_t *w, Rows<Capacity> *r, int *invalid, bool tuned) {
         if (tuned) {
             batched_bf16::launch<Batch, Batch >= 8 ? 4 : Batch, false>(
-                weight(w[10]), weight(w[12]), r->shortcut, r->router, r->latent);
-            routing::launch(512, Batch, r->router, scales(w[11]), r->route, invalid, Batch > 1);
+                weight(w[10]), weight(w[12]), r->shortcut, r->router, r->latent, side.at);
+            routing::launch(512, Batch, r->router, scales(w[11]), r->route, invalid, Batch > 1,
+                            side.at);
         } else {
             matvec<true><<<dim3(64, Batch), 256>>>(weight(w[10]), r->shortcut, r->router, 512, D);
             top10<<<Batch, 512>>>(r->router, scales(w[11]), r->route, invalid, Batch > 1);
@@ -704,8 +717,8 @@ struct Engine {
     template <int Batch, int Capacity>
     void decode_expand(const uint64_t *w, Rows<Capacity> *r, bool tuned) {
         if (tuned)
-            batched_bf16::launch<Batch, Batch >= 8 ? 4 : Batch, true>(weight(w[14]), nullptr,
-                                                                      r->latent, r->extra, nullptr);
+            batched_bf16::launch<Batch, Batch >= 8 ? 4 : Batch, true>(
+                weight(w[14]), nullptr, r->latent, r->extra, nullptr, side.at);
         else
             matvec<<<dim3(D / 8, Batch), 256>>>(weight(w[14]), r->latent, r->extra, D, 768);
     }
@@ -734,7 +747,7 @@ struct Engine {
         compressed_mv<Batch, true>(packed[73][4], r->x, r->ff, 4096, D);
         compressed_mv<Batch, true, true>(packed[73][5], r->ff, r->update, D, 4096);
         decode_route<Batch>(w, r, s->errors.draft, gb10_kernels);
-        expert_pair(w, r->route, r->latent, r->intermediate, r->bank, Batch, Batch == 1);
+        expert_pair(w, r->route, r->latent, r->intermediate, r->bank, Batch, true);
         decode_latent(r->bank, r->route, weight(w[13]), r->latent, Batch, gb10_fusion);
         decode_expand<Batch>(w, r, gb10_kernels);
         add_residual<<<Batch * D / 256, 256>>>(r->streams, r->update, r->extra);
@@ -827,10 +840,10 @@ struct Engine {
                            s->paired_lanes);
     }
 
-    static void decode_latent(const float *bank, const Route *route, const BF *weight,
-                              float *latent, int n, bool fused) {
+    void decode_latent(const float *bank, const Route *route, const BF *weight, float *latent,
+                       int n, bool fused) {
         if (fused)
-            latent_norm::wide<false><<<n, 768>>>(bank, route, weight, latent, nullptr);
+            latent_norm::wide<false><<<n, 768, 0, side.at>>>(bank, route, weight, latent, nullptr);
         else {
             combine<<<dim3(3, n), 256>>>(bank, route, latent);
             norm<768><<<n, 256>>>(latent, nullptr, weight, latent);
@@ -923,6 +936,7 @@ struct Engine {
                 return CUBLAS_STATUS_INVALID_VALUE;
         }
         Gemm gemm{handle, prompt, n};
+        BranchJoin branch_join{side};
         const bool fast = block && (mode == Fp4 || mode == Fp4q8);
         if (n > PAIR_ROWS && !fast)
             return CUBLAS_STATUS_INVALID_VALUE;
@@ -1013,6 +1027,16 @@ struct Engine {
                                                    weight(shortcut[9]), r->shortcut);
                 else
                     normalize(r->x);
+                if (paired && gb10_kernels && native_expert && side.stream) {
+                    if (side.run(sampling_error, [&] {
+                        decode_route<Batch>(shortcut, r, s->errors.target, true);
+                        expert_pair(shortcut, r->route, r->latent, r->intermediate, r->bank, Batch,
+                                    false);
+                        decode_latent(r->bank, r->route, weight(shortcut[13]), r->latent, n, true);
+                        decode_expand<Batch>(shortcut, r, true);
+                    }))
+                        return CUBLAS_STATUS_EXECUTION_FAILED;
+                }
                 input(r->x, D);
                 if (shortcut && !paired)
                     norm<D><<<n, 256>>>(r->streams, weight(shortcut[8]), weight(shortcut[9]),
@@ -1193,6 +1217,9 @@ struct Engine {
                             width = 768;
                             project(14, r->extra, D);
                         }
+                    } else if (side.pending) {
+                        if (side.join(sampling_error))
+                            return CUBLAS_STATUS_EXECUTION_FAILED;
                     } else {
                         decode_route<Batch>(w, r, s->errors.target, gb10_kernels && compressed);
                         // Interleave expert slots by weight footprint. W2
@@ -1377,6 +1404,7 @@ extern "C" const char *nc_open(Engine **handle, size_t bytes, const Layer *layer
     TRY(cudaMalloc(&e->quantized, extra));
     TRY(cudaMalloc(&e->low, fp4));
     TRY(e->gdp.open());
+    TRY(e->side.open());
     if (cublasCreate(&e->handle) != CUBLAS_STATUS_SUCCESS ||
         cublasLtCreate(&e->lt) != CUBLAS_STATUS_SUCCESS ||
         cublasSetStream(e->handle, cudaStreamPerThread) != CUBLAS_STATUS_SUCCESS)
@@ -1435,6 +1463,10 @@ static const char *solo_graphs(Engine *e, int first) {
             e->verify<5>();
         else if (q == 6)
             e->verify<6>();
+        else if (q == 7)
+            e->verify<7>();
+        else if (q == 8)
+            e->verify<8>();
         else if (q == SPARSE_DRAFT_GRAPH)
             e->propose(0, true);
         else
@@ -1444,7 +1476,7 @@ static const char *solo_graphs(Engine *e, int first) {
             cudaGraphDestroy(graph);
             return cudaGetErrorString(e->sampling_error);
         }
-        auto status = cudaGraphInstantiate(&e->graph[q], graph, 0);
+        auto status = instantiate_prioritized(&e->graph[q], graph);
         cudaGraphDestroy(graph);
         TRY(status);
         TRY(cudaGraphUpload(e->graph[q], cudaStreamPerThread));
@@ -1685,7 +1717,7 @@ static const char *batch_graph(Engine *e, int batch) {
         cudaGraphDestroy(graph);
         return cudaGetErrorString(e->sampling_error);
     }
-    auto status = cudaGraphInstantiate(&exec, graph, 0);
+    auto status = instantiate_prioritized(&exec, graph);
     cudaGraphDestroy(graph);
     TRY(status);
     return nullptr;
@@ -1754,14 +1786,33 @@ extern "C" const char *nc_verify(Engine *e, uint32_t token, int batch, uint32_t 
     for (int i = 0; i < batch - 1; i++) {
         TRY(cudaGraphLaunch(e->graph[DRAFT_GRAPH + i], cudaStreamPerThread));
         if (e->mode == Mtp) {
-            float p;
-            TRY(cudaMemcpy(&p, &s->list.probability, sizeof(float), cudaMemcpyDeviceToHost));
+            // The first draft always runs: it stores the input and primes its K/V. If it agrees
+            // with a long repeat of earlier text, copy the rest instead of drafting it.
+            const bool copy = !i && batch > 2;
+            if (copy) {
+                auto *index = s->step.draft_position;
+                copy_draft::matches<<<suffix::blocks, 256>>>(&s->list, index, s->winners);
+                copy_draft::fill<<<1, suffix::blocks>>>(&s->list, index, s->winners, s->step.ids,
+                                                        batch - 1);
+            }
+            struct {
+                float probability;
+                int copied;
+            } draft;
+            static_assert(offsetof(DraftList, copied) == offsetof(DraftList, probability) + 4);
+            TRY(cudaMemcpy(&draft, &s->list.probability, sizeof(draft), cudaMemcpyDeviceToHost));
+            // Zero marks an invalid draft: fall back to one row as without a copy.
+            if (copy && draft.copied && draft.probability > 0) {
+                width = 2 + draft.copied;
+                break;
+            }
+            const float p = draft.probability;
             // An uncertain draft still primes K/V for the current input.
             // Avoid an extra target row, or stop extending a marginal draft.
             if (!(p >= (i < 3 ? 0.40f : 0.65f)))
                 break;
             width++;
-            if (p < (i < 2 ? 0.80f : 0.92f))
+            if (p < (i < 2 ? 0.80f : 0.92f) || width == MTP_ROWS)
                 break;
         } else {
             width++;

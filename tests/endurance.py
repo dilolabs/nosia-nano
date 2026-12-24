@@ -49,7 +49,7 @@ TIMEOUT = 180
 LIMIT = 128
 INTERVAL = 5
 BLOCK = 2048  # scheduler::Prompt::hit
-MAX_DRAFTS = 5  # engine::VERIFY - 1
+MAX_DRAFTS = 7  # engine::VERIFY - 1
 WORK = ("completed", "computed", "prompt_tokens", "cached_tokens", "completion_tokens")
 SAMPLING = {"seed": 42, "temperature": 0, "max_tokens": LIMIT}
 INPUT_ERRORS = (
@@ -1326,6 +1326,16 @@ def self_test():
     test.assertEqual(summarize(fixture(480, skew))["missing"], [])
     mtp_jump = summarize(fixture(2400, freeze(("drafted", "accepted"), 2400)))
     test.assertIn("intermediate counter: drafted", mtp_jump["missing"])
+    for drafts in range(5, 9):
+        # Four running requests, each with one step not yet in the token counter.
+        def unreported(event):
+            if event["type"] == "sample" and event["time_ns"] >= 110 * NS:
+                event["stats"]["drafted"] += 4 * drafts
+
+        found = "intermediate counter: drafted" in summarize(
+            fixture(480, unreported)
+        )["missing"]
+        test.assertEqual(found, drafts > 7)
     test.assertEqual(report.get("intermediate_samples_checked"), 8639)
     backlog = Timeline(Resources())
     with test.assertRaisesRegex(Invalid, "backlog"):

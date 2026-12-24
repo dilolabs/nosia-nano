@@ -95,12 +95,12 @@ __global__ void select(const float *logits, const float *bias, Route *route, int
 }
 
 inline void launch(int threads, int n, const float *scores, const float *bias, Route *out,
-                   int *error, bool separate) {
+                   int *error, bool separate, cudaStream_t stream = cudaStreamPerThread) {
     if (threads == 32)
-        select<32><<<n, 32>>>(scores, bias, out, error, separate);
+        select<32><<<n, 32, 0, stream>>>(scores, bias, out, error, separate);
     else if (threads == 128)
-        select<128><<<n, 128>>>(scores, bias, out, error, separate);
+        select<128><<<n, 128, 0, stream>>>(scores, bias, out, error, separate);
     else
-        select<512><<<n, 512>>>(scores, bias, out, error, separate);
+        select<512><<<n, 512, 0, stream>>>(scores, bias, out, error, separate);
 }
 } // namespace routing

@@ -12,7 +12,7 @@ use std::{
 };
 
 pub const SLOTS: usize = 8;
-pub const VERIFY: usize = 6;
+pub const VERIFY: usize = 8;
 pub(crate) type Checkpoints = [usize; 6];
 
 #[derive(Clone, Copy, PartialEq, Eq)]

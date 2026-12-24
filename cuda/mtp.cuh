@@ -10,6 +10,7 @@ static_assert((COMMON + GATHER) % 1024 == 0 && COMMON + GATHER <= VOCAB);
 struct DraftList {
     uint32_t ids[GATHER], seen[VOCAB / 32], prefix[CONTEXT];
     float maximum, probability;
+    int copied; // tokens copy_draft::fill placed after the first draft
 
     __device__ void remember(uint32_t id, int pos) {
         prefix[pos] = id;

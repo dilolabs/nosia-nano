@@ -888,6 +888,51 @@ fn gpu_grouped_prefill() -> Result<()> {
     Ok(())
 }
 
+// Repeat and edit a file: long copies, and matches that end inside a batch of seven.
+#[test]
+#[ignore = "requires exclusive GB10 access; loads the entire model"]
+fn gpu_copied_drafts() -> Result<()> {
+    let root = PathBuf::from(std::env::var_os("NANO_TEST_DIR").unwrap());
+    let tok = Tekken::load(&root.join("tekken.json"))?;
+    let mut engine = Engine::load_reserved(&Plan::load(&root)?, 2)?;
+    let file: String = [
+        "copper", "garden", "window", "silver", "bridge", "candle", "forest", "marble", "rocket",
+        "saddle", "timber", "velvet",
+    ]
+    .iter()
+    .enumerate()
+    .map(|(i, name)| {
+        let port = i * 37 % 101;
+        format!("    {name} = read_sensor(\"{name}\", port={port}, unit=\"celsius\", retries=3)\n")
+    })
+    .collect();
+    let length = 256;
+    let (mut full, mut late) = (0, 0);
+    for task in [
+        "Repeat this code exactly, without any comment",
+        "Repeat this code, but with retries=5 on every line, without any comment",
+    ] {
+        let mut ids = tok.chat(&format!("{task}:\n\n{file}"))?;
+        ids.extend([34, 35]);
+        let expected = reference(&mut engine, &ids, length)?;
+        let mut got = vec![start(&mut engine, 0, &ids, 0, length)?];
+        while got.len() < length {
+            let (batch, proposed) =
+                engine.decode_measured(&[0], &[*got.last().unwrap()], &[length - got.len()])?;
+            let accepted = batch[0].len() - 1;
+            if proposed == crate::engine::VERIFY - 1 {
+                full += 1;
+                late += usize::from((3..proposed).contains(&accepted));
+            }
+            got.extend_from_slice(&batch[0]);
+        }
+        assert_eq!(got, expected, "{task}");
+    }
+    eprintln!("{full} steps with seven copied drafts, {late} rejected after the third");
+    assert!(full > 0 && late > 0);
+    Ok(())
+}
+
 #[test]
 #[ignore = "loads the full checkpoint on a GB10; run separately"]
 fn gpu_sessions() -> Result<()> {
