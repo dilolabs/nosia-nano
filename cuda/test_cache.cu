@@ -153,6 +153,12 @@ static void check_resume() {
     prefill(0, WINDOW, false, n);
     auto cold = boundary(0);
     assert(float(cold[0]) > 0.9f);
+    // The stub target layers write no K/V, but a clone copies every layer.
+    auto &from = e->sessions[0];
+    for (int i = 0; i < 8; ++i) {
+        assert(!cudaMemset(from.data + kv_offset(i, from.capacity), 0, n * 512 * sizeof(BF)));
+        assert(!cudaMemset(from.keys() + i * from.capacity * 128, 0, n * 128 * sizeof(BF)));
+    }
     assert(!nc_clone_prefix(e, 0, 1, WINDOW, n));
     prefill(1, WINDOW, true, n);
     auto fork = boundary(1);
