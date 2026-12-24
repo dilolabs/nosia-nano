@@ -41,9 +41,9 @@ constexpr int LP_TILE = 256;
 constexpr size_t SCRATCH_BYTES =
     std::max(size_t(SELECT_BYTES), LP_TILE *size_t(VOCAB) * sizeof(float));
 
-constexpr int VERIFY = 8, DRAFT_GRAPH = VERIFY + 1, GRAPHS = 2 * VERIFY;
+constexpr int VERIFY = 8, DRAFT_GRAPH = VERIFY + 1;
 // Predicted drafts stop at MTP_ROWS target rows; copied ones can fill all VERIFY.
-constexpr int MTP_ROWS = 6;
+constexpr int MTP_ROWS = 6, GRAPHS = DRAFT_GRAPH + MTP_ROWS - 1;
 constexpr int SPARSE_DRAFT_GRAPH = GRAPHS; // captured on demand, staged pairs only
 // The strongest requirement in a batch wins. A single filtered row with
 // k > 64 needs the full sort even if all other rows can take the shortcut.
