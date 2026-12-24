@@ -892,6 +892,10 @@ fn gpu_grouped_prefill() -> Result<()> {
 #[test]
 #[ignore = "requires exclusive GB10 access; loads the entire model"]
 fn gpu_copied_drafts() -> Result<()> {
+    anyhow::ensure!(
+        std::env::var("NANO_ISOLATED_GPU").as_deref() == Ok("1"),
+        "require isolated GPU"
+    );
     let root = PathBuf::from(std::env::var_os("NANO_TEST_DIR").unwrap());
     let tok = Tekken::load(&root.join("tekken.json"))?;
     let mut engine = Engine::load_reserved(&Plan::load(&root)?, 2)?;

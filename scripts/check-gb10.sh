@@ -21,11 +21,12 @@ for test in test_filter test_advanced test_pairs test_cache test_prompt test_dec
     nvcc -DNANO_LONG_CONTEXT -gencode=arch=compute_121a,code=sm_121a -O3 -std=c++17 \
         --default-stream=per-thread "cuda/$test.cu" -lcublas -lcublasLt -o "target/${test}_long"
     for tool in memcheck initcheck; do
-        # The branch test provokes a refused graph update, which memcheck counts as an error.
-        if [[ $test == test_decode_branch && $tool == memcheck ]]; then continue; fi
+        flags=()
+        # The branch test checks that CUDA refuses a graph update. Do not count that refusal.
+        if [[ $test == test_decode_branch && $tool == memcheck ]]; then flags=(--report-api-errors no); fi
         args=()
         if [[ $test == test_prompt ]]; then args=(--fp4); fi
-        compute-sanitizer --tool "$tool" --error-exitcode 42 "target/${test}_long" "${args[@]}"
+        compute-sanitizer --tool "$tool" "${flags[@]}" --error-exitcode 42 "target/${test}_long" "${args[@]}"
     done
 done
 bash scripts/check-paged.sh
