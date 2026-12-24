@@ -154,7 +154,7 @@ __global__ void target(Workspace *s) {
 }
 
 // The W1 launches of the real captures: only target batches may take two rows per warp.
-// Nothing runs, so the missing weights do not matter.
+// Nothing runs on the GPU, but the host still computes the launch arguments.
 template <class F>
 static void check_expert_launches(Engine *e, int draft_rows, int target_rows, F &&body) {
     cudaGraph_t graph;
@@ -277,7 +277,7 @@ static void check_copied_drafts(Engine *e) {
 }
 
 int main() {
-    auto *e = new Engine;
+    auto *e = new Engine{};
     size_t slots[SLOTS], remaining[SLOTS];
     uint32_t ids[SLOTS], out[17]{};
     int counts[SLOTS], proposed;
@@ -388,6 +388,10 @@ int main() {
         }
     }
     e->bind(e->sessions[0], WINDOW);
+    // Backing storage for those arguments. nc_close frees it.
+    assert(!cudaMalloc(&e->base, 256));
+    assert(!cudaMallocManaged(&e->prompt, sizeof(Prompt)));
+    assert(!cudaMallocManaged(&e->dsa, sizeof(IndexBuffers)));
     e->native_expert = true;
     for (int i = 0; i < 72; ++i) // 28 expert layers, each after its mixer
         e->layer[i].kind = i >= 56 ? '-' : i % 2 ? 'E' : 'M';
