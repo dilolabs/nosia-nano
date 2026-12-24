@@ -1573,6 +1573,25 @@ mod tests {
             blocked(&mut g, &[" ", "\t", "  ", "\n"])?;
             finish(g)?;
         }
+
+        let mut g = start.clone();
+        feed(&mut g, "{\r\n\r\n")?;
+        blocked(&mut g, &["\r", "\n"])?;
+        finish(g)?;
+
+        // The other constrained modes: any JSON object, and tool arguments.
+        let object = Grammar::compile(&TOK, Some(&json!({"type":"json_object"})), None)?.unwrap();
+        let tools = chat(json!("required"), true);
+        let mut call = Grammar::compile(&TOK, None, Some(&tools))?.unwrap();
+        call.advance(TOOL_CALL)?;
+        feed(&mut call, "read")?;
+        call.advance(ARGS)?;
+        for mut g in [object, call] {
+            feed(&mut g, "{")?;
+            repeat(&mut g, space, 8)?;
+            blocked(&mut g, &[" ", "\t", "  "])?;
+            feed(&mut g, r#""path":"a"}"#)?;
+        }
         Ok(())
     }
 
