@@ -432,6 +432,13 @@ fn check_schema(
     Ok(())
 }
 
+/// The compact schema, as the grammar cache key and as shown to the model.
+pub(crate) fn schema_text(schema: &Value) -> Result<String> {
+    let text = serde_json::to_string(schema)?;
+    ensure!(text.len() <= MAX_SCHEMA_BYTES, "JSON schema exceeds 64 KiB");
+    Ok(text)
+}
+
 struct JsonParser {
     matcher: Matcher,
     validator: Arc<Validator>,
@@ -450,8 +457,7 @@ impl Clone for JsonParser {
 
 impl JsonParser {
     fn compile(tok: &Tekken, schema: Value) -> Result<Arc<Self>> {
-        let key = serde_json::to_string(&schema)?;
-        ensure!(key.len() <= MAX_SCHEMA_BYTES, "JSON schema exceeds 64 KiB");
+        let key = schema_text(&schema)?;
         let cache = &tok.grammar_cache;
         if let Some(hit) = cache.get(&key) {
             return Ok(hit);

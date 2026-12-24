@@ -435,6 +435,12 @@ With tools and `tool_choice: "auto"`, each turn is either tool calls or a JSON
 response matching `response_format`, optionally after reasoning. Free text is
 not allowed in either case. `required` or a named tool still forces a call.
 
+For chat requests, the server also shows a `json_schema` to the model, in a
+system block before the first user message. It counts as prompt tokens. The
+constraint alone does not tell the model which fields to plan for. Text
+completions, `batch` and `json_object` prompts are not changed: describe the
+expected JSON in the prompt.
+
 The supported JSON Schema subset includes types, properties, required
 fields, `additionalProperties`, arrays, `enum`, `const`, numeric bounds
 and local `$defs` references. Use draft 2020-12. Unknown keywords,
@@ -1064,7 +1070,7 @@ prefixes with 128 blocks and a final reduction. Short dense graphs retain
 the original search. The target vocabulary and all sampling rules are unchanged.
 
 `throughput` adds `pipeline` to `gb10-int4`. `throughput-sparse` also sets
-`NANO_SPARSE_DRAFT=1`. Compare the two against the same 7.3.0 receipt, and
+`NANO_SPARSE_DRAFT=1`. Compare the two against the same reference, and
 compare the sparse proposal counters separately on the strict schema, named
 tool and concurrent streams. All switches default to off.
 
@@ -1194,8 +1200,12 @@ SSE output and token counts. First content time starts before the HTTP
 request and ignores empty role frames. Scheduler TTFT starts at enqueue.
 For cold prefill at 4K and 32K and seeded decode, code, prose and strict
 JSON, use `python3 tests/performance.py --help`. Run the same script
-against 7.3.0 and each candidate. It checks the observed switches,
+against the reference and each candidate. It checks the observed switches,
 speculative activity, usage and output hashes for two sets of five trials.
+Servers that show the `response_format` schema to the model write protocol 3
+reports. Compare these with the first release that does so, in its default
+configuration. Protocol 2 reports, from earlier servers, still compare with
+7.3.0. The two protocols have different schema prompts and cannot be mixed.
 Require at least 3% higher median throughput on each target and at most
 2% regression elsewhere in each set before changing a default.
 For the 500K test, run `python3 tests/prefix_bench.py --policy last-only
