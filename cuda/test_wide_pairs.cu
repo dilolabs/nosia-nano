@@ -189,7 +189,7 @@ static void check_copied_drafts(Engine *e) {
         assert(!cudaGraphInstantiate(&e->graph[q], graph, 0));
         assert(!cudaGraphDestroy(graph));
     };
-    auto run = [&](float probability, bool agree, int rows, int wrong) {
+    auto run = [&](float probability, bool agree, int rows, int wrong, int batch = VERIFY) {
         // Every draft graph that exists. A predicted run must not need another one.
         for (int i = 0; DRAFT_GRAPH + i < GRAPHS; ++i)
             capture(DRAFT_GRAPH + i, [&] {
@@ -204,7 +204,7 @@ static void check_copied_drafts(Engine *e) {
         e->position = pos;
         uint32_t out[VERIFY]{};
         int count = 0, proposed = -1;
-        assert(!nc_verify(e, text(pos), VERIFY, out, &count, &proposed));
+        assert(!nc_verify(e, text(pos), batch, out, &count, &proposed));
         const int n = wrong < 0 ? rows : wrong + 1;
         assert(proposed == rows - 1 && count == n && e->position == pos + n);
         for (int i = 0; i < n; ++i)
@@ -223,7 +223,13 @@ static void check_copied_drafts(Engine *e) {
     for (int wrong = -1; wrong < VERIFY - 1; ++wrong)
         run(.99f, true, VERIFY, wrong);
     run(.01f, true, VERIFY, 5);  // an uncertain draft that agrees is still copied
-    run(0.f, true, 1, -1);       // an invalid one is not
+    // Never past the caller's limit. Two rows leave nothing to copy and must ignore the last count.
+    for (int batch = 2; batch < VERIFY; ++batch) {
+        run(.99f, true, batch, -1, batch);
+        run(.99f, true, VERIFY, -1);
+    }
+    run(0.f, true, 1, -1); // an invalid one is not
+    run(NAN, true, 1, -1);
     run(.99f, false, MTP_ROWS, -1);
     run(.99f, false, MTP_ROWS, 3);
     puts("Copied drafts: seven proposals, late rejection, rollback and invalid drafts OK");
