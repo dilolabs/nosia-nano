@@ -1789,9 +1789,12 @@ extern "C" const char *nc_verify(Engine *e, uint32_t token, int batch, uint32_t 
             struct {
                 float probability;
                 int copied;
-            } draft;
+            } draft{};
             static_assert(offsetof(DraftList, copied) == offsetof(DraftList, probability) + 4);
-            TRY(cudaMemcpy(&draft, &s->list.probability, sizeof(draft), cudaMemcpyDeviceToHost));
+            // Without a copy search, nothing has written the count.
+            TRY(cudaMemcpy(&draft, &s->list.probability,
+                           copy ? sizeof(draft) : sizeof(draft.probability),
+                           cudaMemcpyDeviceToHost));
             // Zero marks an invalid draft: fall back to one row as without a copy.
             if (copy && draft.copied && draft.probability > 0) {
                 width = 2 + draft.copied;
