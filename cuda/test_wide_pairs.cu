@@ -153,9 +153,10 @@ __global__ void target(Workspace *s) {
     s->hidden[(row + 1) * D] = ws->last[0] + 2;
 }
 
-// The W1 launches of the real captures: only the verifier may take two rows per warp.
+// The W1 launches of the real captures: only target batches may take two rows per warp.
 // Nothing runs, so the missing weights do not matter.
-template <class F> static void check_expert_launches(Engine *e, int batch, F &&body) {
+template <class F>
+static void check_expert_launches(Engine *e, int draft_rows, int target_rows, F &&body) {
     cudaGraph_t graph;
     e->sampling_error = cudaSuccess;
     assert(!cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeThreadLocal));
@@ -165,7 +166,7 @@ template <class F> static void check_expert_launches(Engine *e, int batch, F &&b
     assert(!cudaGraphGetNodes(graph, nullptr, &count));
     std::vector<cudaGraphNode_t> nodes(count);
     assert(!cudaGraphGetNodes(graph, nodes.data(), &count));
-    int drafts = 0, verifiers = 0;
+    int drafts = 0, targets = 0;
     for (auto node : nodes) {
         cudaGraphNodeType type;
         assert(!cudaGraphNodeGetType(node, &type));
@@ -179,16 +180,18 @@ template <class F> static void check_expert_launches(Engine *e, int batch, F &&b
             return p.gridDim.x == x && p.gridDim.y == y && p.gridDim.z == z;
         };
         if (two) {
-            assert(grid(16, 20 * batch, 16));
-            verifiers++;
+            assert(target_rows > 1 && grid(16, 10 * target_rows, 16));
+            targets++;
+        } else if (one && target_rows == 1) {
+            assert(grid(32, 10, 16));
+            targets++;
         } else if (one) {
-            assert(batch == 1 ? grid(512, 10, 1) : grid(32, 10 * batch, 16));
+            assert(draft_rows == 1 ? grid(512, 10, 1) : grid(32, 10 * draft_rows, 16));
             drafts++;
         }
     }
     assert(!cudaGraphDestroy(graph));
-    printf("W1 launches, %d draft rows: %d one-row, %d two-row\n", batch, drafts, verifiers);
-    assert(drafts == 1 && verifiers == (batch > 1 ? 28 : 0));
+    assert(drafts == (draft_rows > 0) && targets == (target_rows ? 28 : 0));
 }
 
 // Synthetic graphs for one session. The commit, copy search and rollback are the real ones.
@@ -388,8 +391,18 @@ int main() {
     e->native_expert = true;
     for (int i = 0; i < 72; ++i) // 28 expert layers, each after its mixer
         e->layer[i].kind = i >= 56 ? '-' : i % 2 ? 'E' : 'M';
-    check_expert_launches(e, 1, [&] { e->propose(0); });
-    check_expert_launches(e, SLOTS, [&] { e->pairs<SLOTS>(); });
+    for (bool fork : {false, true}) {
+        if (fork) { // the experts run beside the mixer, from another call site
+            assert(!e->side.open());
+            e->gb10_kernels = e->gb10_fusion = true;
+        }
+        check_expert_launches(e, 1, 0, [&] { e->propose(0); });
+        check_expert_launches(e, 0, 1, [&] { e->forward(&s->row, 1, s->step.ids, true, true); });
+        check_expert_launches(e, 0, 2, [&] { e->together<2>(); });
+        check_expert_launches(e, 0, 4, [&] { e->pairs<2>(); });
+        check_expert_launches(e, SLOTS, 2 * SLOTS, [&] { e->pairs<SLOTS>(); });
+    }
+    puts("Expert launches: two W1 rows per warp only for target batches, on both paths");
     check_copied_drafts(e);
     nc_close(e);
     puts("Wide pairs: 16 outputs, draft history, attention, EOS, rejection and rollback OK");
