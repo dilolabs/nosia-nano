@@ -24,8 +24,10 @@ use serde::Deserialize;
 use serde_json::json;
 use std::{
     env,
+    ffi::OsString,
     io::{self, BufRead, Write},
     path::PathBuf,
+    sync::Arc,
     time::Instant,
 };
 use tokenizer::Tekken;
@@ -158,6 +160,18 @@ fn server_sessions(value: Option<&str>) -> Result<usize> {
         "expected NANO_SESSIONS in {min}..={max}"
     );
     Ok(n)
+}
+
+// The API name of the model. Clients send it in JSON, so keep it to one plain word.
+fn served_name(value: Option<OsString>) -> Result<Arc<str>> {
+    let Some(value) = value else {
+        return Ok(server::MODEL.into());
+    };
+    value
+        .to_str()
+        .filter(|name| !name.is_empty() && name.bytes().all(|b| b.is_ascii_graphic()))
+        .map(Into::into)
+        .context("NANO_SERVED_NAME must be printable ASCII characters without spaces")
 }
 
 fn configured_sessions() -> Result<usize> {
@@ -453,6 +467,7 @@ fn main() -> Result<()> {
         let port: u16 = args.next().context(HELP)?.parse()?;
         ensure!(args.next().is_none() && port != 0, HELP);
         let sessions = configured_sessions()?;
+        let name = served_name(env::var_os("NANO_SERVED_NAME"))?;
         let access = access::Access::from_env()?;
         // Check the full long-context budget at startup even for lazy VMM mappings.
         let reserved = if cfg!(feature = "long-context") || cfg!(feature = "paged-context") {
@@ -466,7 +481,7 @@ fn main() -> Result<()> {
             "Loaded FP4 + MTP in {:.2} s, {sessions} sessions, {CONTEXT} positions per session",
             start.elapsed().as_secs_f64()
         );
-        return server::serve(&tok, &mut engine, port, sessions, &access);
+        return server::serve(&tok, &mut engine, port, sessions, name, &access);
     }
     let default_mode = match env::var("NANO_MODE") {
         Ok(m) => serde_json::from_value::<Mode>(m.into()).context("invalid NANO_MODE")?,
@@ -603,6 +618,18 @@ mod tests {
         assert!(validate(&[262144], 1).is_err());
         assert!(validate(&[1], 0).is_err());
         assert!(validate(&[1], usize::MAX).is_err());
+    }
+
+    #[test]
+    fn served_name_defaults_to_the_model_and_rejects_bad_values() {
+        assert_eq!(&*served_name(None).unwrap(), server::MODEL);
+        assert_eq!(
+            &*served_name(Some("org/nano-95b".into())).unwrap(),
+            "org/nano-95b"
+        );
+        for bad in ["", " ", "two words", "nano\n", "näno"] {
+            assert!(served_name(Some(bad.into())).is_err(), "{bad:?}");
+        }
     }
 
     #[test]
