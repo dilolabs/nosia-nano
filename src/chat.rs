@@ -336,6 +336,7 @@ impl Chat {
         } else {
             "Unless you call a tool, reply only with JSON matching this schema:"
         };
+        let schema = crate::grammar::schema_text(schema)?;
         ids.push(17);
         tok.encode(&format!("{rule}\n{schema}"), ids)?;
         ids.push(18);
@@ -757,8 +758,11 @@ mod tests {
             {"type":"text","text":"before"},image,{"type":"text","text":"after"},image
         ]}]});
         let mut images = vec![];
-        let ids =
-            serde_json::from_value::<Chat>(req.clone())?.encode_with_images(&tok, &mut images, None)?;
+        let ids = serde_json::from_value::<Chat>(req.clone())?.encode_with_images(
+            &tok,
+            &mut images,
+            None,
+        )?;
         assert_eq!(images.len(), 2);
         let (a, b) = (images[0].key.start, images[1].key.start);
         assert_eq!(&ids[a..a + 3], &[10, 10, 13]);
@@ -854,7 +858,10 @@ mod tests {
         };
         let block = |rule: &str| -> Result<Vec<u32>> {
             let mut ids = vec![17];
-            tok.encode(&format!("{rule}\n{{\"type\":\"object\",\"title\":\"a\"}}"), &mut ids)?;
+            tok.encode(
+                &format!("{rule}\n{{\"type\":\"object\",\"title\":\"a\"}}"),
+                &mut ids,
+            )?;
             ids.push(18);
             Ok(ids)
         };
@@ -881,6 +888,16 @@ mod tests {
         assert_eq!(encode(&req, Some(schema.clone()))?, expected);
         req["tool_choice"] = json!("required");
         assert_eq!(encode(&req, Some(schema))?, encode(&req, None)?);
+
+        // The same limit as the grammar, before any schema is tokenized.
+        req["tool_choice"] = json!("auto");
+        let sized = |bytes: usize| {
+            let title = "a".repeat(bytes - json!({"title":""}).to_string().len());
+            json!({"type":"json_schema","json_schema":{"schema":{"title":title}}})
+        };
+        assert!(encode(&req, Some(sized(65_536))).is_ok());
+        let error = encode(&req, Some(sized(65_537))).unwrap_err();
+        assert!(error.to_string().contains("exceeds 64 KiB"));
         Ok(())
     }
 
