@@ -147,10 +147,9 @@ def workloads(http, context):
             ids = [1, 3] + (filler * (n // len(filler) + 1))[:n] + tail
             cold[name] = ids
         else:
-            ids = tokenize(
-                messages=params["messages"],
-                chat_template_kwargs=params["chat_template_kwargs"],
-            )
+            # The server shows a response_format schema to the model.
+            keys = ("messages", "chat_template_kwargs", "response_format")
+            ids = tokenize(**{k: params[k] for k in keys if k in params})
         specs[name] = {
             "options": params,
             "prompt_tokens": len(ids),
@@ -807,6 +806,8 @@ def self_test():
             if chat:
                 test.assertFalse(body["chat_template_kwargs"]["enable_thinking"])
                 prompt = {k: body[k] for k in ("messages", "chat_template_kwargs")}
+                if schema:
+                    prompt["response_format"] = body["response_format"]
                 size = len(json.dumps(prompt, sort_keys=True).encode())
             else:
                 test.assertEqual(path, "/v1/completions")
