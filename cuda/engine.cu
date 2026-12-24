@@ -1775,7 +1775,8 @@ extern "C" const char *nc_verify(Engine *e, uint32_t token, int batch, uint32_t 
             } draft;
             static_assert(offsetof(DraftList, copied) == offsetof(DraftList, probability) + 4);
             TRY(cudaMemcpy(&draft, &s->list.probability, sizeof(draft), cudaMemcpyDeviceToHost));
-            if (copy && draft.copied) {
+            // Zero marks an invalid draft: fall back to one row as without a copy.
+            if (copy && draft.copied && draft.probability > 0) {
                 width = 2 + draft.copied;
                 break;
             }
