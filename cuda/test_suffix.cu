@@ -195,7 +195,9 @@ int check_copies() {
 int main() {
     int copies = check_copies();
     assert(copies > 100);
-    printf("Copy drafts match the host search; %d cases copied\n", copies);
+    // tests/suffix.py expects only samples and the final line from a benchmark.
+    if (!std::getenv("NANO_BENCH_SUFFIX"))
+        printf("Copy drafts match the host search; %d cases copied\n", copies);
     Test t;
     for (int pos : {1,     2,     5,     6,           7,          31,          32,
                     127,   255,   256,   257,         WINDOW - 1, WINDOW,      WINDOW + 1,
