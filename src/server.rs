@@ -1502,6 +1502,61 @@ mod tests {
 
     #[test]
     #[ignore = "set TEKKEN_JSON"]
+    fn response_schema_is_tokenized_and_limited_on_every_chat_route() -> Result<()> {
+        let tok = Tekken::load(std::path::Path::new(
+            &env::var_os("TEKKEN_JSON").context("set TEKKEN_JSON")?,
+        ))?;
+        let (queue, rx) = scheduler::queue_for(1);
+        drop(rx);
+        let post = |path: &str, body: Value| -> Result<String> {
+            let mut out = vec![];
+            handle(
+                &tok,
+                &queue,
+                Ok((
+                    format!("POST /v1/{path}"),
+                    body.to_string().into_bytes(),
+                    Client::default(),
+                )),
+                &mut out,
+                || Ok(()),
+            )?;
+            Ok(String::from_utf8(out)?)
+        };
+        let messages = json!([{"role":"user","content":"Bonjour"}]);
+        let schema = |bytes: usize| {
+            let title = "a".repeat(bytes - json!({"title":""}).to_string().len());
+            json!({"title":title})
+        };
+        let chat = |bytes: usize| {
+            json!({"messages":messages, "response_format":{"type":"json_schema",
+                "json_schema":{"name":"n","schema":schema(bytes)}}})
+        };
+        let count = |body: Value| -> Result<u64> {
+            let reply = post("tokenize", body)?;
+            assert!(reply.starts_with("HTTP/1.1 200 "), "{reply}");
+            let data: Value = serde_json::from_str(reply.split_once("\r\n\r\n").unwrap().1)?;
+            data["count"].as_u64().context("missing count")
+        };
+        let plain = count(json!({"messages":messages}))?;
+        assert!(count(chat(64))? > plain);
+        assert!(count(chat(65_536))? > plain);
+        let responses = json!({"input":"Bonjour", "text":{"format":{"type":"json_schema",
+            "name":"n","schema":schema(65_537)}}});
+        for (path, body) in [
+            ("tokenize", chat(65_537)),
+            ("chat/completions", chat(65_537)),
+            ("responses", responses),
+        ] {
+            let reply = post(path, body)?;
+            assert!(reply.starts_with("HTTP/1.1 400 "), "{path}: {reply}");
+            assert!(reply.contains("exceeds 64 KiB"), "{path}: {reply}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "set TEKKEN_JSON"]
     fn lossy_schema_literals_are_rejected_before_enqueue() -> Result<()> {
         let tok = Tekken::load(std::path::Path::new(
             &env::var_os("TEKKEN_JSON").context("set TEKKEN_JSON")?,
