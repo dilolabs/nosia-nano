@@ -15,6 +15,8 @@ cargo clippy --frozen --all-targets --features long-context -- -D warnings
 cargo clippy --frozen --all-targets --features paged-context -- -D warnings
 bash scripts/check-cpu.sh
 bash check.sh
+# Its fresh slot case only shows an uninitialized read under initcheck.
+compute-sanitizer --tool initcheck --error-exitcode 42 target/test_wide_pairs
 cargo test --frozen --features long-context -- --include-ignored --skip gpu_tests::
 cargo test --frozen --features paged-context -- --include-ignored --skip gpu_tests::
 for test in test_filter test_advanced test_pairs test_cache test_prompt test_decode_branch; do

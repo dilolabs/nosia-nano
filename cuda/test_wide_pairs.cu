@@ -216,7 +216,20 @@ __global__ void solo_state(Workspace *s, int pos, int period) {
 
 static void check_copied_drafts(Engine *e) {
     constexpr int pos = 200, period = 40;
-    e->bind(e->sessions[0], WINDOW);
+    // A fresh slot, for initcheck: only begin_prefix has written the draft list. The synthetic
+    // graphs do not fill the other fields, so clear those.
+    auto &seq = e->sessions[0];
+    std::vector<uint32_t> prompt(pos);
+    for (int i = 0; i < pos; ++i)
+        prompt[i] = 100 + i % period;
+    seq.ids.reset(new uint32_t[CONTEXT]);
+    assert(!cudaFree(seq.ws) && !cudaMalloc(&seq.ws, sizeof(Workspace)));
+    constexpr size_t list = offsetof(Workspace, list), after = list + sizeof(DraftList);
+    auto *bytes = reinterpret_cast<char *>(seq.ws);
+    assert(!cudaMemset(bytes, 0, list));
+    assert(!cudaMemset(bytes + after, 0, sizeof(Workspace) - after));
+    assert(!begin_prefix(e, seq, prompt.data(), pos, 0, 0, false, false, nullptr));
+    e->bind(seq, WINDOW);
     e->mode = Mtp;
     auto *s = e->s;
     auto text = [](int i) { return 100u + i % period; };
@@ -260,6 +273,8 @@ static void check_copied_drafts(Engine *e) {
         for (int i = 0; i < n; ++i)
             assert(read_value(s->list.prefix + pos + i) == (i ? out[i - 1] : text(pos)));
     };
+    // Two rows leave nothing to copy, so nothing may read the unwritten count.
+    run(.99f, true, 2, -1, 2);
     // Seven copied proposals: all accepted, or rejected at each row.
     for (int wrong = -1; wrong < VERIFY - 1; ++wrong)
         run(.99f, true, VERIFY, wrong);
