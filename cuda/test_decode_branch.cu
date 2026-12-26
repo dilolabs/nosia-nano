@@ -260,6 +260,8 @@ void priorities(BranchStream &side) {
         address(&mixer_decode::project<5>),    address(&mixer_decode::project<6>),
         address(&mixer_decode::project<7>),    address(&mixer_decode::project<8>),
         address(&mixer_decode::project<DECODE_ROWS>)};
+    assert(bulk_streamer(address(&::sparse_w2::project<4>),
+                         std::make_integer_sequence<int, SLOTS + 1>{}));
     assert(bulk_streamer(address(&expert_mv<false, true, 2>),
                          std::make_integer_sequence<int, SLOTS + 1>{}));
     // DECODE_ROWS repeats width 8 in the profiles without the wide verifier.
