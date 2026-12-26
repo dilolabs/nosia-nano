@@ -232,6 +232,7 @@ VARIANTS["throughput-split-sparse"] = {
     **VARIANTS["split-mtp"],
 }
 VARIANTS["tail"] = {"nosia_prefix_tail_enabled": 1}
+VARIANTS["precise-prefill"] = {"nosia_precise_prefill_enabled": 1}
 
 
 def verify_switches(version, switches, variant):

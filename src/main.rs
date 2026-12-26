@@ -53,7 +53,8 @@ enum PrefixPolicy {
 enum Q8Decode {
     #[default]
     Off,
-    // The groups that lose the most: feed-forward layers, gates and outputs.
+    // The groups that lose the most: feed-forward layers, the mixer's gates and
+    // outputs, and the attention query and output.
     Main,
     // The mixer Q/K/V too.
     All,

@@ -146,6 +146,10 @@ impl Metrics {
     }
 
     pub fn render(&self) -> String {
+        self.render_with(crate::tuning())
+    }
+
+    fn render_with(&self, settings: crate::Tuning) -> String {
         // Release the lock before formatting or writing to a client.
         let s = self.counters.lock().unwrap().clone();
         let mut out = String::with_capacity(8192);
@@ -166,7 +170,6 @@ impl Metrics {
         metric!(gauge, "nosia_paged_cache_retired_sessions", s.retired);
         metric!(gauge, "nosia_draining", u8::from(self.drain.active()));
         metric!(counter, "nosia_quota_rejections_total", s.quota_rejections);
-        let settings = crate::tuning();
         metric!(
             gauge,
             "nosia_fused_prefill_enabled",
@@ -492,6 +495,30 @@ mod tests {
         assert!(m.render().contains("\nnosia_draining 0\n"));
         m.drain.begin();
         assert!(m.render().contains("\nnosia_draining 1\n"));
+    }
+
+    #[test]
+    fn reports_the_precision_switches() {
+        use crate::{Q8Decode, Tuning};
+        let metrics = Metrics::new(1);
+        for (q8_decode, groups) in [(Q8Decode::Off, 15), (Q8Decode::Main, 5), (Q8Decode::All, 1)] {
+            for precise_prefill in [false, true] {
+                let text = metrics.render_with(Tuning {
+                    q8_decode,
+                    precise_prefill,
+                    ..Default::default()
+                });
+                for line in [
+                    format!("\nnosia_decode_int4_groups {groups}\n"),
+                    format!(
+                        "\nnosia_precise_prefill_enabled {}\n",
+                        u8::from(precise_prefill)
+                    ),
+                ] {
+                    assert_eq!(text.matches(&line).count(), 1, "{line}");
+                }
+            }
+        }
     }
 
     #[test]

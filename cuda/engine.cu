@@ -1355,12 +1355,14 @@ extern "C" const char *nc_reclaim(Engine *e, size_t slot, bool cached) {
     return err;
 }
 #endif
+// Rust declares the same list in src/engine.rs, and nothing checks the order. New arguments
+// have no defaults, so that every call has to name them.
 extern "C" const char *nc_open(Engine **handle, size_t bytes, const Layer *layers,
                                const uint64_t *top, size_t context, size_t reserved, int banks,
                                bool tail_checkpoints, bool fast_top_k, bool fused_prefill, bool native_expert,
                                bool gb10_kernels, bool shared_int4, bool pipeline, bool gb10_fusion,
                                bool gb10_projections, bool gb10_decode_attention,
-                               int variant = 15, int precise = 0) {
+                               int variant, int precise) {
     if (variant < 0 || variant > 15)
         return "invalid precision variant";
     if (precise < 0 || precise > 63)
@@ -1611,6 +1613,9 @@ extern "C" const char *nc_trials(Engine *e, bool fast_top_k, bool fused_prefill,
 extern "C" const char *nc_precise(Engine *e, int mask) {
     if (mask < 0 || mask > 63)
         return "invalid precise prefill mask";
+    if (e->pending)
+        return "pending speculative commit";
+    TRY(cudaStreamSynchronize(cudaStreamPerThread));
     e->precise = mask;
     return nullptr;
 }
