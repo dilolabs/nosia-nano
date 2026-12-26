@@ -26,15 +26,22 @@ fn raw_request(route: &str, body: &str) -> Result<Incoming> {
 }
 
 fn exchange(tok: &Tekken, route: &str, body: &Value, ids: Option<&[u32]>) -> Result<(u16, String)> {
-    exchange_chunk(tok, request(route, body)?, ids.map(|ids| (ids, true)))
+    exchange_chunk(
+        tok,
+        MODEL,
+        request(route, body)?,
+        ids.map(|ids| (ids, true)),
+    )
 }
 
 fn exchange_chunk(
     tok: &Tekken,
+    served: &str,
     req: Incoming,
     chunk: Option<(&[u32], bool)>,
 ) -> Result<(u16, String)> {
-    let (queue, rx) = scheduler::queue_for(1);
+    let (mut queue, rx) = scheduler::queue_for(1);
+    queue.model = served.into();
     thread::scope(move |s| -> Result<_> {
         // The worker owns the only sender. Disconnection proves no work was submitted.
         let worker = s.spawn(move || -> Result<_> {
@@ -395,6 +402,63 @@ fn anthropic_service_only_generation_needs_a_session() -> Result<()> {
 }
 
 #[test]
+fn anthropic_served_name() -> Result<()> {
+    let tok = Tekken::fixture()?;
+    let mut ids = vec![];
+    tok.encode("OK", &mut ids)?;
+    ids.push(EOS);
+    for served in [MODEL, "nano"] {
+        let send = |route: &str, body: &Value, chunk| {
+            exchange_chunk(&tok, served, request(route, body)?, chunk)
+        };
+        for (route, mut v) in [(COUNT, prompt()), (CREATE, create())] {
+            v["model"] = json!("unknown");
+            let (status, body) = send(route, &v, None)?;
+            assert_eq!(status, 404, "{route}: {body}");
+            assert_eq!(
+                serde_json::from_str::<Value>(&body)?,
+                json!({"type":"error","error":{"type":"not_found_error","message":"unknown model"}})
+            );
+            v.as_object_mut().unwrap().remove("model");
+            assert_eq!(send(route, &v, None)?.0, 400);
+            for bad in [Value::Null, json!(42), json!(" ")] {
+                v["model"] = bad;
+                let (status, body) = send(route, &v, None)?;
+                assert_eq!(status, 400, "{route}: {body}");
+                let error: Value = serde_json::from_str(&body)?;
+                assert_eq!(error["error"]["type"], "invalid_request_error");
+            }
+        }
+        for name in [served, MODEL] {
+            let mut v = prompt();
+            v["model"] = json!(name);
+            let (status, body) = send(COUNT, &v, None)?;
+            assert_eq!(status, 200, "{served} {name}: {body}");
+            let count: Value = serde_json::from_str(&body)?;
+            assert!(count["input_tokens"].as_u64().unwrap() > 0);
+
+            v["max_tokens"] = json!(64);
+            for stream in [false, true] {
+                v["stream"] = json!(stream);
+                let (status, wire) = send(CREATE, &v, Some((ids.as_slice(), true)))?;
+                assert_eq!(status, 200, "{served} {name}: {wire}");
+                let msg = if stream {
+                    let frames = events(&wire)?;
+                    assert_eq!(frames[0]["type"], "message_start");
+                    assert_eq!(frames.last().unwrap()["type"], "message_stop");
+                    frames[0]["message"].clone()
+                } else {
+                    serde_json::from_str(&wire)?
+                };
+                assert_eq!(msg["model"], served, "{name} stream={stream}");
+                assert_eq!(msg["usage"]["input_tokens"], count["input_tokens"]);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "set TEKKEN_JSON"]
 fn anthropic_count_without_enqueue() -> Result<()> {
     let tok = tokenizer()?;
@@ -410,7 +474,7 @@ fn anthropic_count_without_enqueue() -> Result<()> {
         {"role":"system","content":"brief"},
         {"role":"user","content":[{"type":"image_url","image_url":{"url":png}},
                                    {"type":"text","text":"read"}]}]}))?;
-    let ids = expected.tokens(&tok, true, &mut vec![])?;
+    let ids = expected.tokens(&tok, MODEL, true, &mut vec![])?;
     assert!(ids.ends_with(&[THINK, END_THINK]));
     assert_eq!(
         serde_json::from_str::<Value>(&body)?,
@@ -526,7 +590,7 @@ fn anthropic_generation_matches_tool_replay_and_image_count() -> Result<()> {
             {"role":"user","content":[{"type":"image_url","image_url":{"url":png}}]}
         ]
     }))?;
-    let n = native.tokens(&tok, true, &mut vec![])?.len();
+    let n = native.tokens(&tok, MODEL, true, &mut vec![])?.len();
     let (status, count) = exchange(&tok, COUNT, &v, None)?;
     assert_eq!(status, 200);
     assert_eq!(
@@ -562,7 +626,7 @@ fn anthropic_replay_rejects_lossy_tool_numbers_before_enqueue() -> Result<()> {
         ] {
             // Inject the literal directly so the test client cannot round it first.
             let body = v.to_string().replace("\"NUMBER\"", number);
-            let (status, wire) = exchange_chunk(&tok, raw_request(route, &body)?, None)?;
+            let (status, wire) = exchange_chunk(&tok, MODEL, raw_request(route, &body)?, None)?;
             assert_eq!(status, 400, "{route}: {number}: {wire}");
             let error: Value = serde_json::from_str(&wire)?;
             assert_eq!(error["error"]["type"], "invalid_request_error");
@@ -583,7 +647,8 @@ fn check_stop(
     for stream in [false, true] {
         v["stream"] = json!(stream);
         let finished = ids.last() == Some(&EOS);
-        let (status, wire) = exchange_chunk(tok, request(CREATE, &v)?, Some((ids, finished)))?;
+        let (status, wire) =
+            exchange_chunk(tok, MODEL, request(CREATE, &v)?, Some((ids, finished)))?;
         assert_eq!(status, 200, "{wire}");
         assert!(!wire.contains("tool_use") && !wire.contains("hidden"));
         let stop = if stream {

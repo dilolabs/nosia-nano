@@ -25,8 +25,10 @@ use serde::Deserialize;
 use serde_json::json;
 use std::{
     env,
+    ffi::OsString,
     io::{self, BufRead, Write},
     path::PathBuf,
+    sync::Arc,
     time::Instant,
 };
 use tokenizer::Tekken;
@@ -59,6 +61,7 @@ struct Tuning {
     sparse_draft: bool,
     partial: bool,
     fast_top_k: bool,
+    fast_min_p: bool,
     fused_prefill: bool,
     native_expert: bool,
     gb10_kernels: bool,
@@ -116,6 +119,7 @@ impl Tuning {
             sparse_draft,
             partial: flag("NANO_PARTIAL_TOP_K")?,
             fast_top_k: flag("NANO_FAST_TOP_K")?,
+            fast_min_p: flag("NANO_FAST_MIN_P")?,
             fused_prefill: flag("NANO_FUSED_PREFILL")?,
             native_expert: flag("NANO_NATIVE_EXPERT")?,
             gb10_kernels: flag("NANO_GB10_KERNELS")?,
@@ -159,6 +163,18 @@ fn server_sessions(value: Option<&str>) -> Result<usize> {
         "expected NANO_SESSIONS in {min}..={max}"
     );
     Ok(n)
+}
+
+// The API name of the model. Clients send it in JSON, so keep it to one plain word.
+fn served_name(value: Option<OsString>) -> Result<Arc<str>> {
+    let Some(value) = value else {
+        return Ok(server::MODEL.into());
+    };
+    value
+        .to_str()
+        .filter(|name| !name.is_empty() && name.bytes().all(|b| b.is_ascii_graphic()))
+        .map(Into::into)
+        .context("NANO_SERVED_NAME must be printable ASCII characters without spaces")
 }
 
 fn configured_sessions() -> Result<usize> {
@@ -444,17 +460,27 @@ fn main() -> Result<()> {
         }
         return Ok(());
     }
+    // Report bad server settings before reading any model file.
+    let serve = if cmd == "serve" {
+        let port: u16 = args.next().context(HELP)?.parse()?;
+        ensure!(args.next().is_none() && port != 0, HELP);
+        let name = served_name(env::var_os("NANO_SERVED_NAME"))?;
+        Some((
+            port,
+            configured_sessions()?,
+            name,
+            access::Access::from_env()?,
+        ))
+    } else {
+        None
+    };
     let tok = Tekken::load(&dir.join("tekken.json"))?;
     if cmd == "encode" {
         let ids = tok.chat(&args.next().context(HELP)?)?;
         println!("{}", json!(ids));
         return Ok(());
     }
-    if cmd == "serve" {
-        let port: u16 = args.next().context(HELP)?.parse()?;
-        ensure!(args.next().is_none() && port != 0, HELP);
-        let sessions = configured_sessions()?;
-        let access = access::Access::from_env()?;
+    if let Some((port, sessions, name, access)) = serve {
         // Check the full long-context budget at startup even for lazy VMM mappings.
         let reserved = if cfg!(feature = "long-context") || cfg!(feature = "paged-context") {
             sessions
@@ -467,7 +493,7 @@ fn main() -> Result<()> {
             "Loaded FP4 + MTP in {:.2} s, {sessions} sessions, {CONTEXT} positions per session",
             start.elapsed().as_secs_f64()
         );
-        return server::serve(&tok, &mut engine, port, sessions, &access);
+        return server::serve(&tok, &mut engine, port, sessions, name, &access);
     }
     let default_mode = match env::var("NANO_MODE") {
         Ok(m) => serde_json::from_value::<Mode>(m.into()).context("invalid NANO_MODE")?,
@@ -478,7 +504,10 @@ fn main() -> Result<()> {
     let mut submit = |mut req: Request| -> Result<()> {
         req.mode.get_or_insert(default_mode);
         req.validate_output()?;
-        let decoding = Decoding::new(req.temperature, req.seed, req.top_k, req.top_p)?;
+        let mut decoding = Decoding::new(req.temperature, req.seed, req.top_k, req.top_p)?;
+        if tuning().fast_min_p {
+            req.controls.fast_min_p(&mut decoding);
+        }
         let ids = req.tokens(&tok)?;
         let grammar = grammar::Grammar::compile(&tok, req.controls.response_format.as_ref(), None)?;
         ensure!(
@@ -607,6 +636,18 @@ mod tests {
     }
 
     #[test]
+    fn served_name_defaults_to_the_model_and_rejects_bad_values() {
+        assert_eq!(&*served_name(None).unwrap(), server::MODEL);
+        assert_eq!(
+            &*served_name(Some("org/nano-95b".into())).unwrap(),
+            "org/nano-95b"
+        );
+        for bad in ["", " ", "two words", "nano\n", "näno"] {
+            assert!(served_name(Some(bad.into())).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
     #[ignore = "set NANO_TEST_DIR to the local checkpoint"]
     fn model_budget_includes_physical_pages_and_margin() -> Result<()> {
         let Some(dir) = env::var_os("NANO_TEST_DIR") else {
@@ -716,6 +757,23 @@ mod tests {
         );
         for bad in ["", "2", "false", "-1", " 1"] {
             assert!(parse(bad).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn fast_min_p_is_an_explicit_server_option() -> Result<()> {
+        let parse = |v: &str| Tuning::parse(|k| (k == "NANO_FAST_MIN_P").then(|| v.to_owned()));
+        assert_eq!(parse("0")?, Tuning::default());
+        assert_eq!(
+            parse("1")?,
+            Tuning {
+                fast_min_p: true,
+                ..Default::default()
+            }
+        );
+        for bad in ["", "2", "true", "-1", " 1"] {
+            assert!(parse(bad).is_err(), "accepted {bad:?}");
         }
         Ok(())
     }

@@ -27,7 +27,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-const MODEL: &str = "mistralai/NemoChonk-Nano-95B-A7B-Preview";
+pub const MODEL: &str = "mistralai/NemoChonk-Nano-95B-A7B-Preview";
 const MAX_BODY: usize = 16 * 1024 * 1024;
 const MAX_HEADERS: u64 = 32 * 1024;
 const HTTP_WORKERS: usize = SLOTS * 4;
@@ -38,12 +38,14 @@ pub fn serve(
     engine: &mut Engine,
     port: u16,
     sessions: usize,
+    model: Arc<str>,
     access: &Access,
 ) -> Result<()> {
     let grace = crate::drain::install()?;
     let listener = TcpListener::bind((access.bind, port))?;
-    eprintln!("Serving {MODEL} on http://{}", listener.local_addr()?);
-    let (queue, jobs) = scheduler::queue_for(sessions);
+    eprintln!("Serving {model} on http://{}", listener.local_addr()?);
+    let (mut queue, jobs) = scheduler::queue_for(sessions);
+    queue.model = model;
     let (connections, sockets) = sync_channel(SLOTS);
     let sockets = Mutex::new(sockets);
     thread::scope(|scope| {
@@ -483,12 +485,12 @@ fn handle(
             let input = anthropic::translate(&body, version.context("missing version")?, is_count)?;
             drop(body);
             let req: Request = serde_json::from_value(input)?;
-            if req.model.as_deref() != Some(MODEL) {
+            if check_model(req.model.as_deref(), &queue.model).is_err() {
                 http.error_status = "404 Not Found";
                 bail!("unknown model");
             }
             if is_count {
-                let n = req.tokens(tok, true, &mut vec![])?.len();
+                let n = req.tokens(tok, &queue.model, true, &mut vec![])?.len();
                 return http.json("200 OK", json!({"input_tokens":n}));
             }
             return req.complete(tok, &queue.for_client(client), true, &mut http, check_peer);
@@ -510,13 +512,13 @@ fn handle(
                 "GET /v1/models" => return http.json(
                     "200 OK",
                     json!({
-                        "object":"list","data":[{"id":MODEL,"object":"model","owned_by":"mistralai",
+                        "object":"list","data":[{"id":&*queue.model,"object":"model","owned_by":"mistralai",
                         "created":0,"max_model_len":CONTEXT}]
                     }),
                 ),
                 "POST /tokenize" | "POST /v1/tokenize" => {
                     let req: Request = serde_json::from_slice(&body)?;
-                    let ids = req.tokens(tok, req.chat.has_messages(), &mut vec![])?;
+                    let ids = req.tokens(tok, &queue.model, req.chat.has_messages(), &mut vec![])?;
                     return http.json(
                         "200 OK",
                         json!({"count":ids.len(), "tokens":ids, "max_model_len":CONTEXT}),
@@ -634,13 +636,11 @@ impl Request {
     fn tokens(
         &self,
         tok: &Tekken,
+        served: &str,
         chat: bool,
         images: &mut Vec<crate::images::Image>,
     ) -> Result<Vec<u32>> {
-        ensure!(
-            self.model.as_deref().is_none_or(|name| name == MODEL),
-            "this endpoint serves only {MODEL}"
-        );
+        check_model(self.model.as_deref(), served)?;
         if chat {
             ensure!(self.prompt.is_none(), "expected messages only");
             return self.chat.encode_with_images(
@@ -709,7 +709,10 @@ impl Request {
         }
         self.controls.validate()?;
         let generated_scores = self.generated_scores(chat)?;
-        let decoding = Decoding::new(self.temperature, self.seed, self.top_k, self.top_p)?;
+        let mut decoding = Decoding::new(self.temperature, self.seed, self.top_k, self.top_p)?;
+        if crate::tuning().fast_min_p {
+            self.controls.fast_min_p(&mut decoding);
+        }
         let score = self.score_prompt();
         ensure!(
             !chat || !(self.echo || score),
@@ -762,7 +765,7 @@ impl Request {
             "this endpoint supports a single output"
         );
         let mut images = vec![];
-        let ids: Arc<[u32]> = self.tokens(tok, chat, &mut images)?.into();
+        let ids: Arc<[u32]> = self.tokens(tok, &queue.model, chat, &mut images)?.into();
         let images: Option<Arc<[_]>> = (!images.is_empty()).then(|| images.into());
         let limit = self
             .max_completion_tokens
@@ -792,7 +795,7 @@ impl Request {
         if !self.stream || matches!(http.api, Api::Responses(_)) {
             crate::generation::check_buffered_scores(n * limit, top)?;
         }
-        let mut response = Completion::new(chat);
+        let mut response = Completion::new(chat, queue.model.clone());
         let anthropic = matches!(http.api, Api::Messages);
         // Messages must recognize disallowed calls to keep their names and arguments private.
         let parse_calls = anthropic || (chat && self.chat.tools_enabled());
@@ -866,7 +869,11 @@ impl Request {
         if self.stream {
             http.start_stream()?;
             if anthropic {
-                http.response_events(vec![messages::start(&response.id, MODEL, ids.len())])?;
+                http.response_events(vec![messages::start(
+                    &response.id,
+                    &response.model,
+                    ids.len(),
+                )])?;
             } else {
                 for index in 0..n {
                     response.index = index;
@@ -928,7 +935,7 @@ impl Request {
             let state = &replies[0];
             let message = messages::message(
                 &response.id,
-                MODEL,
+                &response.model,
                 ids.len(),
                 generated,
                 &state.reply,
@@ -1192,15 +1199,27 @@ impl OutputScores {
     }
 }
 
+// Accept the reported name and the checkpoint's own name.
+fn check_model(name: Option<&str>, served: &str) -> Result<()> {
+    if name.is_none_or(|name| name == served || name == MODEL) {
+        return Ok(());
+    }
+    if served == MODEL {
+        bail!("this endpoint serves only {MODEL}");
+    }
+    bail!("this endpoint serves only {served} or {MODEL}")
+}
+
 struct Completion {
     index: usize,
     id: String,
     created: u64,
     chat: bool,
+    model: Arc<str>,
 }
 
 impl Completion {
-    fn new(chat: bool) -> Self {
+    fn new(chat: bool, model: Arc<str>) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let number = NEXT.fetch_add(1, Ordering::Relaxed);
         let created = SystemTime::now()
@@ -1213,6 +1232,7 @@ impl Completion {
             index: 0,
             created,
             chat,
+            model,
         }
     }
 
@@ -1222,7 +1242,7 @@ impl Completion {
             (true, false) => "chat.completion",
             _ => "text_completion",
         };
-        json!({"id":self.id, "object":object, "created":self.created, "model":MODEL,
+        json!({"id":self.id, "object":object, "created":self.created, "model":&*self.model,
             "choices":choices, "usage":usage})
     }
 
@@ -1568,7 +1588,7 @@ mod tests {
             api: Api::OpenAI,
         };
         let mut reply = Reply::new(true, true, vec!["stop".into()]);
-        let response = Completion::new(true);
+        let response = Completion::new(true, MODEL.into());
         let mut scores = OutputScores::new(true, 0);
         let mut sent = Default::default();
         for (id, piece) in [
@@ -1626,6 +1646,93 @@ mod tests {
                     "tool_calls":[{"index":i,"function":{"arguments":fragment}}]
                 })
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn served_name_is_reported_and_both_names_are_accepted() -> Result<()> {
+        let tok = Tekken::fixture()?;
+        let (mut queue, rx) = scheduler::queue_for(1);
+        let send = |queue: &Queue, route: &str, body: Value| -> Result<String> {
+            let mut out = vec![];
+            let request = (
+                route.into(),
+                body.to_string().into(),
+                Client::default(),
+                None,
+            );
+            handle(&tok, queue, Ok(request), &mut out, || Ok(()))?;
+            Ok(String::from_utf8(out)?)
+        };
+        let json_body = |reply: &str| -> Result<Value> {
+            Ok(serde_json::from_str(
+                reply.split_once("\r\n\r\n").unwrap().1,
+            )?)
+        };
+        // Answer one request as the scheduler would. Only the tokens are made up.
+        let generate = |queue: &Queue, route: &str, body: Value| -> Result<String> {
+            thread::scope(|scope| {
+                let worker = scope.spawn(|| send(queue, route, body));
+                let jobs = rx.recv_timeout(Duration::from_secs(10))?;
+                let mut ids = vec![];
+                tok.encode("OK", &mut ids)?;
+                ids.push(EOS);
+                jobs[0].fixture(&ids, 0)?;
+                worker.join().unwrap()
+            })
+        };
+        for (served, error) in [
+            (MODEL, format!("this endpoint serves only {MODEL}")),
+            ("nano", format!("this endpoint serves only nano or {MODEL}")),
+        ] {
+            queue.model = served.into();
+            let models = json_body(&send(&queue, "GET /v1/models", json!({}))?)?;
+            assert_eq!(models["data"][0]["id"], served);
+            for (route, prompt) in [
+                ("POST /tokenize", json!({"prompt":"Hi"})),
+                ("POST /v1/completions", json!({"prompt":"Hi"})),
+                (
+                    "POST /v1/chat/completions",
+                    json!({"messages":[{"role":"user","content":"Hi"}]}),
+                ),
+                ("POST /v1/responses", json!({"input":"Hi"})),
+            ] {
+                let with = |name: Value, stream: bool| {
+                    let mut body = prompt.clone();
+                    body["model"] = name;
+                    if stream {
+                        body["stream"] = json!(true);
+                    }
+                    body
+                };
+                let rejected = send(&queue, route, with(json!("other"), false))?;
+                assert!(rejected.starts_with("HTTP/1.1 400 "), "{route}: {rejected}");
+                assert_eq!(json_body(&rejected)?["error"]["message"], error, "{route}");
+                for name in [json!(served), json!(MODEL), Value::Null] {
+                    if route == "POST /tokenize" {
+                        let reply = send(&queue, route, with(name, false))?;
+                        assert!(reply.starts_with("HTTP/1.1 200 "), "{reply}");
+                        continue;
+                    }
+                    let reply = generate(&queue, route, with(name.clone(), false))?;
+                    assert!(reply.starts_with("HTTP/1.1 200 "), "{route}: {reply}");
+                    assert_eq!(json_body(&reply)?["model"], served, "{route} {name}");
+                    let reply = generate(&queue, route, with(name.clone(), true))?;
+                    let mut reported = 0;
+                    for line in reply.lines().filter_map(|s| s.strip_prefix("data: {")) {
+                        let event: Value = serde_json::from_str(&format!("{{{line}"))?;
+                        // Responses reports the name inside its lifecycle events only.
+                        for model in [&event["model"], &event["response"]["model"]] {
+                            if !model.is_null() {
+                                assert_eq!(model, served, "{route} {name}");
+                                reported += 1;
+                            }
+                        }
+                    }
+                    assert!(reported >= 2, "{route}: {reply}");
+                }
+            }
         }
         Ok(())
     }

@@ -39,6 +39,8 @@ pub struct Decoding {
     pub(crate) seed: u64,
     pub(crate) top_k: i32,
     pub(crate) top_p: f64,
+    // Zero unless the target sampler applies it, see Controls::fast_min_p.
+    pub(crate) min_p: f32,
 }
 
 impl Decoding {
@@ -82,6 +84,7 @@ impl Decoding {
             seed,
             top_k,
             top_p,
+            min_p: 0.,
             min_tokens: 0,
         })
     }
@@ -181,6 +184,7 @@ unsafe extern "C" {
         seed: u64,
         top_k: i32,
         top_p: f64,
+        min_p: f32,
     ) -> *const c_char;
     fn nc_step(handle: *mut c_void, token: u32, result: *mut i32) -> *const c_char;
     fn nc_verify(
@@ -210,6 +214,7 @@ unsafe extern "C" {
         visual: *const u16,
         count: usize,
         cold_pair: bool,
+        min_p: f32,
     ) -> *const c_char;
     fn nc_clone_prefix(
         handle: *mut c_void,
@@ -683,6 +688,7 @@ impl Engine {
                 rows.as_ptr(),
                 positions.len(),
                 mode == PrefillMode::ColdPair && visual.is_none(),
+                decoding.min_p,
             ))?;
         }
         Ok((result >= 0).then_some(result as u32))
@@ -889,6 +895,7 @@ impl Engine {
                 decoding.seed,
                 decoding.top_k,
                 decoding.top_p,
+                decoding.min_p,
             ))?;
         }
         Ok(result as u32)
