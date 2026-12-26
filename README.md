@@ -1232,7 +1232,8 @@ rounded down to 2,048 tokens. Earlier edits can lose reuse. Check
 `nosia_prefix_tail_enabled` to distinguish the two six-bank policies.
 For independent performance trials, `tests/performance.py` and `tests/agents.py`
 recognize `tail`, `split-mtp` and `throughput-split-sparse` (the measured V8
-switches plus split verification).
+switches plus split verification). Both reject a server that runs with
+`NANO_Q8_DECODE`, because it changes the output.
 
 Maintainers can run `./scripts/package.sh` from a clean Git checkout with
 Rust documentation, GNU tar, gzip and binutils installed. Verify both archives,
