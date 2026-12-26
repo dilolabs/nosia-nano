@@ -106,6 +106,26 @@ impl Tekken {
         })
     }
 
+    // The control tokens and one token for each byte, for tests without the checkpoint.
+    #[cfg(test)]
+    pub(crate) fn fixture() -> Result<Self> {
+        let mut pieces: Vec<Arc<[u8]>> = vec![b"[CONTROL]".as_slice().into(); SPECIAL as usize];
+        let mut ids = Ids::with_capacity(256);
+        for byte in 0..=u8::MAX {
+            let piece: Arc<[u8]> = [byte].into();
+            ids.insert(piece.clone(), SPECIAL + u32::from(byte));
+            pieces.push(piece);
+        }
+        Ok(Self {
+            pattern: Regex::new("(?s).+")?,
+            ids,
+            pieces,
+            parsers: OnceLock::new(),
+            parser_init: Mutex::new(()),
+            grammar_cache: GrammarCache::new(0),
+        })
+    }
+
     pub(crate) fn parsers(&self) -> Result<&ParserFactory> {
         if let Some(factory) = self.parsers.get() {
             return Ok(factory);

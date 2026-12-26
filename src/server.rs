@@ -463,12 +463,7 @@ impl Request {
         chat: bool,
         images: &mut Vec<crate::images::Image>,
     ) -> Result<Vec<u32>> {
-        ensure!(
-            self.model
-                .as_deref()
-                .is_none_or(|name| name == served || name == MODEL),
-            "this endpoint serves only {served}"
-        );
+        check_model(self.model.as_deref(), served)?;
         if chat {
             ensure!(self.prompt.is_none(), "expected messages only");
             return self.chat.encode_with_images(
@@ -981,6 +976,17 @@ impl OutputScores {
     }
 }
 
+// Accept the reported name and the checkpoint's own name.
+fn check_model(name: Option<&str>, served: &str) -> Result<()> {
+    if name.is_none_or(|name| name == served || name == MODEL) {
+        return Ok(());
+    }
+    if served == MODEL {
+        bail!("this endpoint serves only {MODEL}");
+    }
+    bail!("this endpoint serves only {served} or {MODEL}")
+}
+
 struct Completion {
     index: usize,
     id: String,
@@ -1395,40 +1401,83 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "set TEKKEN_JSON to NemoChonk Nano's tekken.json"]
     fn served_name_is_reported_and_both_names_are_accepted() -> Result<()> {
-        let path = env::var_os("TEKKEN_JSON").context("set TEKKEN_JSON")?;
-        let tok = Tekken::load(std::path::Path::new(&path))?;
-        let (mut queue, _rx) = scheduler::queue_for(1);
-        let send = |queue: &Queue, route: &str, body: Value| -> Result<(bool, Value)> {
+        let tok = Tekken::fixture()?;
+        let (mut queue, rx) = scheduler::queue_for(1);
+        let send = |queue: &Queue, route: &str, body: Value| -> Result<String> {
             let mut out = vec![];
             let request = (route.into(), body.to_string().into(), Client::default());
             handle(&tok, queue, Ok(request), &mut out, || Ok(()))?;
-            let text = String::from_utf8(out)?;
-            let (headers, body) = text.split_once("\r\n\r\n").unwrap();
-            let ok = headers.starts_with("HTTP/1.1 200 ");
-            Ok((ok, serde_json::from_str(body)?))
+            Ok(String::from_utf8(out)?)
         };
-        for served in [MODEL, "nano"] {
+        let json_body = |reply: &str| -> Result<Value> {
+            Ok(serde_json::from_str(
+                reply.split_once("\r\n\r\n").unwrap().1,
+            )?)
+        };
+        // Answer one request as the scheduler would. Only the tokens are made up.
+        let generate = |queue: &Queue, route: &str, body: Value| -> Result<String> {
+            thread::scope(|scope| {
+                let worker = scope.spawn(|| send(queue, route, body));
+                let jobs = rx.recv_timeout(Duration::from_secs(10))?;
+                let mut ids = vec![];
+                tok.encode("OK", &mut ids)?;
+                ids.push(EOS);
+                jobs[0].fixture(&ids, 0)?;
+                worker.join().unwrap()
+            })
+        };
+        for (served, error) in [
+            (MODEL, format!("this endpoint serves only {MODEL}")),
+            ("nano", format!("this endpoint serves only nano or {MODEL}")),
+        ] {
             queue.model = served.into();
-            let (ok, models) = send(&queue, "GET /v1/models", json!({}))?;
-            assert!(ok);
+            let models = json_body(&send(&queue, "GET /v1/models", json!({}))?)?;
             assert_eq!(models["data"][0]["id"], served);
-            for name in [json!(served), json!(MODEL), Value::Null] {
-                let body = json!({"model":name, "prompt":"Hi"});
-                assert!(send(&queue, "POST /tokenize", body)?.0, "{name}");
+            for (route, prompt) in [
+                ("POST /tokenize", json!({"prompt":"Hi"})),
+                ("POST /v1/completions", json!({"prompt":"Hi"})),
+                (
+                    "POST /v1/chat/completions",
+                    json!({"messages":[{"role":"user","content":"Hi"}]}),
+                ),
+                ("POST /v1/responses", json!({"input":"Hi"})),
+            ] {
+                let with = |name: Value, stream: bool| {
+                    let mut body = prompt.clone();
+                    body["model"] = name;
+                    if stream {
+                        body["stream"] = json!(true);
+                    }
+                    body
+                };
+                let rejected = send(&queue, route, with(json!("other"), false))?;
+                assert!(rejected.starts_with("HTTP/1.1 400 "), "{route}: {rejected}");
+                assert_eq!(json_body(&rejected)?["error"]["message"], error, "{route}");
+                for name in [json!(served), json!(MODEL), Value::Null] {
+                    if route == "POST /tokenize" {
+                        let reply = send(&queue, route, with(name, false))?;
+                        assert!(reply.starts_with("HTTP/1.1 200 "), "{reply}");
+                        continue;
+                    }
+                    let reply = generate(&queue, route, with(name.clone(), false))?;
+                    assert!(reply.starts_with("HTTP/1.1 200 "), "{route}: {reply}");
+                    assert_eq!(json_body(&reply)?["model"], served, "{route} {name}");
+                    let reply = generate(&queue, route, with(name.clone(), true))?;
+                    let mut reported = 0;
+                    for line in reply.lines().filter_map(|s| s.strip_prefix("data: {")) {
+                        let event: Value = serde_json::from_str(&format!("{{{line}"))?;
+                        // Responses reports the name inside its lifecycle events only.
+                        for model in [&event["model"], &event["response"]["model"]] {
+                            if !model.is_null() {
+                                assert_eq!(model, served, "{route} {name}");
+                                reported += 1;
+                            }
+                        }
+                    }
+                    assert!(reported >= 2, "{route}: {reply}");
+                }
             }
-            for route in ["POST /tokenize", "POST /v1/completions"] {
-                let (ok, reply) = send(&queue, route, json!({"model":"other", "prompt":"Hi"}))?;
-                assert!(!ok);
-                assert_eq!(
-                    reply["error"]["message"],
-                    format!("this endpoint serves only {served}")
-                );
-            }
-            let response = Completion::new(true, queue.model.clone());
-            assert_eq!(response.chunk(json!({}), None)["model"], served);
-            assert_eq!(response.envelope(false, vec![], None)["model"], served);
         }
         Ok(())
     }

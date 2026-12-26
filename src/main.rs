@@ -457,18 +457,27 @@ fn main() -> Result<()> {
         }
         return Ok(());
     }
+    // Report bad server settings before reading any model file.
+    let serve = if cmd == "serve" {
+        let port: u16 = args.next().context(HELP)?.parse()?;
+        ensure!(args.next().is_none() && port != 0, HELP);
+        let name = served_name(env::var_os("NANO_SERVED_NAME"))?;
+        Some((
+            port,
+            configured_sessions()?,
+            name,
+            access::Access::from_env()?,
+        ))
+    } else {
+        None
+    };
     let tok = Tekken::load(&dir.join("tekken.json"))?;
     if cmd == "encode" {
         let ids = tok.chat(&args.next().context(HELP)?)?;
         println!("{}", json!(ids));
         return Ok(());
     }
-    if cmd == "serve" {
-        let port: u16 = args.next().context(HELP)?.parse()?;
-        ensure!(args.next().is_none() && port != 0, HELP);
-        let sessions = configured_sessions()?;
-        let name = served_name(env::var_os("NANO_SERVED_NAME"))?;
-        let access = access::Access::from_env()?;
+    if let Some((port, sessions, name, access)) = serve {
         // Check the full long-context budget at startup even for lazy VMM mappings.
         let reserved = if cfg!(feature = "long-context") || cfg!(feature = "paged-context") {
             sessions
