@@ -118,7 +118,11 @@ unsafe extern "C" {
         gb10_projections: bool,
         gb10_decode_attention: bool,
         sparse_w2: bool,
+        variant: i32,
+        precise: i32,
     ) -> *const c_char;
+    #[cfg(test)]
+    fn nc_precise(handle: *mut c_void, mask: i32) -> *const c_char;
     #[cfg(test)]
     fn nc_trials(
         handle: *mut c_void,
@@ -455,6 +459,11 @@ impl Engine {
     }
 
     #[cfg(test)]
+    pub(crate) fn set_precise(&mut self, mask: i32) -> Result<()> {
+        unsafe { check(nc_precise(self.0, mask)) }
+    }
+
+    #[cfg(test)]
     pub(crate) fn set_partial(&mut self, enabled: bool) {
         self.1 = enabled;
     }
@@ -571,6 +580,8 @@ impl Engine {
                 crate::tuning().gb10_projections,
                 crate::tuning().gb10_decode_attention,
                 crate::tuning().gb10_sparse_w2,
+                crate::tuning().q8_decode.variant(),
+                crate::tuning().precise_mask(),
             ))?;
             plan.upload(|offset, bytes| {
                 check(nc_copy(engine.0, offset, bytes.as_ptr(), bytes.len()))

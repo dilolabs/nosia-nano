@@ -1124,3 +1124,162 @@ fn gpu_rates() -> Result<()> {
     }
     Ok(())
 }
+
+// Prefill with passes of step tokens, or the scheduler's own if step is zero. Return the
+// logits of the first token and 48 greedy token IDs. Joined cold pairs need the GB10 switches.
+fn prefill_passes(
+    engine: &mut Engine,
+    ids: &[u32],
+    from: usize,
+    step: usize,
+    gb10: bool,
+) -> Result<(Vec<u32>, Vec<u32>)> {
+    let (mut at, mut token) = (from, None);
+    while at < ids.len() {
+        let end = if step == 0 || from > 0 {
+            crate::scheduler::prefill_end(at, ids.len())
+        } else {
+            (at + step).min(ids.len())
+        };
+        let mode = if from > 0 && at == from {
+            PrefillMode::Resume
+        } else if step == 4096 && gb10 && crate::CONTEXT == 270336 {
+            PrefillMode::ColdPair
+        } else {
+            PrefillMode::Standard
+        };
+        let options = Decoding::default();
+        token = engine.prefill_input(1, (ids, None), options, at..end, mode, &mut [])?;
+        at = end;
+    }
+    let logits = engine.slot_logits(1)?;
+    let mut out = vec![token.unwrap()];
+    while out.len() < 48 {
+        let step = engine.decode_batch(&[1], &out[out.len() - 1..], &[48 - out.len()])?;
+        out.extend(step.into_iter().flatten());
+    }
+    Ok((logits, out))
+}
+
+// The largest pass is 8192 rows in the 270K profile and 4096 in the others.
+fn pass_sizes() -> &'static [usize] {
+    if crate::CONTEXT == 270336 {
+        &[8192, 4096, 0]
+    } else {
+        &[4096, 0]
+    }
+}
+
+// Without the precision switches, prefill and decode must stay as they were before
+// NANO_PRECISE_PREFILL and NANO_Q8_DECODE. The digests come from this same test on
+// commit 6eea08b, with the pinned checkpoint, driver 580.178.04 and CUDA 13.0.
+#[test]
+#[ignore = "exclusive GB10 only: set NANO_TEST_DIR"]
+fn gpu_default_prefill() -> Result<()> {
+    use sha2::{Digest, Sha256};
+    assert_eq!(
+        crate::tuning(),
+        crate::Tuning::default(),
+        "run this test on its own"
+    );
+    let root = PathBuf::from(std::env::var_os("NANO_TEST_DIR").expect("NANO_TEST_DIR"));
+    let tok = Tekken::load(&root.join("tekken.json"))?;
+    let [ids] = tide_inputs(&tok, [16384])?;
+    let mut engine = Engine::load_reserved(&Plan::load(&root)?, 2)?;
+    assert_eq!(engine.variant(), 15);
+    let mut wrong = 0;
+    for (name, fused, all) in [
+        ("off", false, false),
+        ("fused", true, false),
+        ("all", true, true),
+    ] {
+        engine.set_trials(crate::Tuning {
+            fused_prefill: fused,
+            native_expert: all,
+            gb10_kernels: all,
+            shared_int4: all,
+            gb10_pipeline: all,
+            gb10_fusion: all,
+            gb10_projections: all,
+            gb10_decode_attention: all,
+            ..Default::default()
+        })?;
+        for &step in pass_sizes() {
+            if step == 8192 && !all {
+                continue; // these passes need NANO_GB10_FUSION
+            }
+            let (logits, tokens) = prefill_passes(&mut engine, &ids, 0, step, all)?;
+            let digest = |values: &[u32]| {
+                let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+                let hash = Sha256::digest(&bytes);
+                hash[..8]
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>()
+            };
+            let actual = (digest(&logits), digest(&tokens));
+            eprintln!("switches={name} step={step} {actual:?}");
+            wrong += usize::from((actual.0.as_str(), actual.1.as_str()) != BASE_PREFILL);
+        }
+    }
+    assert_eq!(wrong, 0, "default prefill or decode changed");
+    Ok(())
+}
+const BASE_PREFILL: (&str, &str) = ("37dcf5cf288a1178", "9a79bec43789e4af");
+
+// NANO_PRECISE_PREFILL must give the same rows for every pass size, with or
+// without the GB10 switches, and from a checkpoint.
+#[test]
+#[ignore = "exclusive GB10 only: set NANO_TEST_DIR"]
+fn gpu_precise_prefill() -> Result<()> {
+    let root = PathBuf::from(std::env::var_os("NANO_TEST_DIR").expect("NANO_TEST_DIR"));
+    let tok = Tekken::load(&root.join("tekken.json"))?;
+    let mut ids = vec![1];
+    tok.encode(include_str!("scheduler.rs"), &mut ids)?;
+    ids.truncate(16384);
+    assert_eq!(ids.len(), 16384);
+    let settings = |all: bool| crate::Tuning {
+        precise_prefill: true,
+        fused_prefill: all,
+        native_expert: all,
+        gb10_kernels: all,
+        shared_int4: all,
+        gb10_pipeline: all,
+        gb10_fusion: all,
+        gb10_projections: all,
+        gb10_decode_attention: all,
+        ..Default::default()
+    };
+    crate::TUNING
+        .set(settings(true))
+        .expect("run this test on its own");
+    let mut engine = Engine::load_reserved(&Plan::load(&root)?, 2)?;
+    let first = pass_sizes()[0];
+    let expected = prefill_passes(&mut engine, &ids, 0, first, true)?;
+    for &step in &pass_sizes()[1..] {
+        assert!(
+            prefill_passes(&mut engine, &ids, 0, step, true)? == expected,
+            "step {step}"
+        );
+    }
+    // Share the first two windows, then resume with a different suffix.
+    let mut other = ids[..4096].to_vec();
+    other.extend(ids[9000..12001].iter().rev());
+    let cold = prefill_passes(&mut engine, &other, 0, 0, true)?;
+    prefill_passes(&mut engine, &ids[..6000], 0, 0, true)?;
+    assert!(
+        prefill_passes(&mut engine, &other, 4096, 0, true)? == cold,
+        "resumed"
+    );
+
+    engine.set_trials(settings(false))?;
+    assert!(
+        prefill_passes(&mut engine, &ids, 0, 0, false)? == expected,
+        "without GB10 switches"
+    );
+    engine.set_trials(settings(true))?;
+    // The switch must change the prompt path. gpu_default_prefill checks the path without it.
+    engine.set_precise(0)?;
+    assert!(prefill_passes(&mut engine, &ids, 0, first, true)?.0 != expected.0);
+    Ok(())
+}
