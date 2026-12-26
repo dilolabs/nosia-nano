@@ -47,11 +47,14 @@ constexpr int MTP_ROWS = 6, GRAPHS = DRAFT_GRAPH + MTP_ROWS - 1;
 constexpr int SPARSE_DRAFT_GRAPH = GRAPHS; // captured on demand, staged pairs only
 // The strongest requirement in a batch wins. A single filtered row with
 // k > 64 needs the full sort even if all other rows can take the shortcut.
-enum class Filter { Off, Partial, Full };
-constexpr int GRAPH_SETS = 9; // dense, compact sparse, full sparse × three filter paths
+// Both rankings also accept rows that only use min-p.
+enum class Filter { Off, MinP, Partial, Full };
+constexpr int GRAPH_SETS = 12; // dense, compact sparse, full sparse × four filter paths
 static Filter filter_kind(sampling::Options opt, bool partial) {
     if (!opt.filtered())
         return Filter::Off;
+    if (!opt.ranked())
+        return Filter::MinP;
     return partial && opt.top_k >= 1 && opt.top_k <= sampling::max_partial ? Filter::Partial
                                                                            : Filter::Full;
 }
@@ -166,7 +169,8 @@ static cudaError_t sample(Workspace *s, void *scratch, Filter kind) {
     if (filters) {
         filter_rows<Multi><<<1, Batch>>>(s, filters);
         auto rc =
-            sampling::filter(filters, SCRATCH_BYTES, s->logits, Batch, kind == Filter::Partial);
+            sampling::filter(filters, SCRATCH_BYTES, s->logits, Batch, kind == Filter::Partial,
+                             kind == Filter::MinP);
         if (rc != cudaSuccess)
             return rc;
     }
@@ -2089,7 +2093,7 @@ static const char *prefill_rows(Engine *e, const uint32_t *block, int rows, bool
 }
 extern "C" const char *nc_prefill(Engine *e, const uint32_t *ids, size_t n, int mode, int *result,
                                   size_t min_tokens, float *logprobs, float temperature,
-                                  uint64_t seed, int top_k, double top_p) {
+                                  uint64_t seed, int top_k, double top_p, float min_p = 0) {
     e->sessions[0].exact = e->sessions[0].cloned = 0;
     e->sessions[0].pos = 0;
     e->sessions[0].ready = false;
@@ -2099,7 +2103,7 @@ extern "C" const char *nc_prefill(Engine *e, const uint32_t *ids, size_t n, int 
         if (ids[i] >= VOCAB)
             return "invalid token";
     int last = int(n) - 1;
-    sampling::Options sampling{seed, temperature, last, top_k, top_p};
+    sampling::Options sampling{seed, temperature, last, top_k, top_p, min_p};
     e->sessions[0].filter = filter_kind(sampling, e->fast_top_k);
 #ifdef NANO_PAGED_CONTEXT
     auto &primary = e->sessions[0];
@@ -2208,7 +2212,7 @@ extern "C" const char *nc_part(Engine *e, size_t slot, const uint32_t *ids, size
                                float temperature, uint64_t seed, int top_k, double top_p,
                                 size_t stop, const uint32_t *positions = nullptr,
                                 const uint16_t *visual = nullptr, size_t patches = 0,
-                                bool cold_pair = false) {
+                                bool cold_pair = false, float min_p = 0) {
     if (slot >= e->session_limit || !n || n >= CONTEXT || minimum > CONTEXT - n || offset > n ||
         (!resume && offset % WINDOW) || (resume && (!offset || scores)))
         return "invalid prefix segment";
@@ -2285,7 +2289,7 @@ extern "C" const char *nc_part(Engine *e, size_t slot, const uint32_t *ids, size
     }
     if (int(n) > seq.capacity)
         return "prefix exceeds reservation";
-    if (auto *err = bind_prefix(e, seq, start, final, {seed, temperature, int(n) - 1, top_k, top_p}))
+    if (auto *err = bind_prefix(e, seq, start, final, {seed, temperature, int(n) - 1, top_k, top_p, min_p}))
         return err;
     auto *s = seq.ws;
     if (start == end) {
