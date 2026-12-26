@@ -122,42 +122,83 @@ __global__ void latent_rows(BF *x) {
     x[i] = BF(e == 10 ? 0.f : ldexpf(int(value % 2001) - 1000, -12 - e % 5));
 }
 
-// The FP8 projection sums its products in a different order from the BF16
-// reference, so a value at a rounding boundary can move by one FP4 step.
+// Compare the values that the panel stands for with the BF16 reference. The panel supplies
+// its codes and scales, but the reference picks its own scale from its own peak. Also write
+// the reference as MXFP4 values, the W2 input that the panel should hold.
+// Counts: values, values off the reference's own rounding, values beyond the FP4 step.
 __global__ void compare_precise(const Groups *groups, const BF *ref, const uint8_t *panel,
-                                int *counts) {
+                                BF *rounded, int *counts) {
     if (blockIdx.x >= groups->size)
         return;
     Group g = groups->tiles[blockIdx.x];
     int total = 0, moved = 0, wrong = 0;
     for (int i = threadIdx.x; i < g.count * 128; i += blockDim.x) {
         int assign = i / 128, block = i % 128, stripe = block / 4, warp = block % 4;
-        auto *x = ref + groups->slots[g.begin + assign] * 4096 + block * 32;
+        int offset = groups->slots[g.begin + assign] * 4096 + block * 32;
+        auto *x = ref + offset;
         auto *base = panel + (blockIdx.x * 32 + stripe) * expert_stripe;
         float peak = 0;
         for (int j = 0; j < 32; j++)
             peak = fmaxf(peak, float(x[j]));
-        unsigned e = base[1024 + 4 * assign + warp];
-        int want = cold_experts::exponent(peak);
-        float scale = ldexpf(1, int(e) - 127);
-        // A peak at a power of two may select either neighbouring scale.
-        if (abs(int(e) - want) > 1)
-            ++wrong;
-        for (int j = 0; j < 32; j += 2) {
+        // The smallest power of two that keeps the peak within the largest code, 6.
+        float unit = 0;
+        if (peak > 0)
+            for (unit = 0x1p-126f; 6 * unit < peak;)
+                unit *= 2;
+        float scale = ue8m0(base[1024 + 4 * assign + warp]);
+        for (int j = 0; j < 32; j++) {
             uint8_t code = base[assign * 64 + 16 * (j / 8) + 4 * warp + j % 8 / 2];
-            float2 got = native_pair(code);
-            auto expected = [&](float v) {
-                return static_cast<float2>(__nv_fp4x2_e2m1(make_float2(v / scale, 0.f))).x;
-            };
-            float a = e ? expected(float(x[j])) : 0.f, b = e ? expected(float(x[j + 1])) : 0.f;
-            total += 2;
-            moved += (a != got.x) + (b != got.y);
-            wrong += (fabsf(a - got.x) > 2) + (fabsf(b - got.y) > 2);
+            float2 pair = native_pair(code);
+            float got = (j % 2 ? pair.y : pair.x) * scale;
+            float value = float(x[j]), v = unit ? value / unit : 0.f;
+            float want = static_cast<float2>(__nv_fp4x2_e2m1(make_float2(v, 0.f))).x * unit;
+            rounded[offset + j] = BF(want);
+            // Half the distance between codes, and the BF16 rounding of the reference.
+            float step = v > 4 ? 1.f : v > 2 ? 0.5f : 0.25f;
+            ++total;
+            moved += got != want;
+            wrong += !(fabsf(got - value) <= step * unit + peak / 128);
         }
     }
     atomicAdd(counts, total);
     atomicAdd(counts + 1, moved);
     atomicAdd(counts + 2, wrong);
+}
+
+// W2 of the panel against the BF16 kernel on the rounded reference.
+__global__ void compare_down(const BF *ref, const BF *out, int assignments, int *counts) {
+    int row = blockIdx.x;
+    if (row >= assignments)
+        return;
+    __shared__ float peaks[256];
+    float peak = 0;
+    for (int i = threadIdx.x; i < 768; i += 256)
+        peak = fmaxf(peak, fabsf(float(ref[row * 768 + i])));
+    peaks[threadIdx.x] = peak;
+    __syncthreads();
+    for (int i = 0; i < 256; i++)
+        peak = fmaxf(peak, peaks[i]);
+    int total = 0, moved = 0, wrong = 0;
+    for (int i = threadIdx.x; i < 768; i += 256) {
+        float a = float(ref[row * 768 + i]), b = float(out[row * 768 + i]);
+        ++total;
+        moved += a != b;
+        // One BF16 step, and the order of the sums where they cancel.
+        wrong += !(fabsf(a - b) <= fabsf(a) / 64 + peak / 4096);
+    }
+    atomicAdd(counts, total);
+    atomicAdd(counts + 1, moved);
+    atomicAdd(counts + 2, wrong);
+}
+
+// A kernel that is off by one scale step everywhere: consistent codes, doubled values.
+__global__ void double_scales(const Groups *groups, uint8_t *panel) {
+    int stripe = blockIdx.x;
+    if (stripe / 32 >= groups->size)
+        return;
+    int assign = threadIdx.x / 4;
+    if (assign < groups->tiles[stripe / 32].count)
+        panel[stripe * expert_stripe + 1024 + threadIdx.x]++;
 }
 
 struct Test {
@@ -310,26 +351,61 @@ struct Test {
             printf("%d: %d panels, last expert 511\n", n, tiles);
     }
 
+    struct Counts {
+        int total, moved, wrong;
+    };
+    template <class F> Counts count(F &&launch) {
+        auto *device = allocate<int>(3);
+        Counts result;
+        assert(!cudaMemset(device, 0, sizeof(Counts)));
+        launch(device);
+        assert(!cudaGetLastError());
+        assert(!cudaMemcpy(&result, device, sizeof(result), cudaMemcpyDeviceToHost));
+        assert(!cudaFree(device));
+        return result;
+    }
+
     void compare_fp8(int n) {
-        auto *latent = allocate<BF>(n * 768), *mid = allocate<BF>(size_t(n) * 10 * 4096);
+        const int slots = n * 10, tiles = group_limit(n);
+        auto *latent = allocate<BF>(n * 768), *mid = allocate<BF>(size_t(slots) * 4096);
+        auto *rounded = allocate<BF>(size_t(slots) * 4096);
+        auto *expected = allocate<BF>(slots * 768), *out = allocate<BF>(slots * 768);
         auto *packed = allocate<uint8_t>(n * precise_pitch);
-        auto *panel = allocate<uint8_t>(group_limit(n) * expert_panel);
-        auto *counts = allocate<int>(3);
-        assert(!cudaMemset(counts, 0, 3 * sizeof(int)));
+        auto *panel = allocate<uint8_t>(tiles * expert_panel);
         group_routes<16><<<1, 512>>>(routes, groups, n);
         latent_rows<<<n * 3, 256>>>(latent);
         quant_precise<<<(n * 3 + 1) / 2, 128>>>(latent, packed, n);
-        cold_experts::up<true><<<dim3(1, group_limit(n), 32), 128>>>(w, s, packed, groups, panel);
+        cold_experts::up<true><<<dim3(1, tiles, 32), 128>>>(w, s, packed, groups, panel);
         prompt_mx<<<n * 6, 128>>>(latent);
-        grouped_mv<false><<<dim3(1, group_limit(n), 64), 128>>>(w, s, latent, groups, mid, 4096,
-                                                                768);
-        compare_precise<<<group_limit(n), 256>>>(groups, mid, panel, counts);
-        int result[3];
-        assert(!cudaGetLastError());
-        assert(!cudaMemcpy(result, counts, sizeof(result), cudaMemcpyDeviceToHost));
-        fprintf(stderr, "FP8 W1 rows=%d values=%d moved=%d wrong=%d\n", n, result[0], result[1], result[2]);
-        assert(result[0] == n * 10 * 4096 && !result[2] && result[1] < result[0] / 1000);
-        for (void *p : {(void *)latent, (void *)mid, (void *)packed, (void *)panel, (void *)counts})
+        grouped_mv<false><<<dim3(1, tiles, 64), 128>>>(w, s, latent, groups, mid, 4096, 768);
+        auto first = [&] {
+            return count([&](int *counts) {
+                compare_precise<<<tiles, 256>>>(groups, mid, panel, rounded, counts);
+            });
+        };
+        auto second = [&] {
+            return count([&](int *counts) {
+                cold_experts::down<<<dim3(6, tiles), 128>>>(w + bytes, s + bytes / 16, panel, groups,
+                                                            out);
+                compare_down<<<slots, 256>>>(expected, out, slots, counts);
+            });
+        };
+        const auto up = first();
+        grouped_mv<true><<<dim3(1, tiles, 12), 128>>>(w + bytes, s + bytes / 16, rounded, groups,
+                                                      expected, 768, 4096);
+        const auto down = second();
+        printf("FP8 rows=%d: W1 values=%d moved=%d wrong=%d, W2 values=%d moved=%d wrong=%d\n", n,
+               up.total, up.moved, up.wrong, down.total, down.moved, down.wrong);
+        assert(up.total == slots * 4096 && !up.wrong && up.moved < up.total / 1000);
+        assert(down.total == slots * 768 && !down.wrong);
+        // Negative control: one scale step too many must fail in both projections.
+        double_scales<<<tiles * 32, 64>>>(groups, panel);
+        const auto up_off = first(), down_off = second();
+        printf("FP8 rows=%d, scales off by one step: W1 wrong=%d, W2 wrong=%d\n", n, up_off.wrong,
+               down_off.wrong);
+        assert(up_off.wrong > up.total / 10 && down_off.wrong > down.total / 4);
+        for (void *p : {(void *)latent, (void *)mid, (void *)rounded, (void *)expected, (void *)out,
+                        (void *)packed, (void *)panel})
             assert(!cudaFree(p));
     }
 

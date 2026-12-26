@@ -234,6 +234,7 @@ VARIANTS["throughput-split-sparse"] = {
 VARIANTS["tail"] = {"nosia_prefix_tail_enabled": 1}
 # No workload here sends min_p, so this only checks that the switch changes nothing else.
 VARIANTS["fast-min-p"] = {"nosia_fast_min_p_enabled": 1}
+VARIANTS["precise-prefill"] = {"nosia_precise_prefill_enabled": 1}
 
 
 def verify_switches(version, switches, variant):

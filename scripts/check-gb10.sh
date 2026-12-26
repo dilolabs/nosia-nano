@@ -30,3 +30,10 @@ for test in test_filter test_advanced test_pairs test_cache test_prompt test_dec
     done
 done
 bash scripts/check-paged.sh
+# These load the full checkpoint, one process each.
+for test in gpu_default_prefill gpu_precise_prefill; do
+    for features in "" long-context paged-context; do
+        NANO_ISOLATED_GPU=1 cargo test --release --frozen --features "$features" "gpu_tests::$test" -- \
+            --ignored --exact --test-threads=1
+    done
+done
