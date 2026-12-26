@@ -180,7 +180,7 @@ void check_partial(Filters *ws, float *scores, Candidate *scratch, int *out, int
 }
 
 // Check the tokens kept on every path that accepts min-p against a CPU sort.
-void check_min_p(Filters *ws, float *scores, int n) {
+void check_min_p(Filters *ws, float *scores, Candidate *scratch, int *out, int n) {
     enum Path { Sorted, Partial, Unranked };
     cudaGraphExec_t graphs[] = {capture(ws, scores, n), capture(ws, scores, n, true),
                                 capture(ws, scores, n, false, true)};
@@ -257,15 +257,44 @@ void check_min_p(Filters *ws, float *scores, int n) {
     for (int i = 0; i < n; ++i)
         set(i, limits[i], i % 2 ? 5000 : VOCAB, 0.2 + 0.1 * i, 0.5f * (i % 4 + 1), i % 2);
     check(Sorted);
-    // Broken rows keep an open cut: the draw reports the invalid scores.
-    std::fill_n(logits.data(), VOCAB, -INFINITY);
-    CHECK(cudaMemcpy(scores, logits.data(), VOCAB * sizeof(float), cudaMemcpyHostToDevice));
-    set(0, 0.005f);
-    CHECK(cudaMemcpy(ws->rows, rows, sizeof(FilterRow), cudaMemcpyHostToDevice));
-    for (auto path : {Unranked, Partial, Sorted}) {
+    // The draw must report an invalid score anywhere in its row, also far outside the kept
+    // tokens, and the other rows must still get a token that min-p keeps.
+    std::fill(logits.begin(), logits.end(), -4.f);
+    for (int i = 0; i < n; ++i) {
+        logits[i * VOCAB + 7] = 12.f;
+        set(i, 0.005f);
+    }
+    CHECK(cudaMemcpy(ws->rows, rows, n * sizeof(FilterRow), cudaMemcpyHostToDevice));
+    const auto valid = logits;
+    auto tokens = [&](Path path) {
+        CHECK(cudaMemcpy(scores, logits.data(), logits.size() * sizeof(float),
+                         cudaMemcpyHostToDevice));
+        std::vector<int> token(n, 7); // the greedy choice, as argmax leaves it
+        CHECK(cudaMemcpy(out, token.data(), n * sizeof(int), cudaMemcpyHostToDevice));
         CHECK(cudaGraphLaunch(graphs[path], cudaStreamPerThread));
+        draw_rows<false><<<dim3(blocks, n), 256>>>(scores, ws, scratch, out);
+        draw_rows<true><<<dim3(1, n), 256>>>(scores, ws, scratch, out);
+        CHECK(cudaMemcpy(token.data(), out, n * sizeof(int), cudaMemcpyDeviceToHost));
+        return token;
+    };
+    for (auto path : {Unranked, Partial, Sorted}) {
+        logits = valid;
+        assert(tokens(path) == std::vector<int>(n, 7));
+        const int bad = n - 1;
+        auto expected = std::vector<int>(n, 7);
+        expected[bad] = -1;
+        for (float score : {NAN, INFINITY, -INFINITY})
+            for (int id : {0, 8, VOCAB / 2 + 5, VOCAB - 1}) {
+                logits = valid;
+                logits[bad * VOCAB + id] = score;
+                assert(tokens(path) == expected);
+            }
+        // Without any valid score the cut stays open.
+        logits = valid;
+        std::fill_n(logits.data() + bad * VOCAB, VOCAB, -INFINITY);
+        assert(tokens(path) == expected);
         Candidate cut;
-        CHECK(cudaMemcpy(&cut, ws->cuts, sizeof(cut), cudaMemcpyDeviceToHost));
+        CHECK(cudaMemcpy(&cut, ws->cuts + bad, sizeof(cut), cudaMemcpyDeviceToHost));
         assert(cut.score == -INFINITY && cut.id == VOCAB);
     }
     for (auto graph : graphs)
@@ -370,7 +399,7 @@ int main() {
     for (int width = 1; width <= n; ++width)
         check_partial(ws, scores, scratch, out, width);
     for (int width : {1, 2, n})
-        check_min_p(ws, scores, width);
+        check_min_p(ws, scores, scratch, out, width);
     std::printf("Filters: %.4f vs 0.625; full/partial top-k, seeded draws, nucleus, mixed rows, "
                 "EOS, ties, min-p, errors and replay OK\n",
                 double(hits) / draws);
