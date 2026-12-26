@@ -382,6 +382,22 @@ struct Engine {
     bool gb10_projections = false;
     bool gb10_decode_attention = false;
     bool parallel_suffix = false;
+    // Prompt projections that keep BF16 on the FP4 path. Bits: 1 shared FFN,
+    // 2 dense FFN, 4 GDP Q/K/V, 8 GDP gate and output, 16 attention query and
+    // output, 32 FP8 inputs for the first expert projection.
+    int precise = 0;
+    bool low_prefill(int i, int j) const {
+        char kind = layer[i].kind;
+        int group = kind == 'E' ? 1 : kind == '-' ? 2 : kind == '*' ? 16 : j <= 6 ? 4 : 8;
+        return dense[i][j].values && !(precise & group);
+    }
+    // Whether the residual row before layer i is read as FP4, and as BF16.
+    bool low_row(int i) const {
+        return low_prefill(i, 4) || (layer[i].kind == 'M' && low_prefill(i, 15));
+    }
+    bool full_row(int i) const {
+        return layer[i].kind == 'M' || layer[i].kind == '*' || !low_prefill(i, 4);
+    }
     int group_trial = 0;
     Filter filter = Filter::Off;
     cudaError_t sampling_error = cudaSuccess;
@@ -400,7 +416,8 @@ struct Engine {
     cudaGraphExec_t *graph = nullptr;
     int8_t *quantized = nullptr;
     Packed packed[74][20], classifier, fusion;
-    // Bits: classifier shortlist, FFN, GDP Q/K/V, remaining projections.
+    // Bits: classifier shortlist, FFN, GDP Q/K/V, then the GDP gate and output with the
+    // attention query and output. The routed experts have no bit.
     int variant = 15;
     ::low::Matrix compact[72][16]{}, vocab{};
     Mode mode = Bf16;
@@ -875,13 +892,16 @@ struct Engine {
         gemm.project(weight(w[12]), nullptr, 768, D, false, nullptr, prompt->shortcut);
         if (gemm.status != CUBLAS_STATUS_SUCCESS)
             return;
+        const bool sharp = fast && (precise & 32);
         int grouping = fast ? expert_grouping(n) : 0;
         if (grouping)
             // The input to W1 is packed into low only after the scatter has finished.
             route_tiles::launch(grouping, n, r->route, g, reinterpret_cast<int *>(prompt->low));
         else
             group_routes<<<1, 512>>>(r->route, g, n);
-        if (fast)
+        if (sharp)
+            quant_precise<<<(n * 3 + 1) / 2, 128>>>(prompt->result, prompt->low, n);
+        else if (fast)
             quant_expert<768><<<n * 3, 128>>>(prompt->result, prompt->low);
         const bool cold = fast && gb10_kernels && cold_pass(n, gemm.cold_pair);
         const bool panels = grouping && cold;
@@ -892,9 +912,9 @@ struct Engine {
         }
         if (fast) {
             auto *bytes = reinterpret_cast<uint8_t *>(r->intermediate);
-            if (panels)
+            if (panels || sharp)
                 prefill_trial::panels(n, base + w[15], base + w[16], base + w[17], base + w[18],
-                                      prompt->low, g, bytes, prompt->result);
+                                      prompt->low, g, bytes, prompt->result, sharp);
             else {
                 int grid = cold_pass(n, gemm.cold_pair) && grouping ? 9 : group_trial;
                 prefill_trial::project(grid, n, base + w[15], base + w[16], base + w[17],
@@ -982,10 +1002,11 @@ struct Engine {
                     BF *dst = y == r->update || y == r->gate ? prompt->update : prompt->result;
                     if (y == r->update || y == r->gate || y == r->extra)
                         y = nullptr;
-                    if (fast && dense[i][j].values)
+                    if (fast && low_prefill(i, j))
                         gemm.low_project(dense[i][j], y, rows, width, dst);
                     else
-                        gemm.project(weight(w[j]), y, rows, width, full, dst);
+                        gemm.project(weight(w[j]), y, rows, width, full, dst, nullptr,
+                                     fast && dense[i][j].values);
                 } else if (compressed && q.data) {
                     int group = (l.kind == 'E' || l.kind == '-') ? 2
                                 : (l.kind == 'M' && j <= 6)      ? 4
@@ -1014,7 +1035,7 @@ struct Engine {
                 if (!i)
                     normalize(prompt->input);
                 width = D;
-                if (fast && (!i || !fuse))
+                if (fast && (!i || !fuse) && low_row(i))
                     gemm.quantize(D);
                 if (!i && shortcut)
                     norm<D><<<n, 256>>>(r->streams, weight(shortcut[8]), weight(shortcut[9]),
@@ -1120,14 +1141,15 @@ struct Engine {
                     } else if (prefill_recurrence(prompt->gdp, r->v, prompt->coeff, state, r->mixed,
                                                   n, saved, cudaStreamPerThread, values))
                         return CUBLAS_STATUS_EXECUTION_FAILED;
-                    int packing = fast && gb10_fusion ? gate_packing::mode(n) : 0;
+                    const bool low_output = fast && low_prefill(i, 7);
+                    int packing = low_output && gb10_fusion ? gate_packing::mode(n) : 0;
                     if (packing)
                         gemm.low_input = gate_packing::launch(packing, n, r->mixed, prompt->update,
                                                               weight(w[16]), prompt->low);
                     else {
                         prompt_gate<<<24 * n, 64>>>(r->mixed, prompt->update, weight(w[16]),
                                                     prompt->input);
-                        if (fast)
+                        if (low_output)
                             gemm.quantize(1536);
                     }
                     width = 1536;
@@ -1156,8 +1178,8 @@ struct Engine {
                 if (fast) {
                     // K and V are cached, so Q can keep the BF16 projection buffer.
                     project(4, nullptr, 4096);
-                    auto output = dense[i][7].values ? AttentionOutput::Projection
-                                                     : AttentionOutput::Rows;
+                    const bool low_output = low_prefill(i, 7);
+                    auto output = low_output ? AttentionOutput::Projection : AttentionOutput::Rows;
                     Nvfp4 attention_input{};
                     if (shorts)
                         shorts->attend(gemm, prompt->result, prompt->input, l.slot);
@@ -1170,7 +1192,9 @@ struct Engine {
                     else
                         gemm.attend(prompt->result, kv, prompt->input, position);
                     width = 4096;
-                    if (attention_input.values)
+                    if (!low_output)
+                        prompt_mx<<<n * width / 128, 128>>>(prompt->input);
+                    else if (attention_input.values)
                         gemm.low_input = attention_input;
                     else if (gb10_kernels && n >= 2048)
                         gemm.low_input =
@@ -1191,7 +1215,7 @@ struct Engine {
                 if constexpr (block) {
                     project(4, nullptr, hidden);
                     width = hidden;
-                    if (fast)
+                    if (fast && low_prefill(i, 5))
                         gemm.low_input =
                             gb10_kernels && n >= 2048
                                 ? packing::launch<4, true, true>(prompt->result, prompt->low, n,
@@ -1245,8 +1269,11 @@ struct Engine {
                     l.kind == 'E' ? prompt->result : nullptr, i < 71 ? weight(next.w[0]) : nullptr,
                     i < 71 ? weight(next.w[1]) : nullptr, prompt->input, next.kind,
                     route ? weight(route[8]) : nullptr, route ? weight(route[9]) : nullptr,
-                    prompt->shortcut, fuse ? prompt->low : nullptr,
-                    reuse_index ? dsa->normed : nullptr);
+                    prompt->shortcut,
+                    fuse && i < 71 && (low_row(i + 1) || (reuse_index && next.kind == '*'))
+                        ? prompt->low
+                        : nullptr,
+                    reuse_index ? dsa->normed : nullptr, i < 71 && full_row(i + 1));
             } else {
                 write_stream<<<dim3(D / 256, 3, n), 256>>>(r->streams, weight(w[2]), weight(w[3]),
                                                            r->update,
@@ -1329,11 +1356,18 @@ extern "C" const char *nc_reclaim(Engine *e, size_t slot, bool cached) {
     return err;
 }
 #endif
+// Rust declares the same list in src/engine.rs, and nothing checks the order. New arguments
+// have no defaults, so that every call has to name them.
 extern "C" const char *nc_open(Engine **handle, size_t bytes, const Layer *layers,
                                const uint64_t *top, size_t context, size_t reserved, int banks,
                                bool tail_checkpoints, bool fast_top_k, bool fused_prefill, bool native_expert,
                                bool gb10_kernels, bool shared_int4, bool pipeline, bool gb10_fusion,
-                               bool gb10_projections, bool gb10_decode_attention) {
+                               bool gb10_projections, bool gb10_decode_attention,
+                               int variant, int precise) {
+    if (variant < 0 || variant > 15)
+        return "invalid precision variant";
+    if (precise < 0 || precise > 63)
+        return "invalid precise prefill mask";
     if (context != CONTEXT || !reserved || reserved > MAX_SESSIONS ||
         (banks != 2 && banks != SNAPSHOTS) || (tail_checkpoints && banks != SNAPSHOTS))
         return "invalid cache configuration";
@@ -1360,6 +1394,8 @@ extern "C" const char *nc_open(Engine **handle, size_t bytes, const Layer *layer
     e->gb10_fusion = gb10_fusion;
     e->gb10_projections = gb10_projections;
     e->gb10_decode_attention = gb10_decode_attention;
+    e->variant = variant;
+    e->precise = precise;
     std::memcpy(e->layer, layers, sizeof(e->layer));
     std::memcpy(e->top, top, sizeof(e->top));
     size_t extra = e->layout();
@@ -1572,6 +1608,16 @@ extern "C" const char *nc_trials(Engine *e, bool fast_top_k, bool fused_prefill,
         e->gb10_decode_attention = gb10_decode_attention;
         return nc_configure(e, e->variant);
     }
+    return nullptr;
+}
+// Offline comparison only, between complete, cold sets of requests.
+extern "C" const char *nc_precise(Engine *e, int mask) {
+    if (mask < 0 || mask > 63)
+        return "invalid precise prefill mask";
+    if (e->pending)
+        return "pending speculative commit";
+    TRY(cudaStreamSynchronize(cudaStreamPerThread));
+    e->precise = mask;
     return nullptr;
 }
 extern "C" const char *nc_pair_limit(Engine *e, int limit) {
