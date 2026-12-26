@@ -532,7 +532,10 @@ impl Request {
         }
         self.controls.validate()?;
         let generated_scores = self.generated_scores(chat)?;
-        let decoding = Decoding::new(self.temperature, self.seed, self.top_k, self.top_p)?;
+        let mut decoding = Decoding::new(self.temperature, self.seed, self.top_k, self.top_p)?;
+        if crate::tuning().fast_min_p {
+            self.controls.fast_min_p(&mut decoding);
+        }
         let score = self.score_prompt();
         ensure!(
             !chat || !(self.echo || score),

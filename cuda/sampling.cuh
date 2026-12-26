@@ -9,8 +9,10 @@ struct Options {
     int start; // Position of the final prompt token, predicting output token zero.
     int top_k = VOCAB;
     double top_p = 1;
+    float min_p = 0;
+    __host__ __device__ bool ranked() const { return top_k < VOCAB || top_p < 1; }
     __host__ __device__ bool filtered() const {
-        return temperature > 0 && (top_k < VOCAB || top_p < 1);
+        return temperature > 0 && (ranked() || min_p > 0);
     }
 };
 struct Candidate {

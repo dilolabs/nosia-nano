@@ -58,6 +58,7 @@ struct Tuning {
     sparse_draft: bool,
     partial: bool,
     fast_top_k: bool,
+    fast_min_p: bool,
     fused_prefill: bool,
     native_expert: bool,
     gb10_kernels: bool,
@@ -115,6 +116,7 @@ impl Tuning {
             sparse_draft,
             partial: flag("NANO_PARTIAL_TOP_K")?,
             fast_top_k: flag("NANO_FAST_TOP_K")?,
+            fast_min_p: flag("NANO_FAST_MIN_P")?,
             fused_prefill: flag("NANO_FUSED_PREFILL")?,
             native_expert: flag("NANO_NATIVE_EXPERT")?,
             gb10_kernels: flag("NANO_GB10_KERNELS")?,
@@ -477,7 +479,10 @@ fn main() -> Result<()> {
     let mut submit = |mut req: Request| -> Result<()> {
         req.mode.get_or_insert(default_mode);
         req.validate_output()?;
-        let decoding = Decoding::new(req.temperature, req.seed, req.top_k, req.top_p)?;
+        let mut decoding = Decoding::new(req.temperature, req.seed, req.top_k, req.top_p)?;
+        if tuning().fast_min_p {
+            req.controls.fast_min_p(&mut decoding);
+        }
         let ids = req.tokens(&tok)?;
         let grammar = grammar::Grammar::compile(&tok, req.controls.response_format.as_ref(), None)?;
         ensure!(
@@ -715,6 +720,23 @@ mod tests {
         );
         for bad in ["", "2", "false", "-1", " 1"] {
             assert!(parse(bad).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn fast_min_p_is_an_explicit_server_option() -> Result<()> {
+        let parse = |v: &str| Tuning::parse(|k| (k == "NANO_FAST_MIN_P").then(|| v.to_owned()));
+        assert_eq!(parse("0")?, Tuning::default());
+        assert_eq!(
+            parse("1")?,
+            Tuning {
+                fast_min_p: true,
+                ..Default::default()
+            }
+        );
+        for bad in ["", "2", "true", "-1", " 1"] {
+            assert!(parse(bad).is_err(), "accepted {bad:?}");
         }
         Ok(())
     }
