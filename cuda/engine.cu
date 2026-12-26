@@ -416,7 +416,8 @@ struct Engine {
     cudaGraphExec_t *graph = nullptr;
     int8_t *quantized = nullptr;
     Packed packed[74][20], classifier, fusion;
-    // Bits: classifier shortlist, FFN, GDP Q/K/V, remaining projections.
+    // Bits: classifier shortlist, FFN, GDP Q/K/V, then the GDP gate and output with the
+    // attention query and output. The routed experts have no bit.
     int variant = 15;
     ::low::Matrix compact[72][16]{}, vocab{};
     Mode mode = Bf16;

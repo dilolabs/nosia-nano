@@ -1177,6 +1177,11 @@ fn pass_sizes() -> &'static [usize] {
 #[ignore = "exclusive GB10 only: set NANO_TEST_DIR"]
 fn gpu_default_prefill() -> Result<()> {
     use sha2::{Digest, Sha256};
+    assert_eq!(
+        crate::tuning(),
+        crate::Tuning::default(),
+        "run this test on its own"
+    );
     let root = PathBuf::from(std::env::var_os("NANO_TEST_DIR").expect("NANO_TEST_DIR"));
     let tok = Tekken::load(&root.join("tekken.json"))?;
     let [ids] = tide_inputs(&tok, [16384])?;

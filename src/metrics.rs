@@ -238,7 +238,8 @@ impl Metrics {
             "nosia_precise_prefill_enabled",
             u8::from(settings.precise_prefill)
         );
-        // Bits: head shortlist, FFN, mixer Q/K/V, remaining projections.
+        // Bits: head shortlist, FFN, mixer Q/K/V, then the mixer gate and output with the
+        // attention query and output. The routed experts have no bit.
         metric!(
             gauge,
             "nosia_decode_int4_groups",

@@ -956,10 +956,12 @@ and run `NANO_ISOLATED_GPU=1 cargo test --release --locked gpu_tests:: -- --igno
 cloned continuations at 883, 2,047 and 2,051 tokens. It checks the logits,
 32 generated token IDs and the number of draft tokens proposed and accepted.
 
+Two tests need a process of their own, so add `--skip gpu_default_prefill
+--skip gpu_precise_prefill` to the command above and run each as
+`scripts/check-gb10.sh` does, on every profile.
 `gpu_tests::gpu_default_prefill` compares prefill logits and 48 tokens with
 digests from the commit before the precision switches. `gpu_tests::gpu_precise_prefill`
 checks `NANO_PRECISE_PREFILL` across pass sizes, checkpoints and GB10 switches.
-Run each in its own process, as `scripts/check-gb10.sh` does on every profile.
 
 The `scheduler::gpu_tests::constrained_ids_match_single_step` test loads
 the checkpoint and compares raw IDs at fixed seeds across single-step,
