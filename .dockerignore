@@ -6,6 +6,7 @@
 !cuda/engine.cu
 !src/*.rs
 !test_sessions.py
+!tests/startup.rs
 !LICENSE
 !NOTICE
 !THIRD_PARTY_NOTICES.md

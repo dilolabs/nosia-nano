@@ -48,7 +48,7 @@ path. Update clients using the old default port `18765` to `8888`.
 - `nosia-nano uninstall` removes the service and program, keeping models,
   configuration and keys.
 
-Optionally set `NANO_PORT`, `NANO_BIND` and `NANO_SESSIONS` in
+Optionally set `NANO_PORT`, `NANO_BIND`, `NANO_SESSIONS` and `NANO_SERVED_NAME` in
 `~/.config/nosia-nano/service.env` (one `NAME=value` per line), then restart.
 Off loopback, set `NANO_API_KEY_FILE` or `NANO_CLIENT_KEYS_FILE` to an
 absolute [key file](#authentication) path.
@@ -351,6 +351,12 @@ subset of the OpenAI API, with [up to four choices](#multiple-choices).
 Pass `stream: true` for SSE. Use distinct `cache_salt` values to isolate
 prefix reuse. Send the headers and body within 30 seconds; long generations
 can continue beyond this deadline.
+
+Set `NANO_SERVED_NAME` to report another model name in `/v1/models` and in
+replies, for clients with a fixed model name. Requests can use this name or
+`mistralai/NemoChonk-Nano-95B-A7B-Preview`; any other name is rejected. Use
+printable ASCII characters without spaces. Leave it unset for the benchmark
+clients in `tests/`, which expect the default name in replies.
 
 ### Image attachments
 
