@@ -385,7 +385,24 @@ struct Engine {
     bool gb10_fusion = false;
     bool gb10_projections = false;
     bool gb10_decode_attention = false;
+    bool sparse_w2 = false; // fixed at load: the copies are part of the layout
     bool parallel_suffix = false;
+    // Prompt projections that keep BF16 on the FP4 path. Bits: 1 shared FFN,
+    // 2 dense FFN, 4 GDP Q/K/V, 8 GDP gate and output, 16 attention query and
+    // output, 32 FP8 inputs for the first expert projection.
+    int precise = 0;
+    bool low_prefill(int i, int j) const {
+        char kind = layer[i].kind;
+        int group = kind == 'E' ? 1 : kind == '-' ? 2 : kind == '*' ? 16 : j <= 6 ? 4 : 8;
+        return dense[i][j].values && !(precise & group);
+    }
+    // Whether the residual row before layer i is read as FP4, and as BF16.
+    bool low_row(int i) const {
+        return low_prefill(i, 4) || (layer[i].kind == 'M' && low_prefill(i, 15));
+    }
+    bool full_row(int i) const {
+        return layer[i].kind == 'M' || layer[i].kind == '*' || !low_prefill(i, 4);
+    }
     int group_trial = 0;
     Filter filter = Filter::Off;
     cudaError_t sampling_error = cudaSuccess;
@@ -399,12 +416,14 @@ struct Engine {
     cublasHandle_t handle = nullptr;
     cublasLtHandle_t lt = nullptr;
     uint8_t *low = nullptr;
+    uint8_t *w2_columns[74]{}; // sparse_w2::pack of w[17], w[18]
     Nvfp4 dense[72][16];
     // Single BF16/Q8, verification of 2..VERIFY rows, then draft steps.
     cudaGraphExec_t *graph = nullptr;
     int8_t *quantized = nullptr;
     Packed packed[74][20], classifier, fusion;
-    // Bits: classifier shortlist, FFN, GDP Q/K/V, remaining projections.
+    // Bits: classifier shortlist, FFN, GDP Q/K/V, then the GDP gate and output with the
+    // attention query and output. The routed experts have no bit.
     int variant = 15;
     ::low::Matrix compact[72][16]{}, vocab{};
     Mode mode = Bf16;
@@ -504,6 +523,12 @@ struct Engine {
             vocab = ::low::pack(weight(top[3]), reinterpret_cast<uint8_t *>(quantized + used),
                                 VOCAB, D);
         used += ::low::bytes(VOCAB, D);
+        for (int i = 0; i < 74; i++)
+            if (sparse_w2 && layer[i].kind == 'E') {
+                used = (used + 127) & ~size_t(127);
+                w2_columns[i] = quantized ? reinterpret_cast<uint8_t *>(quantized + used) : nullptr;
+                used += 512 * ::sparse_w2::stride;
+            }
         return used;
     }
 
@@ -675,8 +700,9 @@ struct Engine {
 
     // The full decoder and single-row draft use the same packed expert panels.
     // Keep the original launch grids for each so the reference is unchanged.
-    void expert_pair(const uint64_t *w, const Route *routes, float *latent, float *intermediate,
+    void expert_pair(int index, const Route *routes, float *latent, float *intermediate,
                      float *bank, int batch, bool draft) {
+        const uint64_t *w = layer[index].w;
         const bool single = draft && batch == 1;
         dim3 up = single ? dim3(512, 10) : dim3(32, 10 * batch, 16);
         dim3 down = single ? dim3(96, 10) : dim3(4, 10 * batch, 24);
@@ -691,8 +717,12 @@ struct Engine {
                 expert_mv<false, true><<<up, 256, 0, side.at>>>(
                     base + w[15], base + w[16], latent, routes, intermediate, 4096, 768);
             }
-            expert_mv<true, true><<<down, 256, 0, side.at>>>(
-                base + w[17], base + w[18], intermediate, routes, bank, 768, 4096);
+            if (auto *columns = w2_columns[index])
+                ::sparse_w2::project<4><<<dim3(3, 10 * batch), 256, 0, side.at>>>(
+                    columns, intermediate, routes, bank);
+            else
+                expert_mv<true, true><<<down, 256, 0, side.at>>>(
+                    base + w[17], base + w[18], intermediate, routes, bank, 768, 4096);
         } else {
             expert_mv<false><<<up, 256>>>(base + w[15], base + w[16], latent, routes,
                                           intermediate, 4096, 768);
@@ -751,7 +781,7 @@ struct Engine {
         compressed_mv<Batch, true>(packed[73][4], r->x, r->ff, 4096, D);
         compressed_mv<Batch, true, true>(packed[73][5], r->ff, r->update, D, 4096);
         decode_route<Batch>(w, r, s->errors.draft, gb10_kernels);
-        expert_pair(w, r->route, r->latent, r->intermediate, r->bank, Batch, true);
+        expert_pair(73, r->route, r->latent, r->intermediate, r->bank, Batch, true);
         decode_latent(r->bank, r->route, weight(w[13]), r->latent, Batch, gb10_fusion);
         decode_expand<Batch>(w, r, gb10_kernels);
         add_residual<<<Batch * D / 256, 256>>>(r->streams, r->update, r->extra);
@@ -879,13 +909,16 @@ struct Engine {
         gemm.project(weight(w[12]), nullptr, 768, D, false, nullptr, prompt->shortcut);
         if (gemm.status != CUBLAS_STATUS_SUCCESS)
             return;
+        const bool sharp = fast && (precise & 32);
         int grouping = fast ? expert_grouping(n) : 0;
         if (grouping)
             // The input to W1 is packed into low only after the scatter has finished.
             route_tiles::launch(grouping, n, r->route, g, reinterpret_cast<int *>(prompt->low));
         else
             group_routes<<<1, 512>>>(r->route, g, n);
-        if (fast)
+        if (sharp)
+            quant_precise<<<(n * 3 + 1) / 2, 128>>>(prompt->result, prompt->low, n);
+        else if (fast)
             quant_expert<768><<<n * 3, 128>>>(prompt->result, prompt->low);
         const bool cold = fast && gb10_kernels && cold_pass(n, gemm.cold_pair);
         const bool panels = grouping && cold;
@@ -896,9 +929,9 @@ struct Engine {
         }
         if (fast) {
             auto *bytes = reinterpret_cast<uint8_t *>(r->intermediate);
-            if (panels)
+            if (panels || sharp)
                 prefill_trial::panels(n, base + w[15], base + w[16], base + w[17], base + w[18],
-                                      prompt->low, g, bytes, prompt->result);
+                                      prompt->low, g, bytes, prompt->result, sharp);
             else {
                 int grid = cold_pass(n, gemm.cold_pair) && grouping ? 9 : group_trial;
                 prefill_trial::project(grid, n, base + w[15], base + w[16], base + w[17],
@@ -986,10 +1019,11 @@ struct Engine {
                     BF *dst = y == r->update || y == r->gate ? prompt->update : prompt->result;
                     if (y == r->update || y == r->gate || y == r->extra)
                         y = nullptr;
-                    if (fast && dense[i][j].values)
+                    if (fast && low_prefill(i, j))
                         gemm.low_project(dense[i][j], y, rows, width, dst);
                     else
-                        gemm.project(weight(w[j]), y, rows, width, full, dst);
+                        gemm.project(weight(w[j]), y, rows, width, full, dst, nullptr,
+                                     fast && dense[i][j].values);
                 } else if (compressed && q.data) {
                     int group = (l.kind == 'E' || l.kind == '-') ? 2
                                 : (l.kind == 'M' && j <= 6)      ? 4
@@ -1018,7 +1052,7 @@ struct Engine {
                 if (!i)
                     normalize(prompt->input);
                 width = D;
-                if (fast && (!i || !fuse))
+                if (fast && (!i || !fuse) && low_row(i))
                     gemm.quantize(D);
                 if (!i && shortcut)
                     norm<D><<<n, 256>>>(r->streams, weight(shortcut[8]), weight(shortcut[9]),
@@ -1034,7 +1068,7 @@ struct Engine {
                 if (paired && gb10_kernels && native_expert && side.stream) {
                     if (side.run(sampling_error, [&] {
                         decode_route<Batch>(shortcut, r, s->errors.target, true);
-                        expert_pair(shortcut, r->route, r->latent, r->intermediate, r->bank, Batch,
+                        expert_pair(i + 1, r->route, r->latent, r->intermediate, r->bank, Batch,
                                     false);
                         decode_latent(r->bank, r->route, weight(shortcut[13]), r->latent, n, true);
                         decode_expand<Batch>(shortcut, r, true);
@@ -1124,14 +1158,15 @@ struct Engine {
                     } else if (prefill_recurrence(prompt->gdp, r->v, prompt->coeff, state, r->mixed,
                                                   n, saved, cudaStreamPerThread, values))
                         return CUBLAS_STATUS_EXECUTION_FAILED;
-                    int packing = fast && gb10_fusion ? gate_packing::mode(n) : 0;
+                    const bool low_output = fast && low_prefill(i, 7);
+                    int packing = low_output && gb10_fusion ? gate_packing::mode(n) : 0;
                     if (packing)
                         gemm.low_input = gate_packing::launch(packing, n, r->mixed, prompt->update,
                                                               weight(w[16]), prompt->low);
                     else {
                         prompt_gate<<<24 * n, 64>>>(r->mixed, prompt->update, weight(w[16]),
                                                     prompt->input);
-                        if (fast)
+                        if (low_output)
                             gemm.quantize(1536);
                     }
                     width = 1536;
@@ -1160,8 +1195,8 @@ struct Engine {
                 if (fast) {
                     // K and V are cached, so Q can keep the BF16 projection buffer.
                     project(4, nullptr, 4096);
-                    auto output = dense[i][7].values ? AttentionOutput::Projection
-                                                     : AttentionOutput::Rows;
+                    const bool low_output = low_prefill(i, 7);
+                    auto output = low_output ? AttentionOutput::Projection : AttentionOutput::Rows;
                     Nvfp4 attention_input{};
                     if (shorts)
                         shorts->attend(gemm, prompt->result, prompt->input, l.slot);
@@ -1174,7 +1209,9 @@ struct Engine {
                     else
                         gemm.attend(prompt->result, kv, prompt->input, position);
                     width = 4096;
-                    if (attention_input.values)
+                    if (!low_output)
+                        prompt_mx<<<n * width / 128, 128>>>(prompt->input);
+                    else if (attention_input.values)
                         gemm.low_input = attention_input;
                     else if (gb10_kernels && n >= 2048)
                         gemm.low_input =
@@ -1195,7 +1232,7 @@ struct Engine {
                 if constexpr (block) {
                     project(4, nullptr, hidden);
                     width = hidden;
-                    if (fast)
+                    if (fast && low_prefill(i, 5))
                         gemm.low_input =
                             gb10_kernels && n >= 2048
                                 ? packing::launch<4, true, true>(prompt->result, prompt->low, n,
@@ -1229,7 +1266,7 @@ struct Engine {
                         // Interleave expert slots by weight footprint. W2
                         // rows are over five times wider, so use smaller
                         // panels to preserve L2 reuse for shared experts.
-                        expert_pair(w, r->route, r->latent, r->intermediate, r->bank, Batch, false);
+                        expert_pair(i, r->route, r->latent, r->intermediate, r->bank, Batch, false);
                         decode_latent(r->bank, r->route, weight(w[13]), r->latent, n,
                                       compressed && gb10_fusion);
                         decode_expand<Batch>(w, r, gb10_kernels && compressed);
@@ -1249,8 +1286,11 @@ struct Engine {
                     l.kind == 'E' ? prompt->result : nullptr, i < 71 ? weight(next.w[0]) : nullptr,
                     i < 71 ? weight(next.w[1]) : nullptr, prompt->input, next.kind,
                     route ? weight(route[8]) : nullptr, route ? weight(route[9]) : nullptr,
-                    prompt->shortcut, fuse ? prompt->low : nullptr,
-                    reuse_index ? dsa->normed : nullptr);
+                    prompt->shortcut,
+                    fuse && i < 71 && (low_row(i + 1) || (reuse_index && next.kind == '*'))
+                        ? prompt->low
+                        : nullptr,
+                    reuse_index ? dsa->normed : nullptr, i < 71 && full_row(i + 1));
             } else {
                 write_stream<<<dim3(D / 256, 3, n), 256>>>(r->streams, weight(w[2]), weight(w[3]),
                                                            r->update,
@@ -1294,11 +1334,12 @@ static MemoryBudget memory_budget(size_t bytes, size_t extra, size_t fp4, size_t
 // Host-only estimate from validated tensor metadata. Neither sizing pass
 // launches a kernel before the corresponding destination has been allocated.
 extern "C" const char *nc_memory_budget(size_t bytes, const Layer *layers, size_t sessions, int banks,
-                                        MemoryBudget *out) {
+                                        bool sparse_w2, MemoryBudget *out) {
     constexpr size_t server_limit = CONTEXT == 524288 ? 4 : MAX_SESSIONS;
     if (!sessions || sessions > server_limit || (banks != 2 && banks != SNAPSHOTS))
         return "invalid cache configuration";
     Engine sizes{};
+    sizes.sparse_w2 = sparse_w2;
     std::memcpy(sizes.layer, layers, sizeof(sizes.layer));
     *out = memory_budget(bytes, sizes.layout(), sizes.dense_layout(), sessions, banks);
     return nullptr;
@@ -1333,11 +1374,20 @@ extern "C" const char *nc_reclaim(Engine *e, size_t slot, bool cached) {
     return err;
 }
 #endif
+// Rust declares the same list in src/engine.rs, and nothing checks the order. New arguments
+// have no defaults, so that every call has to name them.
 extern "C" const char *nc_open(Engine **handle, size_t bytes, const Layer *layers,
                                const uint64_t *top, size_t context, size_t reserved, int banks,
                                bool tail_checkpoints, bool fast_top_k, bool fused_prefill, bool native_expert,
                                bool gb10_kernels, bool shared_int4, bool pipeline, bool gb10_fusion,
-                               bool gb10_projections, bool gb10_decode_attention) {
+                               bool gb10_projections, bool gb10_decode_attention,
+                               bool sparse_w2, int variant, int precise) {
+    if (variant < 0 || variant > 15)
+        return "invalid precision variant";
+    if (precise < 0 || precise > 63)
+        return "invalid precise prefill mask";
+    if (sparse_w2 && !native_expert)
+        return "sparse W2 requires native experts";
     if (context != CONTEXT || !reserved || reserved > MAX_SESSIONS ||
         (banks != 2 && banks != SNAPSHOTS) || (tail_checkpoints && banks != SNAPSHOTS))
         return "invalid cache configuration";
@@ -1364,6 +1414,9 @@ extern "C" const char *nc_open(Engine **handle, size_t bytes, const Layer *layer
     e->gb10_fusion = gb10_fusion;
     e->gb10_projections = gb10_projections;
     e->gb10_decode_attention = gb10_decode_attention;
+    e->sparse_w2 = sparse_w2;
+    e->variant = variant;
+    e->precise = precise;
     std::memcpy(e->layer, layers, sizeof(e->layer));
     std::memcpy(e->top, top, sizeof(e->top));
     size_t extra = e->layout();
@@ -1441,6 +1494,19 @@ extern "C" const char *nc_prepare(Engine *e) {
         }
     }
     e->layout();
+    if (e->sparse_w2) {
+        auto *invalid = static_cast<int *>(e->scratch);
+        TRY(cudaMemsetAsync(invalid, 0, sizeof(int), cudaStreamPerThread));
+        for (int i = 0; i < 74; i++)
+            if (e->w2_columns[i])
+                sparse_w2::pack<<<dim3(64, 512), 256>>>(
+                    e->base + e->layer[i].w[17], e->base + e->layer[i].w[18], e->w2_columns[i],
+                    invalid);
+        int found;
+        TRY(cudaMemcpy(&found, invalid, sizeof(found), cudaMemcpyDeviceToHost));
+        if (found)
+            return "sparse W2 requires finite expert scales";
+    }
     e->dense_layout();
     TRY(cudaGetLastError());
     TRY(cudaDeviceSynchronize());
@@ -1576,6 +1642,16 @@ extern "C" const char *nc_trials(Engine *e, bool fast_top_k, bool fused_prefill,
         e->gb10_decode_attention = gb10_decode_attention;
         return nc_configure(e, e->variant);
     }
+    return nullptr;
+}
+// Offline comparison only, between complete, cold sets of requests.
+extern "C" const char *nc_precise(Engine *e, int mask) {
+    if (mask < 0 || mask > 63)
+        return "invalid precise prefill mask";
+    if (e->pending)
+        return "pending speculative commit";
+    TRY(cudaStreamSynchronize(cudaStreamPerThread));
+    e->precise = mask;
     return nullptr;
 }
 extern "C" const char *nc_pair_limit(Engine *e, int limit) {

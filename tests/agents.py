@@ -12,7 +12,7 @@ from urllib.parse import urlparse
 
 from advanced import CHAT, CHAT_BODY, EXPECTED, FORMAT, SCHEMA
 from nano_http import BASE, send
-from performance import VARIANTS, verify_switches
+from performance import INT4_GROUPS, VARIANTS, is_switch, verify_switches
 
 STAGES = {
     "compile": "nosia_grammar_compile_seconds",
@@ -106,9 +106,7 @@ def check_settings(mode, values):
     variant = "default" if mode == "reference" else mode
     settings = {}
     for key, value in values.items():
-        if key.startswith("nosia_") and (
-            key.endswith("_enabled") or key == "nosia_grammar_cache_mib"
-        ):
+        if is_switch(key):
             assert value == int(value)
             settings[key] = int(value)
     verify_switches("Nosia Nano 7.4.0", settings, variant)
@@ -222,6 +220,8 @@ def compare(reference, candidate):
         ("throughput-joined", "throughput-attention"),
         ("throughput-joined-sparse", "throughput-attention-sparse"),
         ("throughput-attention", "throughput-attention-sparse"),
+        ("native-expert", "sparse-w2"),
+        ("throughput-attention", "throughput-attention-w2"),
     }
     assert reference.get("context") == candidate.get("context")
     assert reference["cases"] and reference["cases"].keys() == candidate["cases"].keys()
@@ -271,6 +271,9 @@ def self_test():
         "throughput-split-sparse",
         "tail",
         "fast-min-p",
+        "precise-prefill",
+        "sparse-w2",
+        "throughput-attention-w2",
     ):
         trial = {**dict.fromkeys(REQUIRED, 0), **VARIANTS[mode]}
         assert check_settings(mode, trial) == trial
@@ -285,6 +288,8 @@ def self_test():
             "nosia_split_mtp_enabled",
             "nosia_prefix_tail_enabled",
             "nosia_fast_min_p_enabled",
+            "nosia_precise_prefill_enabled",
+            "nosia_gb10_sparse_w2_enabled",
             "nosia_sparse_draft_enabled",
         ):
             for value in (1 - trial.get(flag, 0), 0.5):
@@ -293,6 +298,17 @@ def self_test():
                 except (ValueError, AssertionError):
                     continue
                 raise AssertionError("incorrect kernel mode accepted")
+
+    for mode in ("reference", "default", "precise-prefill"):
+        flags = VARIANTS["default" if mode == "reference" else mode]
+        trial = {**dict.fromkeys(REQUIRED, 0), **flags, INT4_GROUPS: 15}
+        assert check_settings(mode, trial) == trial
+        for groups in (5, 1):
+            try:
+                check_settings(mode, {**trial, INT4_GROUPS: groups})
+            except ValueError:
+                continue
+            raise AssertionError("8-bit decode accepted")
 
     def frame(delta, reason=None):
         data = {"choices": [{"delta": delta, "finish_reason": reason}]}
@@ -353,6 +369,8 @@ def self_test():
     compare(joined, attention)
     compare(joined_sparse, attention_sparse)
     compare(attention, attention_sparse)
+    compare({**base, "mode": "native-expert"}, {**base, "mode": "sparse-w2"})
+    compare(attention, {**base, "mode": "throughput-attention-w2"})
     for wrong in (False, 0, 7):
         try:
             compare(

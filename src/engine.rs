@@ -117,7 +117,12 @@ unsafe extern "C" {
         gb10_fusion: bool,
         gb10_projections: bool,
         gb10_decode_attention: bool,
+        sparse_w2: bool,
+        variant: i32,
+        precise: i32,
     ) -> *const c_char;
+    #[cfg(test)]
+    fn nc_precise(handle: *mut c_void, mask: i32) -> *const c_char;
     #[cfg(test)]
     fn nc_trials(
         handle: *mut c_void,
@@ -153,6 +158,7 @@ unsafe extern "C" {
         layers: *const Layer,
         sessions: usize,
         banks: i32,
+        sparse_w2: bool,
         out: *mut MemoryBudget,
     ) -> *const c_char;
     #[cfg(feature = "paged-context")]
@@ -360,6 +366,7 @@ pub fn memory_budget(plan: &Plan, sessions: usize) -> Result<MemoryBudget> {
             plan.layers.as_ptr(),
             sessions,
             crate::tuning().banks() as i32,
+            crate::tuning().gb10_sparse_w2,
             &mut budget,
         ))?;
     }
@@ -449,6 +456,11 @@ impl Engine {
                 settings.gb10_decode_attention,
             ))
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_precise(&mut self, mask: i32) -> Result<()> {
+        unsafe { check(nc_precise(self.0, mask)) }
     }
 
     #[cfg(test)]
@@ -567,6 +579,9 @@ impl Engine {
                 crate::tuning().gb10_fusion,
                 crate::tuning().gb10_projections,
                 crate::tuning().gb10_decode_attention,
+                crate::tuning().gb10_sparse_w2,
+                crate::tuning().q8_decode.variant(),
+                crate::tuning().precise_mask(),
             ))?;
             plan.upload(|offset, bytes| {
                 check(nc_copy(engine.0, offset, bytes.as_ptr(), bytes.len()))

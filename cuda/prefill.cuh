@@ -258,10 +258,10 @@ inline Nvfp4 prepare_prompt_stream(int n, BF *streams, const BF *write, const BF
                                    const BF *update, const BF *extra, const BF *read,
                                    const BF *weight, BF *input, char next, const BF *route_read,
                                    const BF *route_weight, BF *shortcut, uint8_t *low = nullptr,
-                                   BF *index = nullptr) {
+                                   BF *index = nullptr, bool full = false) {
     if (low && read) {
         auto out = fp4_layout(low, n, D);
-        BF *side = next == 'E' || next == '-' ? nullptr : input;
+        BF *side = full || (next != 'E' && next != '-') ? input : nullptr;
         if (index && next == '*')
             prompt_stream<true, true><<<n, 256>>>(streams, write, keep, update, extra, read, weight,
                                                   side, true, route_read, route_weight, shortcut,
@@ -280,6 +280,12 @@ inline Nvfp4 prepare_prompt_stream(int n, BF *streams, const BF *write, const BF
 __global__ void prompt_activation(const BF *projected, BF *input) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     input[i] = BF(warp_mx(activation<false>(float(projected[i]))));
+}
+
+// Attention writes BF16 rows. Round them like the output projection's input.
+__global__ void prompt_mx(BF *x) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    x[i] = BF(warp_mx(float(x[i])));
 }
 
 __global__ void prompt_gate(const float *mixed, const BF *gate, const BF *weight, BF *out) {
@@ -468,6 +474,38 @@ template <int Cols> __global__ void quant_expert(const BF *x, uint8_t *out) {
     out[dst] = __nv_fp4x2_e2m1(make_float2(a * inv, b * inv)).__x;
 }
 
+// E4M3 values and UE8M0 scales for the first expert projection. A 128-element
+// stripe gives each lane of a quad the eight K values that it owns in each of
+// the four MX groups, as in the packed weights.
+constexpr int precise_pitch = 768 + 32;
+__global__ void quant_precise(const BF *x, uint8_t *out, int rows) {
+    int word = blockIdx.x * 128 + threadIdx.x;
+    int row = word / 192, i = word % 192;
+    // An odd row count ends inside the last block, between two warps.
+    if (row >= rows)
+        return;
+    out += row * precise_pitch;
+    float v[4], peak = 0;
+#pragma unroll
+    for (int j = 0; j < 4; j++) {
+        v[j] = float(x[4 * word + j]);
+        peak = fmaxf(peak, fabsf(v[j]));
+    }
+#pragma unroll
+    for (int d = 4; d; d >>= 1)
+        peak = fmaxf(peak, __shfl_xor_sync(0xffffffff, peak, d));
+    unsigned e = (__float_as_uint(peak / 448.f) + 0x7fffffU) >> 23;
+    if (!(i % 8))
+        out[768 + i / 8] = e;
+    float inv = e ? __uint_as_float((254u - e) << 23) : 0.f;
+    unsigned bits = 0;
+#pragma unroll
+    for (int j = 0; j < 4; j++)
+        bits |= unsigned(__nv_fp8_e4m3(v[j] * inv).__x) << (8 * j);
+    int dst = i / 32 * 32 + i % 8 / 2 * 8 + i / 8 % 4 * 2 + i % 2;
+    memcpy(__builtin_assume_aligned(out + 4 * dst, 4), &bits, 4);
+}
+
 __device__ inline uint4 expert_fragment(const uint8_t *ptr) {
     uint4 p;
     memcpy(&p, __builtin_assume_aligned(ptr, 16), 16);
@@ -501,6 +539,25 @@ __device__ __forceinline__ void expert_mma(float (&v)[4], uint4 a, uint4 b, uint
         : "r"(a.z), "r"(b.z), "r"(a.w), "r"(b.w), "r"(u.z), "r"(u.w), "r"(sa), "r"(sb));
 }
 
+// Four E2M1 codes are exact in E4M3: 0, 0.5, 1, 1.5, 2, 3, 4, 6 and the sign.
+__device__ __forceinline__ unsigned expert_e4m3(unsigned codes) {
+    unsigned sign = (codes & 8) << 4 | (codes & 0x80) << 8 | (codes & 0x800) << 12 |
+                    (codes & 0x8000) << 16;
+    return __byte_perm(0x3c383000u, 0x4c484440u, codes & 0x7777) | sign;
+}
+
+// One K=32 product covers one MX group on both sides.
+template <int Group>
+__device__ __forceinline__ void precise_mma(float (&v)[4], uint2 a, uint2 b, unsigned w,
+                                            unsigned sa, unsigned sb) {
+    asm("mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.e4m3."
+        "e4m3.f32.ue8m0 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%12,0}, {%11}, {%12,0};"
+        : "+f"(v[0]), "+f"(v[1]), "+f"(v[2]), "+f"(v[3])
+        : "r"(a.x), "r"(b.x), "r"(a.y), "r"(b.y), "r"(expert_e4m3(w)), "r"(expert_e4m3(w >> 16)),
+          "r"(sa), "r"(sb), "n"(Group));
+}
+
 // Each lane has one byte from each of four MMAs. Transpose the 4x4 bytes
 // within a quad so that lane j stores the entire word from MMA j.
 __device__ __forceinline__ unsigned expert_word(unsigned a, int sub) {
@@ -529,6 +586,8 @@ __device__ __forceinline__ unsigned exponent(float peak) {
 
 // A warp owns 16 assignments (operand A) by 32 features (operand B).
 // Each quad can quantize one complete MX group without a block transpose.
+// Precise takes the activations of quant_precise.
+template <bool Precise = false>
 __global__ void up(const uint8_t *__restrict__ w, const uint8_t *__restrict__ scales,
                    const uint8_t *__restrict__ x, const Groups *__restrict__ groups,
                    uint8_t *__restrict__ out) {
@@ -546,22 +605,35 @@ __global__ void up(const uint8_t *__restrict__ w, const uint8_t *__restrict__ sc
     // Fill short panels from token zero. Only live slots scatter in W2.
     int lo = r < g.count ? groups->slots[g.begin + r] : 0;
     int hi = r + 8 < g.count ? groups->slots[g.begin + r + 8] : 0;
-    auto *p = x + lo / 10 * expert_pitch(cols);
-    auto *q = x + hi / 10 * expert_pitch(cols);
-    auto *s = (sub % 2 ? q : p) + cols / 2;
-    p += sub * 16;
-    q += sub * 16;
+    constexpr int pitch = Precise ? precise_pitch : expert_pitch(cols);
+    constexpr int values = Precise ? 32 : 16;
+    auto *p = x + lo / 10 * pitch;
+    auto *q = x + hi / 10 * pitch;
+    auto *s = (sub % 2 ? q : p) + (Precise ? cols : cols / 2);
+    p += sub * values;
+    q += sub * values;
     float v[4][4] = {};
 #pragma unroll
     for (int k = 0; k < cols / 128; k++) {
-        uint4 a = expert_fragment(p + k * 64);
-        uint4 b = expert_fragment(q + k * 64);
+        uint4 a = expert_fragment(p + k * 4 * values);
+        uint4 b = expert_fragment(q + k * 4 * values);
+        uint4 c{}, d{};
+        if constexpr (Precise) {
+            c = expert_fragment(p + k * 128 + 16);
+            d = expert_fragment(q + k * 128 + 16);
+        }
         unsigned sa = expert_scales(s + k * 4);
 #pragma unroll
         for (int j = 0; j < 4; j++) {
             uint4 u = expert_fragment(w + j * 4 * cols + k * 512);
             unsigned sb = expert_scales(scales + j * (cols / 4) + k * 32);
-            expert_mma(v[j], a, b, u, sa, sb);
+            if constexpr (Precise) {
+                precise_mma<0>(v[j], {a.x, a.y}, {b.x, b.y}, u.x, sa, sb);
+                precise_mma<1>(v[j], {a.z, a.w}, {b.z, b.w}, u.y, sa, sb);
+                precise_mma<2>(v[j], {c.x, c.y}, {d.x, d.y}, u.z, sa, sb);
+                precise_mma<3>(v[j], {c.z, c.w}, {d.z, d.w}, u.w, sa, sb);
+            } else
+                expert_mma(v[j], a, b, u, sa, sb);
         }
     }
 #pragma unroll
@@ -817,11 +889,13 @@ constexpr bool linear(int v) { return v == 7 || v == 9; }
 constexpr bool vector(int v) { return v == 8 || v == 9; }
 
 inline void panels(int n, const uint8_t *w1, const uint8_t *s1, const uint8_t *w2,
-                   const uint8_t *s2, const uint8_t *x, const Groups *groups, uint8_t *mid, BF *y) {
+                   const uint8_t *s2, const uint8_t *x, const Groups *groups, uint8_t *mid, BF *y,
+                   bool precise = false) {
     int tiles = group_limit(n);
+    auto *up = precise ? cold_experts::up<true> : cold_experts::up<false>;
     // Visit adjacent groups for each W1 stripe. W2 shares weights across
     // adjacent panels of the same expert within each of six output stripes.
-    cold_experts::up<<<dim3(1, tiles, 32), 128>>>(w1, s1, x, groups, mid);
+    up<<<dim3(1, tiles, 32), 128>>>(w1, s1, x, groups, mid);
     cold_experts::down<<<dim3(6, tiles), 128>>>(w2, s2, mid, groups, y);
 }
 
@@ -1133,12 +1207,14 @@ struct Gemm {
         cast_rows<<<(k * n + 255) / 256, 256>>>(x, p->input, n * k);
     }
     void project(const BF *w, float *out, int rows, int k, bool full = false, BF *dst = nullptr,
-                 const BF *src = nullptr) {
+                 const BF *src = nullptr, bool windows = false) {
         if (status != CUBLAS_STATUS_SUCCESS)
             return;
         // Keep the original cuBLAS reductions for DSA weights, GDP decay
         // and the 128-column index keys (which change at 8192 rows).
-        int step = rows <= 24 ? WINDOW : rows == 128 ? PAIR_ROWS : n;
+        // The large matrices of the FP4 path use one window at a time, so a
+        // joined pass gives the same rows as separate windows.
+        int step = rows <= 24 || windows ? WINDOW : rows == 128 ? PAIR_ROWS : n;
         // Keep the serial cuBLAS shape for BF16 as well: even one changed
         // router score can change the next layer.
         for (int i = 0, part = 0; i < n && status == CUBLAS_STATUS_SUCCESS; i += step) {

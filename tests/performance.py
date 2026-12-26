@@ -234,6 +234,26 @@ VARIANTS["throughput-split-sparse"] = {
 VARIANTS["tail"] = {"nosia_prefix_tail_enabled": 1}
 # No workload here sends min_p, so this only checks that the switch changes nothing else.
 VARIANTS["fast-min-p"] = {"nosia_fast_min_p_enabled": 1}
+VARIANTS["sparse-w2"] = {
+    **VARIANTS["native-expert"],
+    "nosia_gb10_sparse_w2_enabled": 1,
+}
+VARIANTS["throughput-attention-w2"] = {
+    **VARIANTS["throughput-attention"],
+    **VARIANTS["sparse-w2"],
+}
+VARIANTS["precise-prefill"] = {"nosia_precise_prefill_enabled": 1}
+
+# NANO_Q8_DECODE changes the output, so no variant uses it. Builds with this gauge must
+# report every INT4 group; older reports don't have it.
+INT4_GROUPS = "nosia_decode_int4_groups"
+ALL_INT4 = 15
+
+
+def is_switch(name):
+    return name.startswith("nosia_") and (
+        name.endswith("_enabled") or name in ("nosia_grammar_cache_mib", INT4_GROUPS)
+    )
 
 
 def verify_switches(version, switches, variant):
@@ -242,6 +262,12 @@ def verify_switches(version, switches, variant):
         require(not switches and variant == "default", "unexpected switches on 7.3.0")
         return
     require(REQUIRED <= switches.keys(), "missing performance switches")
+    switches = dict(switches)
+    groups = switches.pop(INT4_GROUPS, ALL_INT4)
+    require(
+        type(groups) is int and groups == ALL_INT4,
+        "benchmarks need NANO_Q8_DECODE=0",
+    )
     for key, value in switches.items():
         require(
             (key.endswith("_enabled") or key == "nosia_grammar_cache_mib")
@@ -308,12 +334,7 @@ def metrics(http):
                 require(name not in samples, f"duplicate metric: {name}")
                 samples[name] = value
     # 7.3 has six fixed snapshot banks and no gauge. Newer builds can vary it.
-    switches = {
-        k: int(v)
-        for k, v in samples.items()
-        if k.startswith("nosia_")
-        and (k.endswith("_enabled") or k == "nosia_grammar_cache_mib")
-    }
+    switches = {k: int(v) for k, v in samples.items() if is_switch(k)}
     if not switches:
         samples.setdefault(GAUGES["snapshots_per_session"], "6")
     stats = {"switches": switches}
@@ -685,6 +706,10 @@ def compare(ref, new, targets=None, variant="default"):
     require(
         ref["variant"] == "default", "reference must use the default configuration"
     )
+    require(
+        protocol == 2 or ref["settings"]["snapshots_per_session"] == 6,
+        "reference must keep six snapshots per session",
+    )
     require(new["variant"] == variant, "different variant under test")
     targets = targets or CASES
     require(set(targets) <= set(CASES), "unknown target")
@@ -965,6 +990,13 @@ def self_test():
     validate(tuned, set())
     with test.assertRaisesRegex(ValueError, "default configuration"):
         compare(tuned, later)
+    # NANO_PREFIX_POLICY=last keeps two snapshots and is not the default.
+    last = [deepcopy(report) for report in (base, later)]
+    for report in last:
+        report["settings"]["snapshots_per_session"] = 2
+        validate(report, set())
+    with test.assertRaisesRegex(ValueError, "six snapshots"):
+        compare(*last)
     for fault in (
         "hidden pairs",
         "missing sparse",
@@ -991,6 +1023,20 @@ def self_test():
     for batch in [declared["warmup"], *declared["series"][0], *declared["series"][1]]:
         batch["schema"]["metrics"].update(proposed=25, accepted=23)
     test.assertEqual(compare(ref, declared, variant="pairs")["verdict"], "pass")
+    # Any Q8 mask fails, whatever the declared variant. A report without the gauge is older.
+    for mode in ("default", "precise-prefill"):
+        candidate = deepcopy(new)
+        candidate["variant"] = mode
+        candidate["switches"].update(VARIANTS[mode])
+        test.assertNotIn(INT4_GROUPS, candidate["switches"])
+        validate(candidate, set())
+        candidate["switches"][INT4_GROUPS] = ALL_INT4
+        validate(candidate, set())
+        test.assertEqual(compare(ref, candidate, variant=mode)["verdict"], "pass")
+        for groups in (5, 1, 0, True, 15.0, None):
+            candidate["switches"][INT4_GROUPS] = groups
+            with test.assertRaisesRegex(ValueError, "NANO_Q8_DECODE"):
+                validate(candidate, set())
     for mode, control, flag in (
         ("kernels", new, "nosia_gb10_kernels_enabled"),
         ("gb10", declared, "nosia_gb10_kernels_enabled"),
