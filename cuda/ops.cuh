@@ -932,8 +932,9 @@ namespace sparse_w2 {
 constexpr int cols = 4096, rows = 768;
 constexpr size_t scales_at = size_t(cols) * (rows / 2), stride = scales_at + cols / 32 * rows;
 
-// From w and scales after pack_experts<4096>. Grid: (any, experts).
-__global__ void pack(const uint8_t *w, const uint8_t *scales, uint8_t *out) {
+// From w and scales after pack_experts<4096>. Grid: (any, experts). A 0xFF scale is a
+// NaN that project would skip with an empty word, so report it in invalid.
+__global__ void pack(const uint8_t *w, const uint8_t *scales, uint8_t *out, int *invalid) {
     size_t e = blockIdx.y;
     auto *words = reinterpret_cast<const uint32_t *>(w + e * rows * (cols / 2));
     scales += e * rows * (cols / 32);
@@ -950,13 +951,18 @@ __global__ void pack(const uint8_t *w, const uint8_t *scales, uint8_t *out) {
     }
     for (int i = t; i < cols / 32 * rows; i += step) {
         int b = i / rows, r = i % rows;
-        out[scales_at + i] = scales[(r & ~7) * (cols / 32) + b / 4 * 32 + r % 8 * 4 + b % 4];
+        uint8_t scale = scales[(r & ~7) * (cols / 32) + b / 4 * 32 + r % 8 * 4 + b % 4];
+        if (scale == 0xff)
+            atomicExch(invalid, 1);
+        out[scales_at + i] = scale;
     }
 }
 
-// Same bits as expert_mv<true, true>. Warp g owns that kernel's lanes 4g..4g+3 and a
-// lane 8 outputs: every fmaf chain, less its exact zeros, and the warp_sum tree over the
-// lanes are replayed in order. Ahead columns are loaded at once.
+// Same values as expert_mv<true, true> for the scales that pack accepts. Warp g owns that
+// kernel's lanes 4g..4g+3 and a lane 8 outputs: every fmaf chain, less its exact zeros, and
+// the warp_sum tree over the lanes are replayed in order. Only the sign of a zero output can
+// differ: an exact zero that is skipped here turns a sum that underflowed to -0 into +0 there.
+// Ahead columns are loaded at once.
 template <int Ahead>
 __global__ void project(const uint8_t *w, const float *x, const Route *route, float *y) {
     __shared__ float leaf[32][256];

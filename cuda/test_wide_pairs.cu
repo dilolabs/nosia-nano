@@ -1,6 +1,7 @@
 // Model-free wide decode. Replay a synthetic target through the real batch
 // entry point, draft shortlist, greedy decision, commit and rollback.
 #include "engine.cu"
+#include <algorithm>
 #include <cassert>
 #include <vector>
 
@@ -153,6 +154,36 @@ __global__ void target(Workspace *s) {
     s->hidden[(row + 1) * D] = ws->last[0] + 2;
 }
 
+// The column copies of the real layout: one per expert layer, inside the allocation and
+// after everything else. The packing kernels are only captured, so no memory is read.
+static void check_column_layout(const Engine *layers) {
+    auto *e = new Engine{};
+    std::copy_n(layers->layer, 74, e->layer);
+    const size_t dense = e->layout();
+    e->sparse_w2 = true;
+    const size_t total = e->layout();
+    for (auto *columns : e->w2_columns)
+        assert(!columns);
+    e->base = layers->base;
+    e->quantized = reinterpret_cast<int8_t *>(size_t(1) << 40);
+    cudaGraph_t graph;
+    assert(!cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeThreadLocal));
+    assert(e->layout() == total);
+    assert(!cudaStreamEndCapture(cudaStreamPerThread, &graph));
+    assert(!cudaGraphDestroy(graph));
+    size_t end = dense;
+    for (int i = 0; i < 74; ++i) {
+        assert(!e->w2_columns[i] == (e->layer[i].kind != 'E'));
+        if (!e->w2_columns[i])
+            continue;
+        const size_t at = e->w2_columns[i] - reinterpret_cast<uint8_t *>(e->quantized);
+        assert(at % 128 == 0 && at >= end && at < end + 128);
+        end = at + 512 * ::sparse_w2::stride;
+    }
+    assert(end == total);
+    delete e;
+}
+
 // The W1 launches of the real captures: only target batches may take two rows per warp.
 // Nothing runs on the GPU, but the host still computes the launch arguments.
 template <class F>
@@ -166,7 +197,12 @@ static void check_expert_launches(Engine *e, int draft_rows, int target_rows, F 
     assert(!cudaGraphGetNodes(graph, nullptr, &count));
     std::vector<cudaGraphNode_t> nodes(count);
     assert(!cudaGraphGetNodes(graph, nodes.data(), &count));
-    int drafts = 0, targets = 0, dense = 0, sparse = 0;
+    int drafts = 0, targets = 0;
+    // The address argument of a kernel launch, and the W2 launches per layer.
+    auto address = [](const cudaKernelNodeParams &p) {
+        return *static_cast<uint8_t *const *>(p.kernelParams[0]);
+    };
+    int launches[74]{};
     for (auto node : nodes) {
         cudaGraphNodeType type;
         assert(!cudaGraphNodeGetType(node, &type));
@@ -176,8 +212,22 @@ static void check_expert_launches(Engine *e, int draft_rows, int target_rows, F 
         assert(!cudaGraphKernelNodeGetParams(node, &p));
         const bool one = p.func == reinterpret_cast<void *>(&expert_mv<false, true>);
         const bool two = p.func == reinterpret_cast<void *>(&expert_mv<false, true, 2>);
-        dense += p.func == reinterpret_cast<void *>(&expert_mv<true, true>);
-        sparse += p.func == reinterpret_cast<void *>(&::sparse_w2::project<4>);
+        const bool dense = p.func == reinterpret_cast<void *>(&expert_mv<true, true>);
+        const bool sparse = p.func == reinterpret_cast<void *>(&::sparse_w2::project<4>);
+        if (dense || sparse) {
+            // W2 follows the W1 of its own layer, whose weights identify the layer.
+            cudaGraphNode_t before;
+            size_t links = 1;
+            assert(!cudaGraphNodeGetDependencies(node, &before, nullptr, &links) && links == 1);
+            cudaKernelNodeParams up{};
+            assert(!cudaGraphKernelNodeGetParams(before, &up));
+            int i = 0;
+            while (i < 74 && (e->layer[i].kind != 'E' || address(up) != e->base + e->layer[i].w[15]))
+                i++;
+            assert(i < 74 && sparse == !!e->w2_columns[i]);
+            assert(address(p) == (sparse ? e->w2_columns[i] : e->base + e->layer[i].w[17]));
+            launches[i]++;
+        }
         auto grid = [&](unsigned x, unsigned y, unsigned z) {
             return p.gridDim.x == x && p.gridDim.y == y && p.gridDim.z == z;
         };
@@ -194,9 +244,9 @@ static void check_expert_launches(Engine *e, int draft_rows, int target_rows, F 
     }
     assert(!cudaGraphDestroy(graph));
     assert(drafts == (draft_rows > 0) && targets == (target_rows ? 28 : 0));
-    // Every W2 launch, in the draft and the target, uses the column copy if there is one.
-    const int all = drafts + targets;
-    assert(dense == (e->w2_columns[1] ? 0 : all) && sparse == all - dense);
+    // Each layer of the draft and the target launches its own W2 once.
+    for (int i = 0; i < 74; i++)
+        assert(launches[i] == (e->layer[i].kind == 'E' && (i < 72 ? target_rows : draft_rows) > 0));
 }
 
 // Synthetic graphs for one session. The commit, copy search and rollback are the real ones.
@@ -400,13 +450,21 @@ int main() {
     e->native_expert = true;
     for (int i = 0; i < 72; ++i) // 28 expert layers, each after its mixer
         e->layer[i].kind = i >= 56 ? '-' : i % 2 ? 'E' : 'M';
+    e->layer[73].kind = 'E'; // the draft
+    for (int i = 0; i < 74; ++i) { // never dereferenced, but different for each layer
+        e->layer[i].w[15] = 1000 + i;
+        e->layer[i].w[17] = 2000 + i;
+    }
+    check_column_layout(e);
     for (bool fork : {false, true}) {
         if (fork) { // the experts run beside the mixer, from another call site
             assert(!e->side.open());
             e->gb10_kernels = e->gb10_fusion = true;
         }
         for (bool columns : {false, true}) {
-            std::fill_n(e->w2_columns, 74, columns ? reinterpret_cast<uint8_t *>(e->base) : nullptr);
+            for (int i = 0; i < 74; ++i)
+                e->w2_columns[i] =
+                    columns && e->layer[i].kind == 'E' ? e->base + 3000 + i : nullptr;
             check_expert_launches(e, 1, 0, [&] { e->propose(0); });
             check_expert_launches(e, 0, 1,
                                   [&] { e->forward(&s->row, 1, s->step.ids, true, true); });

@@ -222,6 +222,8 @@ def compare(reference, candidate):
         ("throughput-joined", "throughput-attention"),
         ("throughput-joined-sparse", "throughput-attention-sparse"),
         ("throughput-attention", "throughput-attention-sparse"),
+        ("native-expert", "sparse-w2"),
+        ("throughput-attention", "throughput-attention-w2"),
     }
     assert reference.get("context") == candidate.get("context")
     assert reference["cases"] and reference["cases"].keys() == candidate["cases"].keys()
@@ -354,6 +356,8 @@ def self_test():
     compare(joined, attention)
     compare(joined_sparse, attention_sparse)
     compare(attention, attention_sparse)
+    compare({**base, "mode": "native-expert"}, {**base, "mode": "sparse-w2"})
+    compare(attention, {**base, "mode": "throughput-attention-w2"})
     for wrong in (False, 0, 7):
         try:
             compare(

@@ -1,5 +1,7 @@
 #include "ops.cuh"
+#include <algorithm>
 #include <cassert>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <vector>
@@ -43,8 +45,18 @@ struct Test {
 
     Test() {
         fill<<<2 * weights / 256, 256>>>(w, s, x, r, 2 * weights);
-        sparse_w2::pack<<<dim3(64, 80), 256>>>(w + weights, s + weights / 16, columns);
-        assert(!cudaDeviceSynchronize());
+        assert(!pack());
+    }
+
+    // Returns whether pack found a scale that it cannot accept.
+    bool pack() {
+        auto *invalid = allocate<int>(1);
+        int found;
+        assert(!cudaMemset(invalid, 0, sizeof(int)));
+        sparse_w2::pack<<<dim3(64, 80), 256>>>(w + weights, s + weights / 16, columns, invalid);
+        assert(!cudaMemcpy(&found, invalid, sizeof(int), cudaMemcpyDeviceToHost));
+        assert(!cudaFree(invalid) && !cudaGetLastError());
+        return found;
     }
 
     void routes(int shared) {
@@ -59,15 +71,64 @@ struct Test {
 
     // W2 from the column-major copy, on the activations that W1 left in y.
     void compare_sparse(int batch) {
-        size_t bytes = sizeof(float) * batch * 10 * 768;
-        std::vector<uint8_t> expected(bytes), actual(bytes);
+        // Everything around the outputs must stay: the activations before them, and
+        // the unused rows and the guard after them.
+        constexpr size_t all = sizeof(float) * (outputs + GUARD);
+        const size_t before = sizeof(float) * batch * 10 * 4096;
+        const size_t bytes = sizeof(float) * batch * 10 * 768;
+        std::vector<uint8_t> expected(all), actual(all);
         auto *z = y + batch * 10 * 4096;
+        assert(!cudaMemset(y, 255, all));
         run(batch, 1);
-        assert(!cudaMemcpy(expected.data(), z, bytes, cudaMemcpyDeviceToHost));
+        assert(!cudaMemcpy(expected.data(), y, all, cudaMemcpyDeviceToHost));
+        for (size_t i = before + bytes; i < all; i++)
+            assert(expected[i] == 255);
         assert(!cudaMemset(z, 255, bytes));
         sparse_w2::project<4><<<dim3(3, 10 * batch), 256>>>(columns, y, r, z);
-        assert(!cudaMemcpy(actual.data(), z, bytes, cudaMemcpyDeviceToHost));
+        assert(!cudaMemcpy(actual.data(), y, all, cudaMemcpyDeviceToHost));
         assert(expected == actual);
+    }
+
+    // The two cases where skipping a zero could show. Call last: it replaces the inputs.
+    void sparse_limits() {
+        constexpr int rows = 10 * 768;
+        auto *z = y + 10 * 4096;
+        std::vector<float> in(10 * 4096), dense(rows), sparse(rows);
+        auto project = [&](bool columns_only) {
+            if (columns_only)
+                sparse_w2::project<4><<<dim3(3, 10), 256>>>(columns, y, r, z);
+            else
+                expert_mv<true, true><<<dim3(96, 10), 256>>>(w + weights, s + weights / 16, y, r, z,
+                                                             768, 4096);
+            auto &out = columns_only ? sparse : dense;
+            assert(!cudaMemcpy(out.data(), z, rows * sizeof(float), cudaMemcpyDeviceToHost));
+        };
+        // Tiny BF16 activations in one word of every lane. Their sums underflow to -0 when the
+        // scale is applied, and then the dense kernel adds +0 from the empty words.
+        int signs = 0;
+        assert(!cudaMemset(s + weights / 16, 90, weights / 16));
+        for (int column = 0; column < 256; column++)
+            for (int slot = 0; slot < 10; slot++)
+                in[slot * 4096 + column] = 0x1p-133f * (1 + column % 3);
+        for (int slot = 1; slot < 10; slot += 2) // next to an ordinary activation
+            in[slot * 4096 + 1000] = 1.5f;
+        for (bool negative : {false, true}) {
+            if (negative) // -6 in every weight
+                assert(!cudaMemset(w + weights, 255, weights));
+            assert(!pack());
+            assert(!cudaMemcpy(y, in.data(), in.size() * sizeof(float), cudaMemcpyHostToDevice));
+            project(false);
+            project(true);
+            for (int i = 0; i < rows; i++) {
+                assert(dense[i] == sparse[i]); // equal values, so also no NaN
+                signs += std::signbit(dense[i]) != std::signbit(sparse[i]);
+            }
+        }
+        assert(signs); // the documented difference: only the sign of a zero
+        // A 0xFF scale is a NaN for the dense kernel, even under a zero activation.
+        assert(!cudaMemset(s + weights / 16 + 12345, 255, 1));
+        assert(pack());
+        printf("Sparse W2: %d zero signs differ on underflow, 0xFF scales are refused\n", signs);
     }
 
     // Modes: 0 is the reference, 1 and 2 are one row per warp, 3 is the launches
@@ -182,6 +243,7 @@ int main() {
                                shared, batch, i, mode, t.time(batch, mode));
                     }
     }
+    t.sparse_limits();
     fill<<<2 * t.weights / 256, 256>>>(t.w, t.s, t.x, t.r, 2 * t.weights);
     puts("Expert decode: E2M1 pairs, activation and W2 bitwise equal for rows 1..8 and MTP draft, "
          "also with two W1 rows per warp");

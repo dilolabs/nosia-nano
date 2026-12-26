@@ -1454,10 +1454,19 @@ extern "C" const char *nc_prepare(Engine *e) {
         }
     }
     e->layout();
-    for (int i = 0; i < 74; i++)
-        if (e->w2_columns[i])
-            sparse_w2::pack<<<dim3(64, 512), 256>>>(e->base + e->layer[i].w[17],
-                                                    e->base + e->layer[i].w[18], e->w2_columns[i]);
+    if (e->sparse_w2) {
+        auto *invalid = static_cast<int *>(e->scratch);
+        TRY(cudaMemsetAsync(invalid, 0, sizeof(int), cudaStreamPerThread));
+        for (int i = 0; i < 74; i++)
+            if (e->w2_columns[i])
+                sparse_w2::pack<<<dim3(64, 512), 256>>>(
+                    e->base + e->layer[i].w[17], e->base + e->layer[i].w[18], e->w2_columns[i],
+                    invalid);
+        int found;
+        TRY(cudaMemcpy(&found, invalid, sizeof(found), cudaMemcpyDeviceToHost));
+        if (found)
+            return "sparse W2 requires finite expert scales";
+    }
     e->dense_layout();
     TRY(cudaGetLastError());
     TRY(cudaDeviceSynchronize());
