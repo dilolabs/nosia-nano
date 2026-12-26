@@ -679,8 +679,9 @@ struct Engine {
 
     // The full decoder and single-row draft use the same packed expert panels.
     // Keep the original launch grids for each so the reference is unchanged.
-    void expert_pair(const uint64_t *w, const Route *routes, float *latent, float *intermediate,
+    void expert_pair(int index, const Route *routes, float *latent, float *intermediate,
                      float *bank, int batch, bool draft) {
+        const uint64_t *w = layer[index].w;
         const bool single = draft && batch == 1;
         dim3 up = single ? dim3(512, 10) : dim3(32, 10 * batch, 16);
         dim3 down = single ? dim3(96, 10) : dim3(4, 10 * batch, 24);
@@ -695,7 +696,7 @@ struct Engine {
                 expert_mv<false, true><<<up, 256, 0, side.at>>>(
                     base + w[15], base + w[16], latent, routes, intermediate, 4096, 768);
             }
-            if (auto *columns = w2_columns[reinterpret_cast<const Layer *>(w - 1) - layer])
+            if (auto *columns = w2_columns[index])
                 ::sparse_w2::project<4><<<dim3(3, 10 * batch), 256, 0, side.at>>>(
                     columns, intermediate, routes, bank);
             else
@@ -759,7 +760,7 @@ struct Engine {
         compressed_mv<Batch, true>(packed[73][4], r->x, r->ff, 4096, D);
         compressed_mv<Batch, true, true>(packed[73][5], r->ff, r->update, D, 4096);
         decode_route<Batch>(w, r, s->errors.draft, gb10_kernels);
-        expert_pair(w, r->route, r->latent, r->intermediate, r->bank, Batch, true);
+        expert_pair(73, r->route, r->latent, r->intermediate, r->bank, Batch, true);
         decode_latent(r->bank, r->route, weight(w[13]), r->latent, Batch, gb10_fusion);
         decode_expand<Batch>(w, r, gb10_kernels);
         add_residual<<<Batch * D / 256, 256>>>(r->streams, r->update, r->extra);
@@ -1042,7 +1043,7 @@ struct Engine {
                 if (paired && gb10_kernels && native_expert && side.stream) {
                     if (side.run(sampling_error, [&] {
                         decode_route<Batch>(shortcut, r, s->errors.target, true);
-                        expert_pair(shortcut, r->route, r->latent, r->intermediate, r->bank, Batch,
+                        expert_pair(i + 1, r->route, r->latent, r->intermediate, r->bank, Batch,
                                     false);
                         decode_latent(r->bank, r->route, weight(shortcut[13]), r->latent, n, true);
                         decode_expand<Batch>(shortcut, r, true);
@@ -1237,7 +1238,7 @@ struct Engine {
                         // Interleave expert slots by weight footprint. W2
                         // rows are over five times wider, so use smaller
                         // panels to preserve L2 reuse for shared experts.
-                        expert_pair(w, r->route, r->latent, r->intermediate, r->bank, Batch, false);
+                        expert_pair(i, r->route, r->latent, r->intermediate, r->bank, Batch, false);
                         decode_latent(r->bank, r->route, weight(w[13]), r->latent, n,
                                       compressed && gb10_fusion);
                         decode_expand<Batch>(w, r, gb10_kernels && compressed);
