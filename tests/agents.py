@@ -272,6 +272,7 @@ def self_test():
         "split-mtp",
         "throughput-split-sparse",
         "tail",
+        "fast-min-p",
         "sparse-w2",
         "throughput-attention-w2",
     ):
@@ -287,6 +288,7 @@ def self_test():
             "nosia_gb10_decode_attention_enabled",
             "nosia_split_mtp_enabled",
             "nosia_prefix_tail_enabled",
+            "nosia_fast_min_p_enabled",
             "nosia_gb10_sparse_w2_enabled",
             "nosia_sparse_draft_enabled",
         ):

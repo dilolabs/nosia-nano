@@ -232,6 +232,11 @@ impl Metrics {
         );
         metric!(
             gauge,
+            "nosia_fast_min_p_enabled",
+            u8::from(settings.fast_min_p)
+        );
+        metric!(
+            gauge,
             "nosia_native_expert_enabled",
             u8::from(settings.native_expert)
         );
@@ -526,6 +531,7 @@ mod tests {
                 .count(),
             1
         );
+        assert_eq!(text.matches("\nnosia_fast_min_p_enabled 0\n").count(), 1);
         assert_eq!(
             text.matches("\nnosia_gb10_sparse_w2_enabled 0\n").count(),
             1

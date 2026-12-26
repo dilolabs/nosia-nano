@@ -48,7 +48,7 @@ path. Update clients using the old default port `18765` to `8888`.
 - `nosia-nano uninstall` removes the service and program, keeping models,
   configuration and keys.
 
-Optionally set `NANO_PORT`, `NANO_BIND` and `NANO_SESSIONS` in
+Optionally set `NANO_PORT`, `NANO_BIND`, `NANO_SESSIONS` and `NANO_SERVED_NAME` in
 `~/.config/nosia-nano/service.env` (one `NAME=value` per line), then restart.
 Off loopback, set `NANO_API_KEY_FILE` or `NANO_CLIENT_KEYS_FILE` to an
 absolute [key file](#authentication) path.
@@ -352,6 +352,12 @@ Pass `stream: true` for SSE. Use distinct `cache_salt` values to isolate
 prefix reuse. Send the headers and body within 30 seconds; long generations
 can continue beyond this deadline.
 
+Set `NANO_SERVED_NAME` to report another model name in `/v1/models` and in
+replies, for clients with a fixed model name. Requests can use this name or
+`mistralai/NemoChonk-Nano-95B-A7B-Preview`; any other name is rejected. Use
+printable ASCII characters without spaces. Leave it unset for the benchmark
+clients in `tests/`, which expect the default name in replies.
+
 ### Image attachments
 
 Attach still PNG, JPEG or WebP images to user messages. Send the bytes inline;
@@ -558,8 +564,8 @@ Prompt scoring requires non-streaming text completions. Omit stop strings
 when requesting token scores.
 
 By default, grammars, active penalties, bias, active `min_p` and generated logprobs use
-one target step per token. Mixed batches also advance one token at a time
-while such a request is decoding. Ordinary FP4 requests, including standard
+one target step per token. `NANO_FAST_MIN_P=1` lifts this for `min_p`. Mixed
+batches also advance one token at a time while such a request is decoding. Ordinary FP4 requests, including standard
 automatic tools, keep speculative decoding when the batch allows it.
 
 For [sparkDash DecodeBench](BENCHMARK.md#722--filtered-sampling), select
@@ -606,6 +612,7 @@ change at a time on the same machine before using it for inference.
 | `NANO_SPARSE_DRAFT` | `0` | Experimental: score up to 256 permitted IDs for the draft, including rare tokens. Requires `NANO_CONSTRAINED_MTP=1`. |
 | `NANO_PARTIAL_TOP_K` | `0` | Set `1` for exact hierarchical selection in advanced sampling with `top_k` from 1 to 64. Draws without logprobs visit only the ranked prefix after validating all scores. |
 | `NANO_FAST_TOP_K` | `0` | Set `1` for hierarchical selection on ordinary filtered sampling, including MTP. If any filtered row has `top_k` outside 1–64, the entire batch uses the full sort. |
+| `NANO_FAST_MIN_P` | `0` | Set `1` to apply `min_p` in the ordinary sampler, which keeps speculative decoding. Requests that also use a grammar, penalties or bias still take one target step per token. Exported as `nosia_fast_min_p_enabled`. |
 | `NANO_FUSED_PREFILL` | `0` | Set `1` to pack the next FP4 projection in the residual normalization kernel. Retains the rounded BF16 input for the side projections that need it. |
 | `NANO_NATIVE_EXPERT` | `0` | Use native E2M1 pair conversion for the routed decode projections and fuse the first projection with its activation. Applies to target and MTP draft rows. |
 | `NANO_GB10_KERNELS` | `0` | Test alternative expert routing, shared BF16 weight loads, paired MXFP8 conversion and double-buffered sparse attention. Exported as `nosia_gb10_kernels_enabled`. |

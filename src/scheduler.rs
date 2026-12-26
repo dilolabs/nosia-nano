@@ -399,6 +399,7 @@ pub struct Queue {
     input: Arc<Mutex<Input>>,
     wake: SyncSender<()>,
     pub sessions: usize,
+    pub model: Arc<str>, // the name the API reports
     pub metrics: Metrics,
     limits: Limits,
     client: Client,
@@ -417,6 +418,7 @@ pub fn queue_for(sessions: usize) -> (Queue, Incoming) {
             input: input.clone(),
             wake: tx,
             sessions,
+            model: crate::server::MODEL.into(),
             metrics: Metrics::new(sessions),
             limits: Limits::default(),
             client: Client::default(),

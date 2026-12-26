@@ -25,6 +25,7 @@ RUN --network=none case "$PROFILE" in \
 # mounting a GPU, a model directory or any credentials.
 FROM build AS cpu-tests
 COPY test_sessions.py ./
+COPY tests/startup.rs tests/
 RUN --network=none cargo test --frozen && cargo test --frozen --features long-context
 # Only the VMM profile links the driver directly. Allow the loader to find
 # the toolkit stub in this test stage; the runtime uses the NVIDIA driver.
