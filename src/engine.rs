@@ -114,6 +114,7 @@ unsafe extern "C" {
         gb10_fusion: bool,
         gb10_projections: bool,
         gb10_decode_attention: bool,
+        sparse_w2: bool,
     ) -> *const c_char;
     #[cfg(test)]
     fn nc_trials(
@@ -150,6 +151,7 @@ unsafe extern "C" {
         layers: *const Layer,
         sessions: usize,
         banks: i32,
+        sparse_w2: bool,
         out: *mut MemoryBudget,
     ) -> *const c_char;
     #[cfg(feature = "paged-context")]
@@ -355,6 +357,7 @@ pub fn memory_budget(plan: &Plan, sessions: usize) -> Result<MemoryBudget> {
             plan.layers.as_ptr(),
             sessions,
             crate::tuning().banks() as i32,
+            crate::tuning().gb10_sparse_w2,
             &mut budget,
         ))?;
     }
@@ -562,6 +565,7 @@ impl Engine {
                 crate::tuning().gb10_fusion,
                 crate::tuning().gb10_projections,
                 crate::tuning().gb10_decode_attention,
+                crate::tuning().gb10_sparse_w2,
             ))?;
             plan.upload(|offset, bytes| {
                 check(nc_copy(engine.0, offset, bytes.as_ptr(), bytes.len()))

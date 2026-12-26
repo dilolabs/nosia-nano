@@ -222,6 +222,8 @@ def compare(reference, candidate):
         ("throughput-joined", "throughput-attention"),
         ("throughput-joined-sparse", "throughput-attention-sparse"),
         ("throughput-attention", "throughput-attention-sparse"),
+        ("native-expert", "sparse-w2"),
+        ("throughput-attention", "throughput-attention-w2"),
     }
     assert reference.get("context") == candidate.get("context")
     assert reference["cases"] and reference["cases"].keys() == candidate["cases"].keys()
@@ -270,6 +272,8 @@ def self_test():
         "split-mtp",
         "throughput-split-sparse",
         "tail",
+        "sparse-w2",
+        "throughput-attention-w2",
     ):
         trial = {**dict.fromkeys(REQUIRED, 0), **VARIANTS[mode]}
         assert check_settings(mode, trial) == trial
@@ -283,6 +287,7 @@ def self_test():
             "nosia_gb10_decode_attention_enabled",
             "nosia_split_mtp_enabled",
             "nosia_prefix_tail_enabled",
+            "nosia_gb10_sparse_w2_enabled",
             "nosia_sparse_draft_enabled",
         ):
             for value in (1 - trial.get(flag, 0), 0.5):
@@ -351,6 +356,8 @@ def self_test():
     compare(joined, attention)
     compare(joined_sparse, attention_sparse)
     compare(attention, attention_sparse)
+    compare({**base, "mode": "native-expert"}, {**base, "mode": "sparse-w2"})
+    compare(attention, {**base, "mode": "throughput-attention-w2"})
     for wrong in (False, 0, 7):
         try:
             compare(

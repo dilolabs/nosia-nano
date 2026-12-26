@@ -67,6 +67,7 @@ struct Tuning {
     gb10_projections: bool,
     gb10_first_pair: bool,
     gb10_decode_attention: bool,
+    gb10_sparse_w2: bool,
     parallel: bool,
     prefix: PrefixPolicy,
     grammar_cache_mib: usize,
@@ -102,6 +103,12 @@ impl Tuning {
             !sparse_draft || pairs,
             "NANO_SPARSE_DRAFT requires NANO_CONSTRAINED_MTP=1"
         );
+        let native_expert = flag("NANO_NATIVE_EXPERT")?;
+        let gb10_sparse_w2 = flag("NANO_GB10_SPARSE_W2")?;
+        ensure!(
+            !gb10_sparse_w2 || native_expert,
+            "NANO_GB10_SPARSE_W2 requires NANO_NATIVE_EXPERT=1"
+        );
         Ok(Self {
             grammar_cache_mib: tokenizer::grammar_cache_bytes(
                 read("NANO_GRAMMAR_CACHE_MIB")
@@ -116,7 +123,7 @@ impl Tuning {
             partial: flag("NANO_PARTIAL_TOP_K")?,
             fast_top_k: flag("NANO_FAST_TOP_K")?,
             fused_prefill: flag("NANO_FUSED_PREFILL")?,
-            native_expert: flag("NANO_NATIVE_EXPERT")?,
+            native_expert,
             gb10_kernels: flag("NANO_GB10_KERNELS")?,
             shared_int4: flag("NANO_SHARED_INT4")?,
             gb10_pipeline: flag("NANO_GB10_PIPELINE")?,
@@ -124,6 +131,7 @@ impl Tuning {
             gb10_projections: flag("NANO_GB10_PROJECTIONS")?,
             gb10_first_pair: flag("NANO_GB10_FIRST_PAIR")?,
             gb10_decode_attention: flag("NANO_GB10_DECODE_ATTENTION")?,
+            gb10_sparse_w2,
             parallel: flag("NANO_PARALLEL_MASKS")?,
             prefix: match read("NANO_PREFIX_POLICY").as_deref() {
                 None | Some("adaptive") => PrefixPolicy::Adaptive,
@@ -716,6 +724,28 @@ mod tests {
         for bad in ["", "2", "false", "-1", " 1"] {
             assert!(parse(bad).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_w2_is_an_explicit_server_option() -> Result<()> {
+        let parse = |sparse: &str, native: &str| {
+            Tuning::parse(|k| match k {
+                "NANO_GB10_SPARSE_W2" => Some(sparse.to_owned()),
+                "NANO_NATIVE_EXPERT" => Some(native.to_owned()),
+                _ => None,
+            })
+        };
+        assert_eq!(parse("0", "0")?, Tuning::default());
+        assert_eq!(
+            parse("1", "1")?,
+            Tuning {
+                native_expert: true,
+                gb10_sparse_w2: true,
+                ..Default::default()
+            }
+        );
+        assert!(parse("1", "0").is_err() && parse("2", "1").is_err());
         Ok(())
     }
 

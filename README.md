@@ -615,6 +615,7 @@ change at a time on the same machine before using it for inference.
 | `NANO_GB10_PROJECTIONS` | `0` | Group compressed mixer projections and rescore head candidates. Exported as `nosia_gb10_projections_enabled`. |
 | `NANO_GB10_FIRST_PAIR` | `0` | Join the first two full prefill windows. With GB10 fusion on 270K, eligible cold text requests can group four windows at a time. Exported as `nosia_gb10_first_pair_enabled`. |
 | `NANO_GB10_DECODE_ATTENTION` | `0` | Limit the query grid and tune value loads for target and draft decode attention. Exported as `nosia_gb10_decode_attention_enabled`. |
+| `NANO_GB10_SPARSE_W2` | `0` | Skip zero activations in the second routed expert projection of decode, using a column-major copy of its weights. The copy takes about 23 GiB. Requires `NANO_NATIVE_EXPERT=1`. Exported as `nosia_gb10_sparse_w2_enabled`. |
 | `NANO_PARALLEL_MASKS` | `0` | Set `1` to prepare masks concurrently for two or more decoding grammars. Thread overhead can outweigh the saving. |
 | `NANO_PREFIX_POLICY` | `adaptive` | `last` retains only the aligned and exact endpoints (two banks). Experimental `tail` uses six banks and favors late edits. |
 
@@ -1175,6 +1176,8 @@ Use the seven standard SparkModelBench lanes for leaderboard comparisons.
 corresponding joined configurations. The [attention graph trials](tests/decode_heads.md)
 measure the scorer and mixer together. The new path uses the original
 FP32 accumulation order, 256-thread softmax reduction and BF16 rounding.
+`sparse-w2` enables `NANO_NATIVE_EXPERT=1` and `NANO_GB10_SPARSE_W2=1`.
+`throughput-attention-w2` adds the latter to `throughput-attention`.
 Both decode paths read live positions on the GPU. The server chooses a
 graph using the longest active prefix including provisional MTP rows.
 Through 2048 tokens it uses dense attention. From 2049 through 16384 it
