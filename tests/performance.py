@@ -234,6 +234,14 @@ VARIANTS["throughput-split-sparse"] = {
 VARIANTS["tail"] = {"nosia_prefix_tail_enabled": 1}
 # No workload here sends min_p, so this only checks that the switch changes nothing else.
 VARIANTS["fast-min-p"] = {"nosia_fast_min_p_enabled": 1}
+VARIANTS["sparse-w2"] = {
+    **VARIANTS["native-expert"],
+    "nosia_gb10_sparse_w2_enabled": 1,
+}
+VARIANTS["throughput-attention-w2"] = {
+    **VARIANTS["throughput-attention"],
+    **VARIANTS["sparse-w2"],
+}
 VARIANTS["precise-prefill"] = {"nosia_precise_prefill_enabled": 1}
 
 # NANO_Q8_DECODE changes the output, so no variant uses it. Builds with this gauge must
@@ -698,6 +706,10 @@ def compare(ref, new, targets=None, variant="default"):
     require(
         ref["variant"] == "default", "reference must use the default configuration"
     )
+    require(
+        protocol == 2 or ref["settings"]["snapshots_per_session"] == 6,
+        "reference must keep six snapshots per session",
+    )
     require(new["variant"] == variant, "different variant under test")
     targets = targets or CASES
     require(set(targets) <= set(CASES), "unknown target")
@@ -978,6 +990,13 @@ def self_test():
     validate(tuned, set())
     with test.assertRaisesRegex(ValueError, "default configuration"):
         compare(tuned, later)
+    # NANO_PREFIX_POLICY=last keeps two snapshots and is not the default.
+    last = [deepcopy(report) for report in (base, later)]
+    for report in last:
+        report["settings"]["snapshots_per_session"] = 2
+        validate(report, set())
+    with test.assertRaisesRegex(ValueError, "six snapshots"):
+        compare(*last)
     for fault in (
         "hidden pairs",
         "missing sparse",
