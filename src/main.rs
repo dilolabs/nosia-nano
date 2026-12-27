@@ -85,7 +85,7 @@ impl Q8Decode {
 }
 
 // Read the performance switches once, before allocating a model or starting workers.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Tuning {
     pairs: bool,
     split_mtp: bool,
@@ -95,6 +95,9 @@ struct Tuning {
     partial: bool,
     fast_top_k: bool,
     fast_min_p: bool,
+    default_min_p: f64,
+    default_temperature: f64,
+    default_max_tokens: usize,
     q8_decode: Q8Decode,
     precise_prefill: bool,
     fused_prefill: bool,
@@ -130,6 +133,14 @@ impl Tuning {
             None | Some("0") => Ok(false),
             Some("1") => Ok(true),
             _ => bail!("expected 0 or 1 for {name}"),
+        };
+        let number = |name, max: f64| match read(name) {
+            None => Ok(0.0),
+            Some(v) => v
+                .parse()
+                .ok()
+                .filter(|x| (0.0..=max).contains(x))
+                .with_context(|| format!("expected a number from 0 to {max} for {name}")),
         };
         let pairs = flag("NANO_CONSTRAINED_MTP")?;
         let split_mtp = flag("NANO_SPLIT_MTP")?;
@@ -173,6 +184,14 @@ impl Tuning {
             partial: flag("NANO_PARTIAL_TOP_K")?,
             fast_top_k: flag("NANO_FAST_TOP_K")?,
             fast_min_p: flag("NANO_FAST_MIN_P")?,
+            default_min_p: number("NANO_DEFAULT_MIN_P", 1.0)?,
+            default_temperature: number("NANO_DEFAULT_TEMPERATURE", 2.0)?,
+            default_max_tokens: match read("NANO_DEFAULT_MAX_TOKENS") {
+                None => 0,
+                Some(v) => v.parse().ok().filter(|&n| n < CONTEXT).with_context(|| {
+                    format!("expected an integer below {CONTEXT} for NANO_DEFAULT_MAX_TOKENS")
+                })?,
+            },
             q8_decode: Q8Decode::parse(read("NANO_Q8_DECODE").as_deref())?,
             precise_prefill,
             fused_prefill: flag("NANO_FUSED_PREFILL")?,
@@ -831,6 +850,49 @@ mod tests {
         for bad in ["", "2", "true", "-1", " 1"] {
             assert!(parse(bad).is_err(), "accepted {bad:?}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn request_defaults_are_off_and_reject_bad_values() -> Result<()> {
+        let parse = |key: &str, v: &str| Tuning::parse(|k| (k == key).then(|| v.to_owned()));
+        let off = Tuning::default();
+        for (key, value, expected) in [
+            (
+                "NANO_DEFAULT_TEMPERATURE",
+                "1",
+                Tuning {
+                    default_temperature: 1.0,
+                    ..off
+                },
+            ),
+            (
+                "NANO_DEFAULT_MIN_P",
+                "0.005",
+                Tuning {
+                    default_min_p: 0.005,
+                    ..off
+                },
+            ),
+            (
+                "NANO_DEFAULT_MAX_TOKENS",
+                "32768",
+                Tuning {
+                    default_max_tokens: 32768,
+                    ..off
+                },
+            ),
+        ] {
+            assert_eq!(parse(key, "0")?, off);
+            assert_eq!(parse(key, value)?, expected);
+            for bad in ["", "-0.1", "on", "NaN", "inf"] {
+                assert!(parse(key, bad).is_err(), "accepted {key}={bad:?}");
+            }
+        }
+        assert!(parse("NANO_DEFAULT_TEMPERATURE", "2.1").is_err());
+        assert!(parse("NANO_DEFAULT_MIN_P", "1.1").is_err());
+        assert!(parse("NANO_DEFAULT_MAX_TOKENS", "1.5").is_err());
+        assert!(parse("NANO_DEFAULT_MAX_TOKENS", &CONTEXT.to_string()).is_err());
         Ok(())
     }
 

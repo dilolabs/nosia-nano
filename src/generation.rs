@@ -77,6 +77,11 @@ impl Controls {
         Ok(())
     }
 
+    // The server's default. A value from the client wins, including zero.
+    pub fn default_min_p(&mut self, value: f64) {
+        self.min_p.get_or_insert(value);
+    }
+
     // Let the target sampler apply min-p, so that MTP can still verify its draws.
     // Requests that need this struct for other reasons keep filtering there.
     pub fn fast_min_p(&self, decoding: &mut Decoding) {
@@ -456,6 +461,21 @@ mod tests {
         let mut greedy = Decoding::default();
         controls.fast_min_p(&mut greedy);
         assert_eq!(greedy.min_p, 0.0);
+        Ok(())
+    }
+
+    #[test]
+    fn default_min_p_only_fills_a_missing_value() -> Result<()> {
+        for (body, expected) in [
+            (json!({}), 0.005),
+            (json!({"min_p":null}), 0.005),
+            (json!({"min_p":0}), 0.0),
+            (json!({"min_p":0.1}), 0.1),
+        ] {
+            let mut controls: Controls = serde_json::from_value(body)?;
+            controls.default_min_p(0.005);
+            assert_eq!(controls.min_p, Some(expected));
+        }
         Ok(())
     }
 
