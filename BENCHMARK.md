@@ -1,5 +1,42 @@
 # Nosia Nano — DGX Spark measurements
 
+## 10.3.0 engine baseline · 270K
+
+The [source measured at `11e2799`](https://github.com/dilolabs/nosia-nano/tree/11e2799f8c4ca7b76b478604721ad499d40665b2)
+reported 10.2.0 and includes changes after the 10.2.0 tag. The 10.3.0
+package retains its Rust and CUDA sources. These results belong to the
+original executable, SHA-256
+`9350a0c98377cc1e8f9a575096b3b4dcb29f7f03aeb39d63ffcc03636151ce01`.
+
+On 2026-12-26 UTC, one DGX Spark GB10 ran all seven lanes of
+[SparkModelBench ranked Protocol 5](https://github.com/Enntity/sparkmodelbench/tree/e05afdd53725125615ebf58dcbf9f03c1d0f3e0c)
+with stock clocks, the standard native build, 270,336 positions, eight
+sessions, FP4 + MTP, adaptive prefix caching, greedy decoding and low
+reasoning effort. `NANO_GROUP_PREFILL=1` and `NANO_WIDE_MTP=1` were
+enabled for the run. Both remain opt-in. `NANO_SPLIT_MTP=0`.
+
+| Measurement | Result |
+|---|---:|
+| Median generation, code / prose / structured (tokens/s) | 93.54 / 93.86 / 116.23 |
+| Geometric mean of the three generation rates (tokens/s) | 100.68 |
+| Cold prefill, 8K / 32K / 64K / 128K / 256K (tokens/s) | 7,428 / 7,648 / 7,070 / 6,048 / 4,533 |
+| Staggered C4, median wall time over three measured rounds (s) | 23.59 |
+| Simultaneous 4 / 8 requests, aggregate (tokens/s) | 160.73 / 218.51 |
+| Decode gates / Quality tasks / two-hop retrieval | 15/15 · 12/12 · 24/24 |
+| Mean prompt NLL, short / 32K (nats) | 1.498921 / 0.676725 |
+
+All 15 cold requests reported zero cached tokens and all 15 replays
+reused their full prefixes. The simultaneous sweep includes prefill and
+scheduling. All 45 streams used the 256-token limit on reasoning and
+produced no visible answer. Staggered C4 measured visible output
+separately. All 52,384 scored prompt tokens had finite log probabilities.
+Prompt NLL does not test the decode shortlist or speculative verification.
+
+The local SparkIndex 2.3 calculation was **83.6684** using the board at
+`e05afdd` with this run added. Scores depend on the comparison set.
+The planned second run on the 512K profile was stopped during Quality.
+Only the complete 270K run is scored here.
+
 ## 10.1.0 prefix cache checks
 
 On a shared GB10, a temporary harness loaded the checkpoint one layer at a

@@ -1,5 +1,26 @@
 # Nosia Nano releases
 
+## 10.3.0 — Anthropic Messages and GB10 decoding
+
+- Serve [Anthropic Messages](README.md#anthropic-messages) locally at
+  `POST /v1/messages` with streaming, inline images and client tools.
+  Count input tokens with `POST /v1/messages/count_tokens`.
+- Combine JSON output with optional tools in Chat Completions and Responses.
+  Include the response schema in the prompt when a JSON reply is allowed.
+  It counts toward input tokens. Limit whitespace between JSON tokens.
+- Set `NANO_SERVED_NAME` to report a model alias. Clients can still use the
+  original model ID.
+- On GB10, overlap mixer and expert work during eligible decode steps.
+  Native experts process two W1 rows per warp in batched target decoding.
+  When text repeats, verify up to seven draft tokens at once.
+- Add [opt-in settings](README.md#agent-performance-options) for speculative
+  `min_p` sampling (`NANO_FAST_MIN_P`), sparse expert decoding
+  (`NANO_GB10_SPARSE_W2`) and higher precision (`NANO_PRECISE_PREFILL`
+  and `NANO_Q8_DECODE`). All four default to off.
+  See [measurements](BENCHMARK.md).
+
+Contributors: Cyril Blaecke and Oleksandr Leushchenko.
+
 ## 10.2.0 — GitHub installer and native user service
 
 - [Install from GitHub Releases](README.md#quick-start) or run `./install.sh --service`
