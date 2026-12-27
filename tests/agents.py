@@ -12,7 +12,7 @@ from urllib.parse import urlparse
 
 from advanced import CHAT, CHAT_BODY, EXPECTED, FORMAT, SCHEMA
 from nano_http import BASE, send
-from performance import INT4_GROUPS, VARIANTS, is_switch, verify_switches
+from performance import INT4_GROUPS, VARIANTS, is_switch, verify_defaults, verify_switches
 
 STAGES = {
     "compile": "nosia_grammar_compile_seconds",
@@ -103,6 +103,7 @@ def sample(job):
 
 
 def check_settings(mode, values):
+    verify_defaults(values)
     variant = "default" if mode == "reference" else mode
     settings = {}
     for key, value in values.items():
@@ -309,6 +310,12 @@ def self_test():
             except ValueError:
                 continue
             raise AssertionError("8-bit decode accepted")
+        assert check_settings(mode, {**trial, "nosia_default_min_p": 0}) == trial
+        try:
+            check_settings(mode, {**trial, "nosia_default_min_p": 0.005})
+        except ValueError:
+            continue
+        raise AssertionError("default min_p accepted")
 
     def frame(delta, reason=None):
         data = {"choices": [{"delta": delta, "finish_reason": reason}]}

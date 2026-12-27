@@ -238,6 +238,17 @@ impl Metrics {
             "nosia_fast_min_p_enabled",
             u8::from(settings.fast_min_p)
         );
+        metric!(gauge, "nosia_default_min_p", settings.default_min_p);
+        metric!(
+            gauge,
+            "nosia_default_temperature",
+            settings.default_temperature
+        );
+        metric!(
+            gauge,
+            "nosia_default_max_tokens",
+            settings.default_max_tokens
+        );
         metric!(
             gauge,
             "nosia_precise_prefill_enabled",
@@ -571,6 +582,10 @@ mod tests {
             1
         );
         assert_eq!(text.matches("\nnosia_fast_min_p_enabled 0\n").count(), 1);
+        for name in ["min_p", "temperature", "max_tokens"] {
+            let line = format!("\nnosia_default_{name} 0\n");
+            assert_eq!(text.matches(&line).count(), 1, "{line}");
+        }
         for line in [
             "\nnosia_precise_prefill_enabled 0\n",
             "\nnosia_decode_int4_groups 15\n",

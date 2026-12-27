@@ -290,6 +290,10 @@ pub fn translate(body: &[u8]) -> Result<(Vec<u8>, Responses)> {
             response[key] = value.take();
         }
     }
+    let temperature = crate::tuning().default_temperature;
+    if temperature > 0.0 && chat["temperature"].is_null() {
+        response["temperature"] = json!(temperature);
+    }
     if !req["text"]["format"].is_null() {
         response["text"] = req["text"].take();
     }

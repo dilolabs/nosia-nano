@@ -28,6 +28,19 @@ use std::{
 };
 
 pub const MODEL: &str = "mistralai/NemoChonk-Nano-95B-A7B-Preview";
+// The output limit of a chat request that sends none. A configured value
+// shrinks to what the request can still use instead of rejecting it.
+fn default_limit(configured: usize, prompt: usize, n: usize, buffered: Option<usize>) -> usize {
+    if configured == 0 {
+        return 8192;
+    }
+    let records = buffered.map_or(CONTEXT, |top| 262144 / (top + 1));
+    configured
+        .min(CONTEXT.saturating_sub(prompt))
+        .min(CONTEXT.min(records) / n)
+        .max(1)
+}
+
 const MAX_BODY: usize = 16 * 1024 * 1024;
 const MAX_HEADERS: u64 = 32 * 1024;
 const HTTP_WORKERS: usize = SLOTS * 4;
@@ -747,13 +760,17 @@ impl Request {
     }
 
     fn complete(
-        self,
+        mut self,
         tok: &Tekken,
         queue: &Queue,
         chat: bool,
         http: &mut Http,
         check_peer: impl Fn() -> io::Result<()>,
     ) -> Result<()> {
+        // A value from the client wins, including zero.
+        self.temperature
+            .get_or_insert(crate::tuning().default_temperature);
+        self.controls.default_min_p(crate::tuning().default_min_p);
         let (stops, mut decoding) = self.validate_options(chat)?;
         let n = self.n.unwrap_or(1);
         ensure!(
@@ -770,7 +787,13 @@ impl Request {
         let limit = self
             .max_completion_tokens
             .or(self.max_tokens)
-            .unwrap_or(if chat { 8192 } else { 16 });
+            .unwrap_or(if !chat {
+                16
+            } else {
+                let buffered = !self.stream || matches!(http.api, Api::Responses(_));
+                let top = self.generated_scores(chat)?.filter(|_| buffered);
+                default_limit(crate::tuning().default_max_tokens, ids.len(), n, top)
+            });
         let min = self.min_tokens.unwrap_or_default();
         ensure!(
             !ids.is_empty()
@@ -1524,6 +1547,23 @@ mod tests {
             }
         }
         assert!(serde_json::from_value::<Request>(json!({"top_k":2.5})).is_err());
+    }
+
+    #[test]
+    fn default_output_limit_fits_the_request() {
+        for prompt in [1, CONTEXT] {
+            assert_eq!(default_limit(0, prompt, 4, Some(20)), 8192);
+        }
+        assert_eq!(default_limit(32768, 1000, 1, None), 32768);
+        assert_eq!(default_limit(32768, CONTEXT - 100, 1, None), 100);
+        assert_eq!(default_limit(CONTEXT - 1, 10, 4, None), CONTEXT / 4);
+        for (n, top) in [(1, 0), (1, 20), (4, 20)] {
+            let limit = default_limit(32768, 10, n, Some(top));
+            assert!(crate::generation::check_buffered_scores(n * limit, Some(top)).is_ok());
+            assert!(limit > 3000);
+        }
+        // Still rejected later: there is no room for any output.
+        assert_eq!(default_limit(32768, CONTEXT, 1, None), 1);
     }
 
     #[test]

@@ -250,6 +250,14 @@ INT4_GROUPS = "nosia_decode_int4_groups"
 ALL_INT4 = 15
 
 
+# The workloads send a temperature and an output limit, but no min_p.
+def verify_defaults(samples):
+    require(
+        float(samples.get("nosia_default_min_p", 0)) == 0,
+        "benchmarks need NANO_DEFAULT_MIN_P=0",
+    )
+
+
 def is_switch(name):
     return name.startswith("nosia_") and (
         name.endswith("_enabled") or name in ("nosia_grammar_cache_mib", INT4_GROUPS)
@@ -334,6 +342,7 @@ def metrics(http):
                 require(name not in samples, f"duplicate metric: {name}")
                 samples[name] = value
     # 7.3 has six fixed snapshot banks and no gauge. Newer builds can vary it.
+    verify_defaults(samples)
     switches = {k: int(v) for k, v in samples.items() if is_switch(k)}
     if not switches:
         samples.setdefault(GAUGES["snapshots_per_session"], "6")
