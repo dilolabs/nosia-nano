@@ -29,6 +29,14 @@ use std::{
 
 pub const MODEL: &str = "mistralai/NemoChonk-Nano-95B-A7B-Preview";
 const MAX_BODY: usize = 16 * 1024 * 1024;
+// Base64 of a detailed 1080p PNG takes about 2.2 MiB.
+fn max_body(images: usize) -> usize {
+    if images <= crate::images::DEFAULT_IMAGES {
+        MAX_BODY
+    } else {
+        MAX_BODY.max(images * (3 << 20))
+    }
+}
 const MAX_HEADERS: u64 = 32 * 1024;
 const HTTP_WORKERS: usize = SLOTS * 4;
 const PEER_CHECK: Duration = Duration::from_millis(100);
@@ -328,10 +336,11 @@ fn read_headers(
         !matches!(route, "GET /health" | "GET /ready") || size == 0,
         "unexpected health check body"
     );
-    if is_messages && size > MAX_BODY {
+    let limit = max_body(crate::tuning().max_images());
+    if is_messages && size > limit {
         http.error_status = "413 Payload Too Large";
     }
-    ensure!(size <= MAX_BODY, "request exceeds 16 MiB");
+    ensure!(size <= limit, "request exceeds {} MiB", limit >> 20);
     Ok(Some(RequestHead {
         size,
         continued,
@@ -1648,6 +1657,11 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn body_limit_grows_with_the_image_count() {
+        assert_eq!([4, 5, 100].map(|n| max_body(n) >> 20), [16, 16, 300]);
     }
 
     #[test]

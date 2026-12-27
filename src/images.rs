@@ -18,9 +18,30 @@ pub const GRID: usize = 28;
 const MAX_SIDE: u32 = 16384;
 const MAX_PIXELS: u32 = 16_000_000;
 const MAX_BYTES: usize = 512 << 20;
+// Raising NANO_MAX_IMAGES scales the totals below. The default keeps them.
+pub const DEFAULT_IMAGES: usize = 4;
+pub const MAX_IMAGES: usize = 256; // keeps the pixel total within u32
 static RESIDENT: AtomicUsize = AtomicUsize::new(0);
 // Serialize decompression on HTTP workers. The GPU thread never takes this lock.
 static DECODER: Mutex<()> = Mutex::new(());
+
+const TOO_MANY_PIXELS: &str = "too many pixels in the images of one request";
+
+/// Source pixels per request. Images are decoded one at a time, so with a raised
+/// count only the limit per image matters.
+fn pixel_total(count: usize) -> u32 {
+    if count <= DEFAULT_IMAGES {
+        2 * MAX_PIXELS
+    } else {
+        count as u32 * MAX_PIXELS
+    }
+}
+
+/// Normalized pixels held by all waiting requests. The largest image, 1540 by
+/// 1540, takes 27.2 MiB.
+fn resident_limit(count: usize) -> usize {
+    MAX_BYTES.max(count * (28 << 20))
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct ImageKey {
@@ -98,7 +119,7 @@ fn webp_frame(bytes: &[u8]) -> Result<(u32, u32)> {
     frame.ok_or_else(|| anyhow::anyhow!("missing WebP frame"))
 }
 
-fn decode(bytes: &[u8], format: ImageFormat, used: u32) -> Result<(DynamicImage, u32)> {
+fn decode(bytes: &[u8], format: ImageFormat, budget: u32) -> Result<(DynamicImage, u32)> {
     let mut limits = Limits::default();
     limits.max_image_width = Some(MAX_SIDE);
     limits.max_image_height = Some(MAX_SIDE);
@@ -124,7 +145,7 @@ fn decode(bytes: &[u8], format: ImageFormat, used: u32) -> Result<(DynamicImage,
     decoder.set_limits(limits)?;
     let (w, h) = decoder.dimensions();
     size(w, h)?;
-    ensure!(used + w * h <= 2 * MAX_PIXELS, "too many pixels");
+    ensure!(w * h <= budget, TOO_MANY_PIXELS);
     let orientation = decoder.orientation()?;
     let mut img = DynamicImage::from_decoder(decoder)?;
     img.apply_orientation(orientation);
@@ -190,7 +211,19 @@ fn normalize(img: DynamicImage, width: usize, height: usize) -> Vec<f32> {
 }
 
 pub fn append(url: &str, ids: &mut Vec<u32>, images: &mut Vec<Image>) -> Result<()> {
-    ensure!(images.len() < 4, "at most four images per request");
+    append_within(crate::tuning().max_images(), url, ids, images)
+}
+
+fn append_within(
+    count: usize,
+    url: &str,
+    ids: &mut Vec<u32>,
+    images: &mut Vec<Image>,
+) -> Result<()> {
+    ensure!(
+        images.len() < count,
+        "at most {count} images per request (NANO_MAX_IMAGES)"
+    );
     let (prefix, data) = url.split_once(',').unwrap_or_default();
     let format = match prefix {
         "data:image/png;base64" => ImageFormat::Png,
@@ -206,14 +239,20 @@ pub fn append(url: &str, ids: &mut Vec<u32>, images: &mut Vec<Image>) -> Result<
         image::guess_format(&bytes).ok() == Some(format),
         "image format mismatch"
     );
-    let used = images.iter().map(|im| im.source_pixels).sum();
+    let used: u32 = images.iter().map(|im| im.source_pixels).sum();
     // Hide codec errors that can include metadata controlled by the sender.
-    let (decoded, source_pixels) = decode(&bytes, format, used)
-        .map_err(|_| anyhow::anyhow!("invalid, animated or oversized image"))?;
+    let (decoded, source_pixels) =
+        decode(&bytes, format, pixel_total(count) - used).map_err(|e| {
+            if e.to_string() == TOO_MANY_PIXELS {
+                e
+            } else {
+                anyhow::anyhow!("invalid, animated or oversized image")
+            }
+        })?;
     let (width, height) = size(decoded.width(), decoded.height())?;
     let charge = width * height * 3 * size_of::<f32>();
     ensure!(
-        RESIDENT.load(Ordering::Relaxed) + charge <= MAX_BYTES,
+        RESIDENT.load(Ordering::Relaxed) + charge <= resident_limit(count),
         "image queue capacity exceeded"
     );
     let pixels = normalize(decoded, width, height);
@@ -321,11 +360,11 @@ mod tests {
         DynamicImage::new_rgba8(32, 24).write_to(&mut buf, ImageFormat::WebP)?;
         let mut bytes = buf.into_inner();
         assert_eq!(webp_frame(&bytes)?, (32, 24));
-        decode(&bytes, ImageFormat::WebP, 0)?;
+        decode(&bytes, ImageFormat::WebP, MAX_PIXELS)?;
         bytes.extend_from_slice(b"EXIF");
         let size = (bytes.len() - 8) as u32;
         bytes[4..8].copy_from_slice(&size.to_le_bytes());
-        assert!(decode(&bytes, ImageFormat::WebP, 0).is_err());
+        assert!(decode(&bytes, ImageFormat::WebP, MAX_PIXELS).is_err());
         Ok(())
     }
 
@@ -351,5 +390,33 @@ mod tests {
         }
         assert!(append(&url, &mut ids, &mut images).is_err());
         assert_eq!(images.len(), 4);
+    }
+
+    #[test]
+    fn raised_image_count_scales_the_totals() {
+        assert_eq!((pixel_total(4), resident_limit(4)), (32_000_000, 512 << 20));
+        assert_eq!(pixel_total(MAX_IMAGES), 4_096_000_000);
+        assert_eq!(resident_limit(100), 2800 << 20);
+        assert!(resident_limit(100) >= 100 * 1540 * 1540 * 3 * size_of::<f32>());
+        let (mut ids, mut images) = (vec![], vec![]);
+        // 12 megapixels each: the default total stops the third.
+        let photo = fixture(4000, 3000);
+        for _ in 0..2 {
+            append_within(4, &photo, &mut ids, &mut images).unwrap();
+        }
+        let err = append_within(4, &photo, &mut ids, &mut images).unwrap_err();
+        assert_eq!(err.to_string(), TOO_MANY_PIXELS);
+        append_within(100, &photo, &mut ids, &mut images).unwrap();
+        let small = fixture(3, 3);
+        while images.len() < 100 {
+            append_within(100, &small, &mut ids, &mut images).unwrap();
+        }
+        assert!(
+            images
+                .windows(2)
+                .all(|w| w[0].key.patch_end < w[1].key.start)
+        );
+        let err = append_within(100, &small, &mut ids, &mut images).unwrap_err();
+        assert!(err.to_string().contains("at most 100 images"));
     }
 }
