@@ -238,6 +238,7 @@ impl Metrics {
             "nosia_fast_min_p_enabled",
             u8::from(settings.fast_min_p)
         );
+        metric!(gauge, "nosia_max_images", settings.max_images());
         metric!(
             gauge,
             "nosia_precise_prefill_enabled",
@@ -571,6 +572,7 @@ mod tests {
             1
         );
         assert_eq!(text.matches("\nnosia_fast_min_p_enabled 0\n").count(), 1);
+        assert_eq!(text.matches("\nnosia_max_images 4\n").count(), 1);
         for line in [
             "\nnosia_precise_prefill_enabled 0\n",
             "\nnosia_decode_int4_groups 15\n",
