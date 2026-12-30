@@ -1283,3 +1283,92 @@ fn gpu_precise_prefill() -> Result<()> {
     assert!(prefill_passes(&mut engine, &ids, 0, first, true)?.0 != expected.0);
     Ok(())
 }
+
+// A pass that takes the final partial window must leave the same logits, drafts
+// and checkpoints as the original steps without any GB10 switch. NANO_NATIVE_MX8
+// selects other prompt operands, so run this test once with it and once without.
+#[test]
+#[ignore = "isolated 270K GB10: compare joined final windows with the original steps"]
+fn gpu_joined_tail() -> Result<()> {
+    anyhow::ensure!(
+        crate::CONTEXT == 270336 && std::env::var("NANO_ISOLATED_GPU").as_deref() == Ok("1"),
+        "requires isolated 270K GPU"
+    );
+    let root = PathBuf::from(std::env::var_os("NANO_TEST_DIR").unwrap());
+    let tok = Tekken::load(&root.join("tekken.json"))?;
+    let mut ids = vec![1];
+    tok.encode(include_str!("scheduler.rs"), &mut ids)?;
+    assert!(ids.len() > 24000);
+    let settings = |precise: bool, all: bool| crate::Tuning {
+        precise_prefill: precise,
+        fused_prefill: all,
+        native_expert: all,
+        gb10_kernels: all,
+        shared_int4: all,
+        gb10_pipeline: all,
+        gb10_fusion: all,
+        gb10_projections: all,
+        gb10_decode_attention: all,
+        ..Default::default()
+    };
+    crate::TUNING
+        .set(settings(true, true))
+        .expect("run this test on its own");
+    let mut engine = Engine::load_reserved(&Plan::load(&root)?, 2)?;
+    // Joined passes from an offset, resuming when it is not zero.
+    let joined = |engine: &mut Engine, slot: usize, prompt: &[u32], from: usize| {
+        let mut offset = from;
+        let mut blocks = vec![];
+        loop {
+            let end = crate::scheduler::prefill_boundary(offset, prompt.len(), true, true);
+            blocks.push(end - offset);
+            let mode = if offset == from && from > 0 {
+                PrefillMode::Resume
+            } else {
+                PrefillMode::Standard
+            };
+            let options = Decoding::greedy(32);
+            let input = (prompt, None);
+            let first = engine.prefill_input(slot, input, options, offset..end, mode, &mut [])?;
+            if let Some(id) = first {
+                return anyhow::Ok((id, blocks));
+            }
+            offset = end;
+        }
+    };
+    let mut wrong = vec![];
+    for precise in [true, false] {
+        // Odd and even tails with one, two and three boundaries. Short tails are
+        // the ones that once selected another cuBLAS reduction.
+        for n in [2049, 3001, 4097, 5635, 6144, 8190, 12003, 23457] {
+            let prompt = &ids[..n];
+            engine.set_trials(settings(precise, false))?;
+            engine.set_precise(if precise { 59 } else { 0 })?;
+            let first = start(&mut engine, 0, prompt, 0, 32)?;
+            let expected = prefill_trace(&mut engine, 0, first)?;
+            engine.set_trials(settings(precise, true))?;
+            engine.set_precise(if precise { 59 } else { 0 })?;
+            let (first, blocks) = joined(&mut engine, 0, prompt, 0)?;
+            let mut same = vec![prefill_trace(&mut engine, 0, first)? == expected];
+            // Every checkpoint this pass saved must continue to the same place.
+            let mut hits = engine.checkpoints(0)?.to_vec();
+            hits.retain(|&hit| hit > 0 && hit < n && hit % 2048 == 0);
+            hits.sort_unstable();
+            hits.dedup();
+            for &hit in &hits {
+                engine.clone_prefix(0, 1, hit, n)?;
+                let first = start(&mut engine, 1, prompt, hit, 32)?;
+                same.push(prefill_trace(&mut engine, 1, first)? == expected);
+                engine.clone_prefix(0, 1, hit, n)?;
+                let (first, _) = joined(&mut engine, 1, prompt, hit)?;
+                same.push(prefill_trace(&mut engine, 1, first)? == expected);
+            }
+            eprintln!("joined precise={precise} n={n} blocks={blocks:?} hits={hits:?} {same:?}");
+            if same.contains(&false) {
+                wrong.push((precise, n));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "changed results: {wrong:?}");
+    Ok(())
+}

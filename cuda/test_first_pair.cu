@@ -109,10 +109,10 @@ void check_recurrence(Prompt *p) {
             }
         }
     }
-    // Paired storage is valid only on an explicitly cold two- or four-window pass.
-    assert(gdp.enqueue(p->gdp, p->rows.v, p->coeff, state, p->rows.mixed, PAIR_ROWS, {}, false,
+    // Paired storage needs a pass of at least one full window.
+    assert(gdp.enqueue(p->gdp, p->rows.v, p->coeff, state, p->rows.mixed, WINDOW - 1, {}, false,
                        GdpValues::Pairs) == cudaErrorInvalidValue);
-    assert(prefill_recurrence(p->gdp, p->rows.v, p->coeff, state, p->rows.mixed, WINDOW, {},
+    assert(prefill_recurrence(p->gdp, p->rows.v, p->coeff, state, p->rows.mixed, WINDOW - 2, {},
                               cudaStreamPerThread, GdpValues::Pairs) == cudaErrorInvalidValue);
     if constexpr (CHUNK > PAIR_ROWS) {
         // Pack independently of cold_value_pairs. Every input is exactly BF16.
@@ -268,9 +268,9 @@ int main() {
     static_assert(offsetof(Prompt, gdp) % 256 == (CHUNK > PAIR_ROWS ? 0 : 136));
     static_assert(CHUNK == PAIR_ROWS ||
                   offsetof(Prompt, gdp) + sizeof(Prompt::gdp) == offsetof(Prompt, low));
-    static_assert(!cold_pass(PAIR_ROWS, false));
-    static_assert(!cold_pass(WINDOW, true));
-    static_assert(!cold_pass(PAIR_ROWS - 1, true));
+    static_assert(!cold_pass(WINDOW - 1));
+    static_assert(cold_pass(WINDOW) == (CONTEXT == 270336));
+    static_assert(cold_pass(PAIR_ROWS - 1) == (CONTEXT == 270336));
     static_assert(cold_pass(PAIR_ROWS, true) == (CONTEXT == 270336));
     static_assert(cold_pass(CHUNK, false) == (CONTEXT == 270336));
     static_assert(CHUNK == (CONTEXT == 270336 ? 4 : 2) * WINDOW);
@@ -285,8 +285,15 @@ int main() {
     static_assert(valid_prefill_end(0, CHUNK, WINDOW, false));
     static_assert(!valid_prefill_end(0, CHUNK, CHUNK, true));
     static_assert(!valid_prefill_end(0, CHUNK - 1, CHUNK, false));
+    // The last pass may end with a partial window, but only from a boundary.
+    static_assert(valid_prefill_end(0, CHUNK - 1, CHUNK - 1, false) == (CHUNK == 8192));
+    static_assert(valid_prefill_end(WINDOW, 3 * WINDOW - 5, 3 * WINDOW - 5, false) == (CHUNK == 8192));
+    static_assert(!valid_prefill_end(WINDOW, 3 * WINDOW - 5, 3 * WINDOW - 5, false, false));
+    static_assert(!valid_prefill_end(WINDOW, 3 * WINDOW - 5, 3 * WINDOW - 5, true));
+    static_assert(!valid_prefill_end(WINDOW + 1, 3 * WINDOW - 5, 3 * WINDOW - 5, false));
+    static_assert(!valid_prefill_end(WINDOW, 4 * WINDOW, 3 * WINDOW - 5, false));
     static_assert(!valid_prefill_end(0, 3 * WINDOW, CHUNK, false));
-    static_assert(!valid_prefill_end(WINDOW, 4 * WINDOW, CHUNK, false));
+    static_assert(valid_prefill_end(WINDOW, 4 * WINDOW, 4 * WINDOW, false) == (CHUNK == 8192));
     static_assert(valid_prefill_end(0, CHUNK + 1, CHUNK, false));
     static_assert(valid_prefill_end(0, 8 * CHUNK, CHUNK, false));
     auto *p = allocate<Prompt>(1);

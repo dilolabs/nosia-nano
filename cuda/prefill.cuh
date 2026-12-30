@@ -10,11 +10,9 @@
 // Checkpoint placement always follows the original window boundaries.
 constexpr int PAIR_ROWS = 2 * WINDOW;
 constexpr int CHUNK = CONTEXT == 270336 ? 4 * WINDOW : PAIR_ROWS;
-// Four windows are exclusive to cold text. Two windows also occur on
-// other requests, so they require an explicit scheduler decision.
-constexpr bool cold_pass(int n, bool cold_pair) {
-    return CHUNK > PAIR_ROWS && (n == CHUNK || (cold_pair && n == PAIR_ROWS));
-}
+// The wide kernels give the same rows as the original ones. They pay off once
+// a pass covers a full window. A paired cold pass is always at least that long.
+constexpr bool cold_pass(int n, bool = false) { return CHUNK > PAIR_ROWS && n >= WINDOW; }
 // At most three internal boundaries in one forward pass. A null entry
 // means the original plan does not retain this window.
 template <class T> using Midpoints = std::array<T *, 3>;
@@ -30,7 +28,12 @@ constexpr int prefill_span(int start, int left) {
 constexpr bool valid_prefill_end(int start, int n, int end, bool scores, bool wide = true) {
     if (end == start + prefill_span(start, n - start))
         return true;
-    if (scores || start % WINDOW || end > n || (!start && n / WINDOW % 2 != 0))
+    if (scores || start % WINDOW || end > n)
+        return false;
+    // The last pass can take everything that is left, including a partial window.
+    if (wide && CHUNK > PAIR_ROWS && end == n && end - start < CHUNK)
+        return true;
+    if (!start && n / WINDOW % 2 != 0)
         return false;
     return (!start && end == PAIR_ROWS) || (wide && CHUNK > PAIR_ROWS && end - start == CHUNK);
 }
@@ -49,7 +52,7 @@ inline cudaError_t prefill_recurrence(const GdpInput *input, const float *v,
                                       Midpoints<float> mid, cudaStream_t stream,
                                       GdpValues values = GdpValues::Rows) {
     if (values == GdpValues::Pairs) {
-        if (!cold_pass(n, true))
+        if (!cold_pass(n))
             return cudaErrorInvalidValue;
         wide_recurrent<<<dim3(2, 24), 128, 0, stream>>>(input, v, coeff, state, out, n, mid[0],
                                                         mid[1], mid[2]);
@@ -108,7 +111,7 @@ struct GdpStream {
                         float *state, float *out, int n, Midpoints<float> mid,
                         bool cold_pair = false, GdpValues values = GdpValues::Rows) {
         // Keep the recurrence resident while the expert projections run.
-        if (values == GdpValues::Pairs && !cold_pass(n, cold_pair))
+        if (values == GdpValues::Pairs && !cold_pass(n))
             return cudaErrorInvalidValue;
         if (cold_pass(n, cold_pair)) {
             if (values == GdpValues::Pairs)
@@ -1263,12 +1266,17 @@ struct Gemm {
         int step = rows <= 24 || windows ? WINDOW : rows == 128 ? PAIR_ROWS : n;
         // Keep the serial cuBLAS shape for BF16 as well: even one changed
         // router score can change the next layer.
-        for (int i = 0, part = 0; i < n && status == CUBLAS_STATUS_SUCCESS; i += step) {
+        for (int i = 0, part = 0, count; i < n && status == CUBLAS_STATUS_SUCCESS; i += count) {
             if (group)
                 step = group->lengths[part++];
+            count = std::min(n - i, step);
+            // A partial window at the end of a joined pass keeps its own shape,
+            // and so do the full windows before it.
+            if (!group && count > WINDOW)
+                count -= count % WINDOW;
             void *result = full ? static_cast<void *>(out + i * rows)
                                 : static_cast<void *>((dst ? dst : p->result) + i * rows);
-            status = multiply(CUBLAS_OP_T, rows, std::min(n - i, step), k, 1, w, k,
+            status = multiply(CUBLAS_OP_T, rows, count, k, 1, w, k,
                               (src ? src : p->input) + i * k, result,
                               full ? CUDA_R_32F : CUDA_R_16BF, WINDOW);
         }

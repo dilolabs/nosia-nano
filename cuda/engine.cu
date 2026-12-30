@@ -1109,7 +1109,7 @@ struct Engine {
                                                 nullptr, prompt->coeff, prompt->gdp, prev);
                         } else if (cold) {
                             auto kernel = values == GdpValues::Pairs ? cold_value_pairs : cold_values;
-                            kernel<<<dim3(V / 256, n / 2), 256>>>(prompt->result, x, h,
+                            kernel<<<dim3(V / 256, (n + 1) / 2), 256>>>(prompt->result, x, h,
                                                                   weight(w[10]), n, prev);
                         } else
                             prompt_conv<<<dim3(cols / 256, n), 256>>>(
@@ -2294,7 +2294,8 @@ extern "C" const char *nc_part(Engine *e, size_t slot, const uint32_t *ids, size
         return "invalid prefix segment";
     auto &seq = e->sessions[slot];
     const bool wide = e->gb10_fusion && !resume && (!offset || !seq.resumed);
-    if (stop > n || !valid_prefill_end(int(offset), int(n), int(stop), scores != nullptr, wide))
+    if (stop > n || !valid_prefill_end(int(offset), int(n), int(stop), scores != nullptr,
+                                       e->gb10_fusion))
         return "invalid prefix boundary";
     if (cold_pair && (CONTEXT != 270336 || !wide || scores || patches || stop - offset != PAIR_ROWS))
         return "invalid cold prefill pair";

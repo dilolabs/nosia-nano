@@ -282,8 +282,9 @@ __device__ inline float convolve_row(const BF *proj, int t, int c, int width, in
     return a * float(w[0]) + b * float(w[1]) + d * float(w[2]) + u * float(w[3]);
 }
 
-// Cold blocks are whole windows. Read the three preceding taps once,
-// reuse them for adjacent V rows and save the last three raw projections.
+// Read the three preceding taps once, reuse them for adjacent V rows and save
+// the last three raw projections. An odd pass ends with a pair whose second row
+// is past the end: its value is never used and must not reach the history.
 template <int Width, int Rows, class Write>
 __device__ inline void cold_convolution(const BF *__restrict__ proj, int t, int c, int n,
                                         const BF *__restrict__ weight, float *__restrict__ history,
@@ -304,7 +305,7 @@ __device__ inline void cold_convolution(const BF *__restrict__ proj, int t, int 
         float z = x[j] * float(w.x[0]) + x[j + 1] * float(w.x[1]) +
                   x[j + 2] * float(w.x[2]) + x[j + 3] * float(w.x[3]);
         store(j, bf(z * sigmoid(z)));
-        if (t + j >= n - 3)
+        if (t + j >= n - 3 && t + j < n)
             history[(t + j + 3 - n) * CONV + c] = x[j + 3];
     }
 }
