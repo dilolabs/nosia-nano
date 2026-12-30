@@ -539,11 +539,15 @@ __device__ __forceinline__ void expert_mma(float (&v)[4], uint4 a, uint4 b, uint
         : "r"(a.z), "r"(b.z), "r"(a.w), "r"(b.w), "r"(u.z), "r"(u.w), "r"(sa), "r"(sb));
 }
 
-// E2M1 codes are exact in E4M3: 0, 0.5, 1, 1.5, 2, 3, 4, 6 and the sign.
+// E2M1 codes are exact in E4M3: 0, 0.5, 1, 1.5, 2, 3, 4, 6 and the sign. A
+// selector with its top bit set replicates the sign of the chosen byte, so
+// 0x80 becomes 0xff and its next bit carries the sign of the code. The
+// __byte_perm intrinsic would drop that bit.
 __device__ __forceinline__ unsigned expert_e4m3_half(unsigned codes) {
-    unsigned sign = (codes & 8) << 4 | (codes & 0x80) << 8 | (codes & 0x800) << 12 |
-                    (codes & 0x8000) << 16;
-    return __byte_perm(0x3c383000u, 0x4c484440u, codes & 0x7777) | sign;
+    unsigned magnitude = __byte_perm(0x3c383000u, 0x4c484440u, codes & 0x7777);
+    unsigned sign;
+    asm("prmt.b32 %0, %1, %1, %2;" : "=r"(sign) : "r"(0x80808080u), "r"(codes));
+    return magnitude | ((sign << 1) & 0x80808080u);
 }
 __device__ __forceinline__ uint2 expert_e4m3(unsigned codes) {
     return {expert_e4m3_half(codes), expert_e4m3_half(codes >> 16)};
