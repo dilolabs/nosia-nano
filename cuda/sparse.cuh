@@ -193,6 +193,14 @@ constexpr bool stage_queries(bool enabled, int end) {
     return enabled && end > WINDOW && end <= 4096;
 }
 
+// A resumed prompt packs its whole key and value history once per layer and
+// pass, about 12 ns a key. The fused kernels save over 3 us a query, so they
+// pay off from about one query per 300 keys. Stay well clear of that.
+constexpr bool warm_projection(int rows, int end) {
+    return CHUNK > PAIR_ROWS && rows >= 256 && end >= PAIR_ROWS && end <= CONTEXT &&
+           end / 64 <= rows;
+}
+
 enum class AttentionOutput { Rows, Projection };
 
 // Return the packed projection input when available. Otherwise the caller
@@ -207,7 +215,9 @@ inline Nvfp4 fast_attend(Gemm &g, const BF *kv, const int *selected, bool double
     int end = position + offset + g.n;
     bool staged = stage_queries(pipeline, end);
     bool packed = prefill_qk::use_packed(pipeline, g.n + offset, end, g.cold_pair, double_buffer);
-    bool cold = pipeline && double_buffer && cold_pass(g.n + offset, g.cold_pair);
+    const bool warm = pipeline && double_buffer && output != AttentionOutput::Rows &&
+                      warm_projection(g.n, end);
+    bool cold = warm || (pipeline && double_buffer && cold_pass(g.n + offset, g.cold_pair));
     // The first dense window has finished using the scratch beyond Q.
     // The two remaining bands hold packed queries and the key history.
     static_assert(2 * CHUNK * 4096 + prefill_qk::key_limit * 256 <=
@@ -218,8 +228,8 @@ inline Nvfp4 fast_attend(Gemm &g, const BF *kv, const int *selected, bool double
     // On GB10, four groups of 48 blocks cover one full tile. Keep the
     // original tile and score paths for partial projections and BF16 output.
     constexpr int width = 192;
-    bool full = cold && output == AttentionOutput::Projection && end >= PAIR_ROWS &&
-                end <= CONTEXT && g.n % large == 0;
+    bool full = warm || (cold && output == AttentionOutput::Projection && end >= PAIR_ROWS &&
+                         end <= CONTEXT && g.n % large == 0);
     packed = packed || full;
     // Below 64K the key history lives in result, leaving room before V.
     int capacity = full && end > prefill_qk::key_limit ? width : large;
