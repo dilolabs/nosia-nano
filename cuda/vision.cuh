@@ -88,8 +88,8 @@ inline bool valid_layout(size_t bytes, const uint64_t *offsets) {
 }
 
 struct Encoder {
-    uint8_t *storage = nullptr;
-    size_t bytes;
+    uint8_t *storage = nullptr, *work = nullptr;
+    size_t bytes, work_bytes = 0;
     uint64_t offsets[tensors];
     cublasHandle_t handle = nullptr;
 
@@ -99,8 +99,26 @@ struct Encoder {
     ~Encoder() {
         if (handle)
             cublasDestroy(handle);
+        release();
         if (storage)
             cudaFree(storage);
+    }
+    // One work buffer for the images of a request.
+    const char *reserve(size_t size) {
+        if (size <= work_bytes)
+            return nullptr;
+        release();
+        if (auto *error = capacity(size))
+            return error;
+        NC_VISION_TRY(cudaMalloc(&work, size));
+        work_bytes = size;
+        return nullptr;
+    }
+    void release() {
+        if (work)
+            cudaFree(work);
+        work = nullptr;
+        work_bytes = 0;
     }
 
     const char *open(size_t size, const uint64_t *table) {
@@ -260,7 +278,7 @@ __global__ void gelu_tanh(Bf *data) {
     data[i] = Bf(.5f * x * (1.f + tanhf(.7978845608028654f * (x + .044715f * x * x * x))));
 }
 
-// One transient allocation shared by all layers. Each slot is n * hidden BF16.
+// One buffer shared by all layers. Each slot is n * hidden BF16.
 // Attention: x | norm/mixed | q | k | v | scores (FP32, 2 slots) | probabilities
 // MLP:       x | norm/delta | gate (3 slots) | up (3 slots)
 struct Image {
@@ -272,18 +290,14 @@ struct Image {
         : encoder(e), cols(width / patch), n(cols * (height / patch)), slot(n * hidden) {}
     Image(const Image &) = delete;
     Image &operator=(const Image &) = delete;
-    ~Image() {
-        if (x)
-            cudaFree(x);
-    }
 
     const char *embed(const float *pixels) {
         static_assert(2 * ff == 6 * hidden && heads * tile == hidden);
         static_assert(48 * threads >= (max_side / patch) * (max_side / patch));
         size_t bytes = 8 * slot * sizeof(Bf);
-        if (auto *error = capacity(bytes))
+        if (auto *error = encoder.reserve(bytes))
             return error;
-        NC_VISION_TRY(cudaMalloc(&x, bytes));
+        x = reinterpret_cast<Bf *>(encoder.work);
         norm = x + slot;
         temp = norm + slot;
         float *chw = reinterpret_cast<float *>(temp);
@@ -405,6 +419,11 @@ extern "C" const char *nc_vision_encode(void *ctx, const float *pixels, int widt
         if (auto *error = image.block(layer))
             return error;
     return image.project(out);
+}
+
+// Return the work buffer to text requests until the next image.
+extern "C" void nc_vision_release(void *ctx) {
+    static_cast<nc_vision::Encoder *>(ctx)->release();
 }
 
 extern "C" void nc_vision_close(void *ctx) { delete static_cast<nc_vision::Encoder *>(ctx); }

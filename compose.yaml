@@ -30,6 +30,7 @@ services:
       - NANO_PARTIAL_TOP_K
       - NANO_FAST_TOP_K
       - NANO_FAST_MIN_P
+      - NANO_MAX_IMAGES
       - NANO_Q8_DECODE
       - NANO_PRECISE_PREFILL
       - NANO_FUSED_PREFILL
