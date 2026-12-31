@@ -486,9 +486,10 @@ image do), the request limit grows to 3 MiB per allowed image and the cap on
 normalized inputs to 28 MiB per allowed image, if larger than the defaults.
 An image that the server has seen before is hashed but not decoded again while
 the prompt cache covers it. Encoding an uncached 1080p screenshot takes about
-2.1 s on the GPU. Uncached images are
-encoded back to back, and other sessions wait. Projected rows need up to
-18 MiB more per uncached image.
+2.1 s on the GPU. Other sessions
+generate between two uncached images; only those of a request's first block are
+encoded without a pause. Projected rows need up to 18 MiB more per image of
+the current block.
 
 The first image loads the checkpoint's 3.11 GiB BF16 vision encoder on the GPU
 thread. Its weights stay resident until shutdown. In addition to the text

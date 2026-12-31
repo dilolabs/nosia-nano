@@ -17,7 +17,7 @@ use std::{
         atomic::{AtomicU8, Ordering},
         mpsc::{self, Receiver, SyncSender, TrySendError, sync_channel},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 const BLOCK: usize = 2048;
@@ -385,10 +385,7 @@ impl Incoming {
     }
 
     #[cfg(test)]
-    pub fn recv_timeout(
-        &self,
-        timeout: std::time::Duration,
-    ) -> Result<Vec<Job>, mpsc::RecvTimeoutError> {
+    pub fn recv_timeout(&self, timeout: Duration) -> Result<Vec<Job>, mpsc::RecvTimeoutError> {
         self.wake.recv_timeout(timeout)?;
         Ok(self.input.lock().unwrap().groups.pop_front().unwrap())
     }
@@ -546,6 +543,10 @@ impl Queue {
 
 struct Active {
     job: Job,
+    // Images from `encoded` on still wait for the encoder.
+    images: Option<Arc<[Image]>>,
+    encoded: usize,
+    encoding: Duration,
     visual: Option<Projected>,
     source: usize,
     cached: usize,
@@ -556,6 +557,52 @@ struct Active {
 }
 
 impl Active {
+    /// Encode the images of the rows up to `end`, or return false to continue in
+    /// the next step. An image takes longer than a block of text, so other
+    /// sessions generate between two of them. The first block never waits: it
+    /// may clone a prefix from a slot that another request can take.
+    fn encode(&mut self, model: &mut impl Model, end: usize) -> Result<bool> {
+        let Some(input) = &self.job.request.prompt.images else {
+            return Ok(true);
+        };
+        let first = self.start == self.cached;
+        if first {
+            let images = input
+                .take()
+                .ok_or_else(|| anyhow!("cancelled image request"))?;
+            // A checkpoint can split a frame. Project it in full; block()
+            // selects only the remaining rows and one-token lookahead.
+            self.encoded = images.partition_point(|im| im.key.patch_end <= self.start);
+            self.images = Some(images);
+        }
+        let Some(images) = self.images.clone() else {
+            return Ok(true);
+        };
+        // The drafter also reads the embedding at `end`.
+        let mut next = images.partition_point(|im| im.key.start <= end);
+        if self.encoded < next {
+            if !first {
+                next = self.encoded + 1;
+            }
+            let begin = Instant::now();
+            let rows = model.project(&images[self.encoded..next], &self.job)?;
+            self.encoding += begin.elapsed();
+            match &mut self.visual {
+                Some(visual) => visual.append(rows, self.start),
+                None => self.visual = Some(rows),
+            }
+            self.encoded = next;
+            if next == images.len() {
+                self.images = None;
+            }
+            return Ok(first);
+        }
+        if next == images.len() {
+            self.images = None;
+        }
+        Ok(true)
+    }
+
     fn prefill(
         &mut self,
         model: &mut impl Model,
@@ -563,19 +610,6 @@ impl Active {
         end: usize,
         mode: PrefillMode,
     ) -> Result<Option<u32>> {
-        if self.start == self.cached
-            && let Some(input) = &self.job.request.prompt.images
-        {
-            let images = input
-                .take()
-                .ok_or_else(|| anyhow!("cancelled image request"))?;
-            // A checkpoint can split a frame. Project it in full; block()
-            // selects only the remaining rows and one-token lookahead.
-            let skip = images.partition_point(|im| im.key.patch_end <= self.start);
-            if skip < images.len() {
-                self.visual = Some(model.project(&images[skip..], &self.job)?);
-            }
-        }
         model.prefill(slot, self, end, mode)
     }
 
@@ -1068,6 +1102,9 @@ impl Scheduler {
         self.slots[slot].cache = None;
         self.slots[slot].active = Some(Active {
             job,
+            images: None,
+            encoded: 0,
+            encoding: Duration::ZERO,
             visual: None,
             source,
             cached,
@@ -1228,9 +1265,16 @@ impl Scheduler {
         } else {
             PrefillMode::Standard
         };
+        match a.encode(model, end) {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(_) if a.job.cancelled() => return self.release(slot),
+            Err(error) => return self.fail(slot, &error),
+        }
         let started = Instant::now();
         let result = a.prefill(model, slot, end, mode).and_then(|first| {
-            a.job.ticket.block(end - a.start, started.elapsed());
+            let elapsed = started.elapsed() + std::mem::take(&mut a.encoding);
+            a.job.ticket.block(end - a.start, elapsed);
             ensure!(
                 first.is_some() == (end == a.job.request.prompt.ids.len()),
                 "inconsistent prefill progress"
@@ -2440,6 +2484,58 @@ mod tests {
             assert_eq!(appended.rx.try_recv()??.cached_tokens, BLOCK + 20);
             assert!(model.projected.is_empty());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn other_sessions_generate_between_two_images() -> Result<()> {
+        let (q, rx) = queue_for(2);
+        let mut s = Scheduler::new(2);
+        let mut model = Mock::default();
+        let running = q.submit(request(7, 5, 200))?;
+        s.step(&mut model, &rx);
+        while running.rx.try_recv().is_ok() {}
+        // One frame at the end of the first block and three in the second.
+        let frame = crate::images::fixture(56, 28);
+        let (mut ids, mut images) = (vec![1], vec![]);
+        let at = [BLOCK, BLOCK + 50, BLOCK + 60, BLOCK + 70];
+        for pos in at {
+            ids.resize(pos, 77);
+            crate::images::append(&frame, &mut ids, &mut images)?;
+        }
+        ids.resize(2 * BLOCK + 10, 77);
+        let images: Arc<[_]> = images.into();
+        let pixels = Arc::downgrade(&images);
+        let mut req = request(1, 0, 1);
+        req.prompt.ids = ids.into();
+        req.prompt.images = Some(Attachments::new(images));
+        let visual = q.submit(req)?;
+        let mut seen = vec![];
+        while visual.rx.try_recv().is_err() {
+            let before = model.projected.len();
+            s.step(&mut model, &rx);
+            if model.projected.len() > before {
+                seen.push((model.projected[before..].to_vec(), model.prefills.len()));
+                // The running request gets tokens before the next image.
+                while running.rx.try_recv().is_ok() {}
+                for _ in 0..DECODE_STEPS {
+                    s.step(&mut model, &rx);
+                }
+                assert!(running.rx.try_recv().is_ok());
+            }
+            assert!(seen.len() < 10);
+        }
+        // The first block needs the lookahead and does not wait.
+        assert_eq!(
+            seen,
+            [
+                (vec![at[0]], 2),
+                (vec![at[1]], 2),
+                (vec![at[2]], 2),
+                (vec![at[3]], 2)
+            ]
+        );
+        assert!(pixels.upgrade().is_none());
         Ok(())
     }
 

@@ -187,6 +187,15 @@ impl Projected {
         })
     }
 
+    /// Add later images, and forget the rows before `start`.
+    pub fn append(&mut self, next: Self, start: usize) {
+        let done = self.positions.partition_point(|&p| (p as usize) < start);
+        self.positions.drain(..done);
+        self.rows.drain(..D * done);
+        self.positions.extend(next.positions);
+        self.rows.extend(next.rows);
+    }
+
     pub fn block(&self, segment: Range<usize>) -> (&[u32], &[u16]) {
         // MTP pairs hidden[p] with embedding[p+1], even across a block
         // boundary. The last row may be needed again as the next target.
@@ -227,6 +236,14 @@ mod tests {
         assert_eq!(rows.len(), 4 * 3072);
         assert_eq!(rows[0], 1);
         assert_eq!(rows.last(), Some(&4));
+        // Images can also arrive one by one.
+        let mut parts = Projected::layout(&images[..1], &ids)?;
+        parts.append(Projected::layout(&images[1..], &ids)?, 0);
+        assert_eq!(parts.positions, projected.positions);
+        assert_eq!(parts.rows.len(), projected.rows.len());
+        projected.append(Projected::layout(&[], &ids)?, 2050);
+        assert_eq!(projected.positions, [2050, 2051, 2053]);
+        assert_eq!((projected.rows.len(), projected.rows[0]), (3 * D, 2));
         ids[2050] = 12;
         assert!(Projected::layout(&images, &ids).is_err());
         Ok(())
