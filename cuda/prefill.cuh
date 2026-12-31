@@ -1,6 +1,7 @@
 #pragma once
 #include "ops.cuh"
 #include "fp4.cuh"
+#include "mx8.cuh"
 #include <array>
 #include <cstddef>
 #include <cublas_v2.h>
@@ -199,12 +200,12 @@ struct BranchJoin {
 
 // Each lane owns the same coordinates as norm<D>. Feed the next projection
 // from registers after rounding all three updated residuals to BF16.
-template <bool Pack = false, bool SaveIndex = false>
+template <bool Pack = false, bool SaveIndex = false, bool Exact = false>
 __global__ void prompt_stream(BF *streams, const BF *write, const BF *keep, const BF *update,
                               const BF *extra, const BF *read, const BF *weight, BF *input, bool mx,
                               const BF *route_read, const BF *route_weight, BF *shortcut,
                               Nvfp4 low = {}, BF *index = nullptr) {
-    static_assert(!SaveIndex || Pack);
+    static_assert((!SaveIndex || Pack || Exact) && !(Pack && Exact));
     int row = blockIdx.x;
     streams += row * 3 * D;
     // These logits are layer weights, independent of the coordinate. Read
@@ -219,7 +220,7 @@ __global__ void prompt_stream(BF *streams, const BF *write, const BF *keep, cons
                      route_read ? bf(sigmoid(float(route_read[s]))) : 0.f};
     };
     Gates gates[3];
-    if constexpr (Pack) {
+    if constexpr (Pack || Exact) {
 #pragma unroll
         for (int s = 0; s < 3; s++)
             gates[s] = coefficients(s);
@@ -232,7 +233,7 @@ __global__ void prompt_stream(BF *streams, const BF *write, const BF *keep, cons
         float value = 0, route = 0;
 #pragma unroll
         for (int s = 0; s < 3; s++) {
-            auto c = Pack ? gates[s] : coefficients(s);
+            auto c = Pack || Exact ? gates[s] : coefficients(s);
             float v = bf(fmaf(u, c.write, c.keep * float(streams[s * D + i])));
             streams[s * D + i] = BF(v);
             if (read)
@@ -251,7 +252,7 @@ __global__ void prompt_stream(BF *streams, const BF *write, const BF *keep, cons
         return;
     float inv = rsqrtf(reduce(sum) / D + 1.e-5f);
     float route_inv = route_read ? rsqrtf(reduce(route_sum) / D + 1.e-5f) : 0.f;
-    __shared__ __align__(16) BF normalized[D];
+    __shared__ __align__(16) BF normalized[Pack ? D : 1];
 #pragma unroll
     for (int j = 0; j < D / 256; j++) {
         int i = j * 256 + threadIdx.x;
@@ -259,10 +260,19 @@ __global__ void prompt_stream(BF *streams, const BF *write, const BF *keep, cons
         // DSA uses the BF16 projection input before MXFP8 rounding.
         if constexpr (SaveIndex)
             index[row * D + i] = BF(result);
-        BF v = BF(SaveIndex || mx ? warp_mx(result) : result);
+        BF v;
+        if constexpr (Exact) {
+            // A warp holds one MXFP8 block of each stripe.
+            auto code = mx8::warp_code(result);
+            low.values[row * D + i] = code.value;
+            if (!(i % 32))
+                low.scales[mx8::scale_index(row, i / 32, D)] = code.scale;
+            v = BF(code.rounded());
+        } else
+            v = BF(SaveIndex || mx ? warp_mx(result) : result);
         if constexpr (Pack)
             normalized[i] = v;
-        if (!Pack || input)
+        if (!(Pack || Exact) || input)
             input[row * D + i] = v;
         if (route_read)
             shortcut[row * D + i] = BF(y[j] * route_inv * float(route_weight[i]));
@@ -284,7 +294,17 @@ inline Nvfp4 prepare_prompt_stream(int n, BF *streams, const BF *write, const BF
                                    const BF *update, const BF *extra, const BF *read,
                                    const BF *weight, BF *input, char next, const BF *route_read,
                                    const BF *route_weight, BF *shortcut, uint8_t *low = nullptr,
-                                   BF *index = nullptr, bool full = false) {
+                                   BF *index = nullptr, bool full = false, bool exact = false) {
+    if (exact && low && read) {
+        auto out = mx8::layout(low, n, D);
+        // Attention projects K and V from the BF16 rows.
+        BF *side = next == '*' ? input : nullptr;
+        auto kernel = index && next == '*' ? prompt_stream<false, true, true>
+                                           : prompt_stream<false, false, true>;
+        kernel<<<n, 256>>>(streams, write, keep, update, extra, read, weight, side, true, route_read,
+                           route_weight, shortcut, out, index);
+        return out;
+    }
     if (low && read) {
         auto out = fp4_layout(low, n, D);
         BF *side = full || (next != 'E' && next != '-') ? input : nullptr;
@@ -1152,6 +1172,7 @@ struct Gemm {
     cublasStatus_t status = CUBLAS_STATUS_SUCCESS;
     cublasLtHandle_t lt = nullptr;
     Nvfp4 low_input;
+    Nvfp4 exact_input; // the current BF16 input as native MXFP8, once packed
     bool cold_pair = false;
     const ShortBatch *group = nullptr;
     int lead = 0; // rows before the first window boundary, a GEMM of their own
@@ -1216,6 +1237,16 @@ struct Gemm {
     }
 
     void quantize(int k) { low_input = pack_fp4<4>(p->input, p->low, n, k); }
+    // Same operands as the BF16 product of MXFP8-rounded rows.
+    void exact_project(Nvfp4 w, float *out, int rows, int k, BF *dst) {
+        if (status != CUBLAS_STATUS_SUCCESS)
+            return;
+        if (!exact_input.values)
+            exact_input = mx8::launch(p->input, p->low, n, k);
+        status = mx8::gemm(lt, w, exact_input, dst, rows, n, k);
+        if (out && status == CUBLAS_STATUS_SUCCESS)
+            cast_rows<<<rows * n / 256, 256>>>(dst, out, rows * n);
+    }
     void low_project(Nvfp4 w, float *out, int rows, int k, BF *dst) {
         if (group) {
             // Changing N can change the split-K reduction even for the same

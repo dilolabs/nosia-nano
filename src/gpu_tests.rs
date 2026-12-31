@@ -1227,6 +1227,11 @@ fn gpu_default_prefill() -> Result<()> {
 }
 const BASE_PREFILL: (&str, &str) = ("37dcf5cf288a1178", "9a79bec43789e4af");
 
+// The tests of precise prompts use the other operands with NANO_NATIVE_MX8=1.
+fn native_mx8() -> bool {
+    std::env::var("NANO_NATIVE_MX8").as_deref() == Ok("1")
+}
+
 // NANO_PRECISE_PREFILL must give the same rows for every pass size, with or
 // without the GB10 switches, and from a checkpoint.
 #[test]
@@ -1240,6 +1245,7 @@ fn gpu_precise_prefill() -> Result<()> {
     assert_eq!(ids.len(), 16384);
     let settings = |all: bool| crate::Tuning {
         precise_prefill: true,
+        native_mx8: native_mx8(),
         fused_prefill: all,
         native_expert: all,
         gb10_kernels: all,
@@ -1301,6 +1307,7 @@ fn gpu_joined_tail() -> Result<()> {
     assert!(ids.len() > 24000);
     let settings = |precise: bool, all: bool| crate::Tuning {
         precise_prefill: precise,
+        native_mx8: native_mx8(),
         fused_prefill: all,
         native_expert: all,
         gb10_kernels: all,

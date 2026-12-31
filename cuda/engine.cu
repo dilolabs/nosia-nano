@@ -391,11 +391,13 @@ struct Engine {
     // 2 dense FFN, 4 GDP Q/K/V, 8 GDP gate and output, 16 attention query and
     // output, 32 FP8 inputs for the first expert projection.
     int precise = 0;
+    bool native_mx8 = false;
     bool low_prefill(int i, int j) const {
         char kind = layer[i].kind;
         int group = kind == 'E' ? 1 : kind == '-' ? 2 : kind == '*' ? 16 : j <= 6 ? 4 : 8;
         return dense[i][j].values && !(precise & group);
     }
+    bool exact_prefill(int i, int j) const { return exact[i][j].values && !low_prefill(i, j); }
     // Whether the residual row before layer i is read as FP4, and as BF16.
     bool low_row(int i) const {
         return low_prefill(i, 4) || (layer[i].kind == 'M' && low_prefill(i, 15));
@@ -418,6 +420,8 @@ struct Engine {
     uint8_t *low = nullptr;
     uint8_t *w2_columns[74]{}; // sparse_w2::pack of w[17], w[18]
     Nvfp4 dense[72][16];
+    uint8_t *exact_data = nullptr;
+    Nvfp4 exact[72][16]; // native MXFP8 copies for the precise prompt path
     // Single BF16/Q8, verification of 2..VERIFY rows, then draft steps.
     cudaGraphExec_t *graph = nullptr;
     int8_t *quantized = nullptr;
@@ -474,6 +478,33 @@ struct Engine {
                 int width = l.kind == 'E' ? 4096 : 12288;
                 matrix(4, width, D);
                 matrix(5, D, width);
+            }
+        }
+        return used;
+    }
+    // The FFN and the attention query and output are MXFP8 in the checkpoint.
+    size_t exact_layout(int *lost = nullptr) {
+        size_t used = 0;
+        if (!native_mx8 || !precise)
+            return 0;
+        for (int i = 0; i < 72; i++) {
+            const auto &l = layer[i];
+            auto matrix = [&](int j, int scale, int m, int k) {
+                if (exact_data) {
+                    exact[i][j] = mx8::layout(exact_data + used, m, k);
+                    int blocks = m * (k / 32);
+                    mx8::pack_weight<<<(blocks + 63) / 64, 256>>>(
+                        weight(l.w[j]), scales(l.w[scale]), exact[i][j], k, blocks, lost);
+                }
+                used += (mx8::bytes(m, k) + 255) & ~size_t(255);
+            };
+            if (l.kind == '*') {
+                matrix(4, 8, 4096, D);
+                matrix(7, 11, D, 4096);
+            } else if (l.kind != 'M') {
+                int width = l.kind == 'E' ? 4096 : 12288;
+                matrix(4, 6, width, D);
+                matrix(5, 7, D, width);
             }
         }
         return used;
@@ -1023,6 +1054,8 @@ struct Engine {
                         y = nullptr;
                     if (fast && low_prefill(i, j))
                         gemm.low_project(dense[i][j], y, rows, width, dst);
+                    else if (fast && exact_prefill(i, j))
+                        gemm.exact_project(exact[i][j], y, rows, width, dst);
                     else
                         gemm.project(weight(w[j]), y, rows, width, full, dst, nullptr,
                                      fast && dense[i][j].values);
@@ -1170,6 +1203,7 @@ struct Engine {
                                                     prompt->input);
                         if (low_output)
                             gemm.quantize(1536);
+                        gemm.exact_input = {};
                     }
                     width = 1536;
                 } else {
@@ -1198,7 +1232,10 @@ struct Engine {
                     // K and V are cached, so Q can keep the BF16 projection buffer.
                     project(4, nullptr, 4096);
                     const bool low_output = low_prefill(i, 7);
-                    auto output = low_output ? AttentionOutput::Projection : AttentionOutput::Rows;
+                    const bool exact_output = exact_prefill(i, 7);
+                    auto output = exact_output ? AttentionOutput::Exact
+                                  : low_output ? AttentionOutput::Projection
+                                               : AttentionOutput::Rows;
                     Nvfp4 attention_input{};
                     if (shorts)
                         shorts->attend(gemm, prompt->result, prompt->input, l.slot);
@@ -1211,7 +1248,12 @@ struct Engine {
                     else
                         gemm.attend(prompt->result, kv, prompt->input, position);
                     width = 4096;
-                    if (!low_output)
+                    gemm.exact_input = {};
+                    if (exact_output)
+                        gemm.exact_input = attention_input.values
+                                               ? attention_input
+                                               : mx8::launch(prompt->input, prompt->low, n, width);
+                    else if (!low_output)
                         prompt_mx<<<n * width / 128, 128>>>(prompt->input);
                     else if (attention_input.values)
                         gemm.low_input = attention_input;
@@ -1240,6 +1282,9 @@ struct Engine {
                                 ? packing::launch<4, true, true>(prompt->result, prompt->low, n,
                                                                  hidden)
                                 : pack_fp4<4, true, true>(prompt->result, prompt->low, n, hidden);
+                    else if (fast && exact_prefill(i, 5))
+                        gemm.exact_input = mx8::launch<true>(
+                            prompt->result, reinterpret_cast<uint8_t *>(prompt->input), n, hidden);
                     else
                         prompt_activation<<<n * hidden / 128, 128>>>(prompt->result, prompt->input);
                     project(5, r->update, D);
@@ -1283,16 +1328,19 @@ struct Engine {
                 // before the mixer modifies the residuals.
                 const auto *route =
                     i + 2 < 72 && layer[i + 2].kind == 'E' ? layer[i + 2].w : nullptr;
-                gemm.low_input = prepare_prompt_stream(
+                const bool exact_next = fuse && i < 71 && exact_prefill(i + 1, 4);
+                auto packed_row = prepare_prompt_stream(
                     n, r->streams, weight(w[2]), weight(w[3]), prompt->update,
                     l.kind == 'E' ? prompt->result : nullptr, i < 71 ? weight(next.w[0]) : nullptr,
                     i < 71 ? weight(next.w[1]) : nullptr, prompt->input, next.kind,
                     route ? weight(route[8]) : nullptr, route ? weight(route[9]) : nullptr,
                     prompt->shortcut,
-                    fuse && i < 71 && (low_row(i + 1) || (reuse_index && next.kind == '*'))
+                    exact_next || (fuse && i < 71 && (low_row(i + 1) || (reuse_index && next.kind == '*')))
                         ? prompt->low
                         : nullptr,
-                    reuse_index ? dsa->normed : nullptr, i < 71 && full_row(i + 1));
+                    reuse_index ? dsa->normed : nullptr, i < 71 && full_row(i + 1), exact_next);
+                gemm.exact_input = exact_next ? packed_row : Nvfp4{};
+                gemm.low_input = exact_next ? Nvfp4{} : packed_row;
             } else {
                 write_stream<<<dim3(D / 256, 3, n), 256>>>(r->streams, weight(w[2]), weight(w[3]),
                                                            r->update,
@@ -1383,11 +1431,14 @@ extern "C" const char *nc_open(Engine **handle, size_t bytes, const Layer *layer
                                bool tail_checkpoints, bool fast_top_k, bool fused_prefill, bool native_expert,
                                bool gb10_kernels, bool shared_int4, bool pipeline, bool gb10_fusion,
                                bool gb10_projections, bool gb10_decode_attention,
-                               bool sparse_w2, int variant, int precise) {
+                               bool sparse_w2, int variant, int precise,
+                               bool native_mx8) {
     if (variant < 0 || variant > 15)
         return "invalid precision variant";
     if (precise < 0 || precise > 63)
         return "invalid precise prefill mask";
+    if (native_mx8 && !precise)
+        return "native MXFP8 requires precise prefill";
     if (sparse_w2 && !native_expert)
         return "sparse W2 requires native experts";
     if (context != CONTEXT || !reserved || reserved > MAX_SESSIONS ||
@@ -1419,15 +1470,17 @@ extern "C" const char *nc_open(Engine **handle, size_t bytes, const Layer *layer
     e->sparse_w2 = sparse_w2;
     e->variant = variant;
     e->precise = precise;
+    e->native_mx8 = native_mx8;
     std::memcpy(e->layer, layers, sizeof(e->layer));
     std::memcpy(e->top, top, sizeof(e->top));
     size_t extra = e->layout();
     // On GB10 cudaMemGetInfo excludes reclaimable file pages. A second load
     // can otherwise be refused solely because the checkpoint is cached.
     auto fp4 = e->dense_layout();
+    const size_t exact = e->exact_layout();
     for (auto &seq : e->sessions)
         seq.banks = banks;
-    size_t required = memory_budget(bytes, extra, fp4, reserved, banks).required_bytes;
+    size_t required = memory_budget(bytes, extra, fp4 + exact, reserved, banks).required_bytes;
     if (free < required) {
         if (FILE *info = fopen("/proc/meminfo", "r")) {
             char line[256];
@@ -1462,6 +1515,8 @@ extern "C" const char *nc_open(Engine **handle, size_t bytes, const Layer *layer
     TRY(cudaMalloc(&e->scratch, SCRATCH_BYTES));
     TRY(cudaMalloc(&e->quantized, extra));
     TRY(cudaMalloc(&e->low, fp4));
+    if (exact)
+        TRY(cudaMalloc(&e->exact_data, exact));
     TRY(e->gdp.open(true));
     TRY(e->side.open());
     if (cublasCreate(&e->handle) != CUBLAS_STATUS_SUCCESS ||
@@ -1510,6 +1565,15 @@ extern "C" const char *nc_prepare(Engine *e) {
             return "sparse W2 requires finite expert scales";
     }
     e->dense_layout();
+    if (e->exact_data) {
+        auto *lost = static_cast<int *>(e->scratch);
+        TRY(cudaMemsetAsync(lost, 0, sizeof(int), cudaStreamPerThread));
+        e->exact_layout(lost);
+        int found;
+        TRY(cudaMemcpy(&found, lost, sizeof(found), cudaMemcpyDeviceToHost));
+        if (found)
+            return "native MXFP8 prefill cannot represent this checkpoint";
+    }
     TRY(cudaGetLastError());
     TRY(cudaDeviceSynchronize());
     return solo_graphs(e);
@@ -2750,6 +2814,7 @@ extern "C" void nc_close(Engine *e) {
         cublasDestroy(e->handle);
     if (e->lt)
         cublasLtDestroy(e->lt);
+    cudaFree(e->exact_data);
     cudaFree(e->low);
     cudaFree(e->scratch);
     cudaFree(e->dsa);

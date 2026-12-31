@@ -76,7 +76,7 @@ void check_kernels(cudaGraph_t graph, int rows, bool projection = false) {
             rows -= int(params.gridDim.y);
             assert(rows >= 0);
         }
-        if (params.func == reinterpret_cast<void *>(prefill_pv::packed_projection)) {
+        if (params.func == reinterpret_cast<void *>(prefill_pv::packed_projection<false>)) {
             assert(projection && params.blockDim.x == 64 && params.gridDim.x == 4);
             assert(params.gridDim.y <= 192 && --projection_tiles[params.gridDim.y] >= 0);
             rows -= int(params.gridDim.y);

@@ -120,6 +120,7 @@ unsafe extern "C" {
         sparse_w2: bool,
         variant: i32,
         precise: i32,
+        native_mx8: bool,
     ) -> *const c_char;
     #[cfg(test)]
     fn nc_precise(handle: *mut c_void, mask: i32) -> *const c_char;
@@ -582,6 +583,7 @@ impl Engine {
                 crate::tuning().gb10_sparse_w2,
                 crate::tuning().q8_decode.variant(),
                 crate::tuning().precise_mask(),
+                crate::tuning().native_mx8,
             ))?;
             plan.upload(|offset, bytes| {
                 check(nc_copy(engine.0, offset, bytes.as_ptr(), bytes.len()))

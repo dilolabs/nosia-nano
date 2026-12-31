@@ -172,6 +172,29 @@ __device__ __forceinline__ void pack_head(const float (&c)[4][4], int half, int 
     }
 }
 
+// The same MXFP8 rows as pack_head, kept as native codes.
+__device__ __forceinline__ void exact_head(const float (&c)[4][4], int half, int row, int col,
+                                           int lane, Nvfp4 out) {
+    float2 pairs[4];
+    float peak = 0;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        pairs[j] = make_float2(bf(c[j][2 * half]), bf(c[j][2 * half + 1]));
+        peak = fmaxf(peak, fmaxf(fabsf(pairs[j].x), fabsf(pairs[j].y)));
+    }
+    unsigned e = (__float_as_uint(packing::maximum<4>(peak) / 448.f) + 0x7fffffU) >> 23;
+    float inv = e ? __uint_as_float((254u - e) << 23) : 0.f;
+    if (!lane)
+        out.scales[mx8::scale_index(row, col / 32, 4096)] = e;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        auto code = __nv_fp8x2_e4m3(make_float2(pairs[j].x * inv, pairs[j].y * inv)).__x;
+        memcpy(__builtin_assume_aligned(out.values + row * 4096 + col + 2 * lane + 8 * j, 2), &code,
+               2);
+    }
+}
+
+template <bool Exact>
 __global__ void packed_projection(const BF *__restrict__ p, const BF *__restrict__ v,
                                   const int *__restrict__ selected, Nvfp4 low, int base) {
     int warp = threadIdx.x / 32, h = threadIdx.x % 32 / 4, lane = threadIdx.x % 4;
@@ -180,7 +203,10 @@ __global__ void packed_projection(const BF *__restrict__ p, const BF *__restrict
     packed_tile<true>(p, v, selected, h, d, lane, c);
 #pragma unroll
     for (int half = 0; half < 2; ++half)
-        pack_head(c, half, row + base, (h + 8 * half) * 256 + d, lane, low);
+        if constexpr (Exact)
+            exact_head(c, half, row + base, (h + 8 * half) * 256 + d, lane, low);
+        else
+            pack_head(c, half, row + base, (h + 8 * half) * 256 + d, lane, low);
 }
 
 inline void launch_packed(int rows, const BF *p, const BF *values, const int *selected, float *out) {

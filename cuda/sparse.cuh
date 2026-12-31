@@ -201,7 +201,8 @@ constexpr bool warm_projection(int rows, int end) {
            end / 64 <= rows;
 }
 
-enum class AttentionOutput { Rows, Projection };
+// Projection packs NVFP4 rows, Exact native MXFP8 rows.
+enum class AttentionOutput { Rows, Projection, Exact };
 
 // Return the packed projection input when available. Otherwise the caller
 // consumes the BF16 rows in Prompt::input, including on all fallback paths.
@@ -228,7 +229,7 @@ inline Nvfp4 fast_attend(Gemm &g, const BF *kv, const int *selected, bool double
     // On GB10, four groups of 48 blocks cover one full tile. Keep the
     // original tile and score paths for partial projections and BF16 output.
     constexpr int width = 192;
-    bool full = warm || (cold && output == AttentionOutput::Projection && end >= PAIR_ROWS &&
+    bool full = warm || (cold && output != AttentionOutput::Rows && end >= PAIR_ROWS &&
                          end <= CONTEXT && g.n % large == 0);
     packed = packed || full;
     // Below 64K the key history lives in result, leaving room before V.
@@ -256,8 +257,10 @@ inline Nvfp4 fast_attend(Gemm &g, const BF *kv, const int *selected, bool double
     static_assert(large * 16 * WINDOW <= std::extent_v<decltype(Rows<CHUNK>::q)>);
     static_assert(large * 16 * WINDOW <= std::extent_v<decltype(Rows<CHUNK>::intermediate)>);
     Nvfp4 low{};
-    if (values && output == AttentionOutput::Projection)
-        low = fp4_layout(p->low, g.n + offset, 4096);
+    const bool exact = output == AttentionOutput::Exact;
+    if (values && output != AttentionOutput::Rows)
+        low = exact ? mx8::layout(p->low, g.n + offset, 4096)
+                    : fp4_layout(p->low, g.n + offset, 4096);
     bool expand = low.values || (packed && double_buffer && end >= 20480);
     int tile = full ? width : expand ? large : ATTN_TILE;
     auto *scores = expand ? p->rows.q : p->scores;
@@ -297,7 +300,9 @@ inline Nvfp4 fast_attend(Gemm &g, const BF *kv, const int *selected, bool double
                 else
                     sparse_softmax<true><<<count * 16, 128>>>(scores, probabilities);
             }
-            prefill_pv::packed_projection<<<dim3(4, count), 64>>>(
+            auto projection = exact ? prefill_pv::packed_projection<true>
+                                    : prefill_pv::packed_projection<false>;
+            projection<<<dim3(4, count), 64>>>(
                 probabilities, values, selected + i * WINDOW, low, offset + i);
             continue;
         }
@@ -315,7 +320,10 @@ inline Nvfp4 fast_attend(Gemm &g, const BF *kv, const int *selected, bool double
     }
     if (!low.values)
         cast_rows<<<16 * g.n, 256>>>(p->rows.mixed, p->input + offset * 4096, g.n * 4096);
-    else if (offset) {
+    else if (offset && exact) {
+        int blocks = offset * (4096 / 32);
+        mx8::pack<false><<<blocks / 64, 256>>>(p->input, low, 4096, blocks);
+    } else if (offset) {
         // Pack only the dense prefix, keeping the scale table after all rows.
         int blocks = offset * (4096 / 16);
         packing::pack<2, true, false><<<blocks * 2 / 128, 128>>>(p->input, low, 4096, blocks);
