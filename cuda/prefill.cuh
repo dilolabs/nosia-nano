@@ -10,15 +10,22 @@
 // Checkpoint placement always follows the original window boundaries.
 constexpr int PAIR_ROWS = 2 * WINDOW;
 constexpr int CHUNK = CONTEXT == 270336 ? 4 * WINDOW : PAIR_ROWS;
-// Four windows are exclusive to cold text. Two windows also occur on
-// other requests, so they require an explicit scheduler decision.
-constexpr bool cold_pass(int n, bool cold_pair) {
-    return CHUNK > PAIR_ROWS && (n == CHUNK || (cold_pair && n == PAIR_ROWS));
-}
+// The wide kernels give the same rows as the original ones. They pay off from a
+// few hundred rows. A paired cold pass is always longer.
+constexpr int COLD_ROWS = 256;
+constexpr bool cold_pass(int n, bool = false) { return CHUNK > PAIR_ROWS && n >= COLD_ROWS; }
 // At most three internal boundaries in one forward pass. A null entry
 // means the original plan does not retain this window.
 template <class T> using Midpoints = std::array<T *, 3>;
 static_assert(CHUNK / WINDOW <= 1 + Midpoints<float>{}.size());
+// A pass that starts inside a window first takes lead rows to its boundary; other
+// passes have no lead. Row of internal boundary i:
+constexpr int window_edge(int lead, int i) { return (lead ? lead : WINDOW) + i * WINDOW; }
+// The rows before the first boundary, or 0 if the pass does not cross it.
+constexpr int prefill_lead(int start, int rows) {
+    int lead = (WINDOW - start % WINDOW) % WINDOW;
+    return lead < rows ? lead : 0;
+}
 constexpr int prefill_span(int start, int left) {
     // Finish the saved partial window before starting any paired pass.
     // In particular, never mix a resumed dense suffix with sparse queries.
@@ -30,16 +37,26 @@ constexpr int prefill_span(int start, int left) {
 constexpr bool valid_prefill_end(int start, int n, int end, bool scores, bool wide = true) {
     if (end == start + prefill_span(start, n - start))
         return true;
-    if (scores || start % WINDOW || end > n || (!start && n / WINDOW % 2 != 0))
+    // Every row of a resumed sparse suffix can cross into the windows after it. The
+    // lead must hold the three convolution taps of a checkpoint at its end.
+    if (int lead = prefill_lead(start, end - start))
+        return wide && !scores && CHUNK > PAIR_ROWS && start >= PAIR_ROWS && end == n &&
+               lead >= 8 && end - start - lead <= 3 * WINDOW;
+    if (scores || start % WINDOW || end > n)
+        return false;
+    // The last pass can take everything that is left, including a partial window.
+    if (wide && CHUNK > PAIR_ROWS && end == n && end - start < CHUNK)
+        return true;
+    if (!start && n / WINDOW % 2 != 0)
         return false;
     return (!start && end == PAIR_ROWS) || (wide && CHUNK > PAIR_ROWS && end - start == CHUNK);
 }
 
 // If an original checkpoint falls inside a joined block, take the three
 // unfiltered taps from the projection while that buffer is still live.
-__global__ void save_taps(const BF *proj, float *history, int width) {
+__global__ void save_taps(const BF *proj, float *history, int width, int edge = WINDOW) {
     int channel = blockIdx.x * 256 + threadIdx.x;
-    history[blockIdx.y * CONV + channel] = float(proj[(WINDOW - 3 + blockIdx.y) * width + channel]);
+    history[blockIdx.y * CONV + channel] = float(proj[(edge - 3 + blockIdx.y) * width + channel]);
 }
 
 enum class GdpValues { Rows, Pairs };
@@ -47,12 +64,12 @@ enum class GdpValues { Rows, Pairs };
 inline cudaError_t prefill_recurrence(const GdpInput *input, const float *v,
                                       const GdpCoefficients *coeff, float *state, float *out, int n,
                                       Midpoints<float> mid, cudaStream_t stream,
-                                      GdpValues values = GdpValues::Rows) {
+                                      GdpValues values = GdpValues::Rows, int lead = 0) {
     if (values == GdpValues::Pairs) {
-        if (!cold_pass(n, true))
+        if (!cold_pass(n))
             return cudaErrorInvalidValue;
-        prompt_recurrent<true, true><<<dim3(4, 24), 128, 0, stream>>>(
-            input, v, coeff, state, out, n, mid[0], mid[1], mid[2]);
+        wide_recurrent<<<dim3(2, 24), 128, 0, stream>>>(input, v, coeff, state, out, n, mid[0],
+                                                        mid[1], mid[2], window_edge(lead, 0));
         return cudaGetLastError();
     }
     int start = 0;
@@ -62,10 +79,10 @@ inline cudaError_t prefill_recurrence(const GdpInput *input, const float *v,
                                                          out + start * 1536, end - start);
         start = end;
     };
-    for (int i = 0; (i + 1) * WINDOW < n; ++i) {
+    for (int i = 0; window_edge(lead, i) < n; ++i) {
         if (!mid[i])
             continue;
-        run((i + 1) * WINDOW);
+        run(window_edge(lead, i));
         if (auto rc = cudaMemcpyAsync(mid[i], state, GDP_SIZE * sizeof(float),
                                       cudaMemcpyDeviceToDevice, stream))
             return rc;
@@ -90,8 +107,15 @@ struct GdpStream {
         if (stream)
             cudaStreamDestroy(stream);
     }
-    cudaError_t open() {
-        if (auto rc = cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking))
+    // The first expert projection queues over 100,000 blocks and holds every SM
+    // until the last one has started. An urgent stream takes the next free slots
+    // instead, so the recurrence runs beside both projections.
+    cudaError_t open(bool urgent = false) {
+        int least, greatest;
+        if (auto rc = cudaDeviceGetStreamPriorityRange(&least, &greatest))
+            return rc;
+        if (auto rc = cudaStreamCreateWithPriority(&stream, cudaStreamNonBlocking,
+                                                   urgent ? greatest : 0))
             return rc;
         if (auto rc = cudaEventCreateWithFlags(&ready, cudaEventDisableTiming))
             return rc;
@@ -99,30 +123,32 @@ struct GdpStream {
     }
     cudaError_t enqueue(const GdpInput *input, const float *v, const GdpCoefficients *coeff,
                         float *state, float *out, int n, Midpoints<float> mid,
-                        bool cold_pair = false, GdpValues values = GdpValues::Rows) {
+                        bool cold_pair = false, GdpValues values = GdpValues::Rows,
+                        int lead = 0) {
         // Keep the recurrence resident while the expert projections run.
-        if (values == GdpValues::Pairs && !cold_pass(n, cold_pair))
+        if (values == GdpValues::Pairs && !cold_pass(n))
             return cudaErrorInvalidValue;
         if (cold_pass(n, cold_pair)) {
             if (values == GdpValues::Pairs)
-                return prefill_recurrence(input, v, coeff, state, out, n, mid, stream, values);
+                return prefill_recurrence(input, v, coeff, state, out, n, mid, stream, values,
+                                          lead);
             if (mid[0] || mid[1] || mid[2])
                 prompt_recurrent<true><<<dim3(4, 24), 128, 0, stream>>>(
-                    input, v, coeff, state, out, n, mid[0], mid[1], mid[2]);
+                    input, v, coeff, state, out, n, mid[0], mid[1], mid[2], window_edge(lead, 0));
             else
                 prompt_recurrent<<<dim3(4, 24), 128, 0, stream>>>(input, v, coeff, state, out, n);
             return cudaGetLastError();
         }
-        return prefill_recurrence(input, v, coeff, state, out, n, mid, stream);
+        return prefill_recurrence(input, v, coeff, state, out, n, mid, stream, values, lead);
     }
     cudaError_t start(const GdpInput *input, const float *v, const GdpCoefficients *coeff,
                       float *state, float *out, int n, Midpoints<float> mid = {},
-                      bool cold_pair = false, GdpValues values = GdpValues::Rows) {
+                      bool cold_pair = false, GdpValues values = GdpValues::Rows, int lead = 0) {
         if (auto rc = cudaEventRecord(ready, cudaStreamPerThread))
             return rc;
         if (auto rc = cudaStreamWaitEvent(stream, ready))
             return rc;
-        if (auto rc = enqueue(input, v, coeff, state, out, n, mid, cold_pair, values))
+        if (auto rc = enqueue(input, v, coeff, state, out, n, mid, cold_pair, values, lead))
             return rc;
         return cudaEventRecord(done, stream);
     }
@@ -539,23 +565,30 @@ __device__ __forceinline__ void expert_mma(float (&v)[4], uint4 a, uint4 b, uint
         : "r"(a.z), "r"(b.z), "r"(a.w), "r"(b.w), "r"(u.z), "r"(u.w), "r"(sa), "r"(sb));
 }
 
-// Four E2M1 codes are exact in E4M3: 0, 0.5, 1, 1.5, 2, 3, 4, 6 and the sign.
-__device__ __forceinline__ unsigned expert_e4m3(unsigned codes) {
-    unsigned sign = (codes & 8) << 4 | (codes & 0x80) << 8 | (codes & 0x800) << 12 |
-                    (codes & 0x8000) << 16;
-    return __byte_perm(0x3c383000u, 0x4c484440u, codes & 0x7777) | sign;
+// E2M1 codes are exact in E4M3: 0, 0.5, 1, 1.5, 2, 3, 4, 6 and the sign. A
+// selector with its top bit set replicates the sign of the chosen byte, so
+// 0x80 becomes 0xff and its next bit carries the sign of the code. The
+// __byte_perm intrinsic would drop that bit.
+__device__ __forceinline__ unsigned expert_e4m3_half(unsigned codes) {
+    unsigned magnitude = __byte_perm(0x3c383000u, 0x4c484440u, codes & 0x7777);
+    unsigned sign;
+    asm("prmt.b32 %0, %1, %1, %2;" : "=r"(sign) : "r"(0x80808080u), "r"(codes));
+    return magnitude | ((sign << 1) & 0x80808080u);
+}
+__device__ __forceinline__ uint2 expert_e4m3(unsigned codes) {
+    return {expert_e4m3_half(codes), expert_e4m3_half(codes >> 16)};
 }
 
 // One K=32 product covers one MX group on both sides.
 template <int Group>
-__device__ __forceinline__ void precise_mma(float (&v)[4], uint2 a, uint2 b, unsigned w,
-                                            unsigned sa, unsigned sb) {
+__device__ __forceinline__ void precise_mma(float (&v)[4], uint2 a, uint2 b, uint2 w, unsigned sa,
+                                            unsigned sb) {
     asm("mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.e4m3."
         "e4m3.f32.ue8m0 "
         "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%12,0}, {%11}, {%12,0};"
         : "+f"(v[0]), "+f"(v[1]), "+f"(v[2]), "+f"(v[3])
-        : "r"(a.x), "r"(b.x), "r"(a.y), "r"(b.y), "r"(expert_e4m3(w)), "r"(expert_e4m3(w >> 16)),
-          "r"(sa), "r"(sb), "n"(Group));
+        : "r"(a.x), "r"(b.x), "r"(a.y), "r"(b.y), "r"(w.x), "r"(w.y), "r"(sa), "r"(sb),
+          "n"(Group));
 }
 
 // Each lane has one byte from each of four MMAs. Transpose the 4x4 bytes
@@ -584,84 +617,121 @@ __device__ __forceinline__ unsigned exponent(float peak) {
     return max(int(bits != 0), int((bits + 0x3fffffU) >> 23) - 2);
 }
 
-// A warp owns 16 assignments (operand A) by 32 features (operand B).
-// Each quad can quantize one complete MX group without a block transpose.
-// Precise takes the activations of quant_precise.
-template <bool Precise = false>
-__global__ void up(const uint8_t *__restrict__ w, const uint8_t *__restrict__ scales,
-                   const uint8_t *__restrict__ x, const Groups *__restrict__ groups,
-                   uint8_t *__restrict__ out) {
-    int tile = blockIdx.y;
-    if (tile >= groups->size)
-        return;
+// A warp owns 16 assignments (operand A) by 32 features (operand B) for each
+// of one or two consecutive panels of an expert, which share every weight
+// load. Each quad can quantize one complete MX group without a block
+// transpose. Precise takes the activations of quant_precise.
+template <bool Precise, int Panels>
+__device__ __forceinline__ void expand(int tile, const uint8_t *w, const uint8_t *scales,
+                                       const uint8_t *x, const Groups *groups, uint8_t *out) {
     constexpr int cols = 768, rows = 4096;
     int warp = threadIdx.x / 32, r = threadIdx.x % 32 / 4, sub = threadIdx.x % 4;
-    Group g = groups->tiles[tile];
     int stripe = blockIdx.z * gridDim.x + blockIdx.x;
-    int first = stripe * 128 + warp * 32;
-    int row = g.expert * rows + first;
+    int row = groups->tiles[tile].expert * rows + stripe * 128 + warp * 32;
     w += size_t(row) * (cols / 2) + r * 64 + sub * 16;
     scales += row * (cols / 32) + r * 4;
-    // Fill short panels from token zero. Only live slots scatter in W2.
-    int lo = r < g.count ? groups->slots[g.begin + r] : 0;
-    int hi = r + 8 < g.count ? groups->slots[g.begin + r + 8] : 0;
     constexpr int pitch = Precise ? precise_pitch : expert_pitch(cols);
     constexpr int values = Precise ? 32 : 16;
-    auto *p = x + lo / 10 * pitch;
-    auto *q = x + hi / 10 * pitch;
-    auto *s = (sub % 2 ? q : p) + (Precise ? cols : cols / 2);
-    p += sub * values;
-    q += sub * values;
-    float v[4][4] = {};
+    const uint8_t *lo[Panels], *hi[Panels], *factors[Panels];
 #pragma unroll
+    for (int p = 0; p < Panels; p++) {
+        Group g = groups->tiles[tile + p];
+        // Fill short panels from token zero. Only live slots scatter in W2.
+        int a = r < g.count ? groups->slots[g.begin + r] : 0;
+        int b = r + 8 < g.count ? groups->slots[g.begin + r + 8] : 0;
+        lo[p] = x + a / 10 * pitch;
+        hi[p] = x + b / 10 * pitch;
+        factors[p] = (sub % 2 ? hi[p] : lo[p]) + (Precise ? cols : cols / 2);
+        lo[p] += sub * values;
+        hi[p] += sub * values;
+    }
+    float v[Panels][4][4] = {};
+#pragma unroll 1
     for (int k = 0; k < cols / 128; k++) {
-        uint4 a = expert_fragment(p + k * 4 * values);
-        uint4 b = expert_fragment(q + k * 4 * values);
-        uint4 c{}, d{};
-        if constexpr (Precise) {
-            c = expert_fragment(p + k * 128 + 16);
-            d = expert_fragment(q + k * 128 + 16);
+        uint4 a[Panels][2], b[Panels][2];
+        unsigned sa[Panels];
+#pragma unroll
+        for (int p = 0; p < Panels; p++) {
+#pragma unroll
+            for (int half = 0; half < (Precise ? 2 : 1); half++) {
+                a[p][half] = expert_fragment(lo[p] + k * 4 * values + 16 * half);
+                b[p][half] = expert_fragment(hi[p] + k * 4 * values + 16 * half);
+            }
+            sa[p] = expert_scales(factors[p] + k * 4);
         }
-        unsigned sa = expert_scales(s + k * 4);
 #pragma unroll
         for (int j = 0; j < 4; j++) {
             uint4 u = expert_fragment(w + j * 4 * cols + k * 512);
             unsigned sb = expert_scales(scales + j * (cols / 4) + k * 32);
             if constexpr (Precise) {
-                precise_mma<0>(v[j], {a.x, a.y}, {b.x, b.y}, u.x, sa, sb);
-                precise_mma<1>(v[j], {a.z, a.w}, {b.z, b.w}, u.y, sa, sb);
-                precise_mma<2>(v[j], {c.x, c.y}, {d.x, d.y}, u.z, sa, sb);
-                precise_mma<3>(v[j], {c.z, c.w}, {d.z, d.w}, u.w, sa, sb);
-            } else
-                expert_mma(v[j], a, b, u, sa, sb);
+                uint2 wide[4] = {expert_e4m3(u.x), expert_e4m3(u.y), expert_e4m3(u.z),
+                                 expert_e4m3(u.w)};
+#pragma unroll
+                for (int p = 0; p < Panels; p++) {
+                    auto &c = a[p], &d = b[p];
+                    precise_mma<0>(v[p][j], {c[0].x, c[0].y}, {d[0].x, d[0].y}, wide[0], sa[p], sb);
+                    precise_mma<1>(v[p][j], {c[0].z, c[0].w}, {d[0].z, d[0].w}, wide[1], sa[p], sb);
+                    precise_mma<2>(v[p][j], {c[1].x, c[1].y}, {d[1].x, d[1].y}, wide[2], sa[p], sb);
+                    precise_mma<3>(v[p][j], {c[1].z, c[1].w}, {d[1].z, d[1].w}, wide[3], sa[p], sb);
+                }
+            } else {
+#pragma unroll
+                for (int p = 0; p < Panels; p++)
+                    expert_mma(v[p][j], a[p][0], b[p][0], u, sa[p], sb);
+            }
         }
     }
 #pragma unroll
-    for (int h = 0; h < 2; h++) {
-        int assign = r + 8 * h;
-        float peak = 0, data[8];
+    for (int p = 0; p < Panels; p++) {
 #pragma unroll
-        for (int j = 0; j < 8; j++) {
-            data[j] = float(activate(v[j / 2][2 * h + j % 2]));
-            peak = fmaxf(peak, data[j]);
-        }
-        peak = fmaxf(peak, __shfl_xor_sync(0xffffffff, peak, 2));
-        peak = fmaxf(peak, __shfl_xor_sync(0xffffffff, peak, 1));
-        unsigned e = exponent(peak);
-        float inv = e ? __uint_as_float((254u - e) << 23) : 0.f;
-        auto *base = out + tile * expert_panel + stripe * expert_stripe;
-        if (!sub)
-            base[1024 + 4 * assign + warp] = e;
-        unsigned value = 0;
+        for (int h = 0; h < 2; h++) {
+            int assign = r + 8 * h;
+            float peak = 0, data[8];
 #pragma unroll
-        for (int j = 0; j < 4; j++) {
-            auto pair = make_float2(data[2 * j] * inv, data[2 * j + 1] * inv);
-            value |= unsigned(__nv_fp4x2_e2m1(pair).__x) << (j * 8);
+            for (int j = 0; j < 8; j++) {
+                data[j] = float(activate(v[p][j / 2][2 * h + j % 2]));
+                peak = fmaxf(peak, data[j]);
+            }
+            peak = fmaxf(peak, __shfl_xor_sync(0xffffffff, peak, 2));
+            peak = fmaxf(peak, __shfl_xor_sync(0xffffffff, peak, 1));
+            unsigned e = exponent(peak);
+            float inv = e ? __uint_as_float((254u - e) << 23) : 0.f;
+            auto *base = out + (tile + p) * expert_panel + stripe * expert_stripe;
+            if (!sub)
+                base[1024 + 4 * assign + warp] = e;
+            unsigned value = 0;
+#pragma unroll
+            for (int j = 0; j < 4; j++) {
+                auto pair = make_float2(data[2 * j] * inv, data[2 * j + 1] * inv);
+                value |= unsigned(__nv_fp4x2_e2m1(pair).__x) << (j * 8);
+            }
+            value = expert_word(value, sub);
+            int dst = assign * 64 + 16 * sub + 4 * warp;
+            memcpy(__builtin_assume_aligned(base + dst, 4), &value, 4);
         }
-        value = expert_word(value, sub);
-        int dst = assign * 64 + 16 * sub + 4 * warp;
-        memcpy(__builtin_assume_aligned(base + dst, 4), &value, 4);
     }
+}
+
+// Only even tiles can own a pair. route_tiles::offsets fills every tile
+// before the last of an expert and assigns contiguous slot ranges.
+__device__ __forceinline__ int panel_run(const Groups *groups, int tile) {
+    if (tile >= groups->size)
+        return 0;
+    int expert = groups->tiles[tile].expert;
+    if (tile % 2)
+        return groups->tiles[tile - 1].expert != expert;
+    return 1 + (tile + 1 < groups->size && groups->tiles[tile + 1].expert == expert);
+}
+
+template <bool Precise = false>
+__global__ void up(const uint8_t *__restrict__ w, const uint8_t *__restrict__ scales,
+                   const uint8_t *__restrict__ x, const Groups *__restrict__ groups,
+                   uint8_t *__restrict__ out) {
+    int tile = blockIdx.y, run = panel_run(groups, tile);
+    if (run == 2)
+        expand<Precise, 2>(tile, w, scales, x, groups, out);
+    else if (run)
+        expand<Precise, 1>(tile, w, scales, x, groups, out);
 }
 
 // Share each W2 weight fragment across one or two consecutive panels.
@@ -717,19 +787,14 @@ __device__ __forceinline__ void project(Group g, int count, const uint8_t *w, co
 __global__ void down(const uint8_t *__restrict__ w, const uint8_t *__restrict__ scales,
                      const uint8_t *__restrict__ x, const Groups *__restrict__ groups,
                      BF *__restrict__ out) {
-    int tile = blockIdx.y;
-    if (tile >= groups->size)
+    int tile = blockIdx.y, run = panel_run(groups, tile);
+    if (!run)
         return;
     Group g = groups->tiles[tile];
-    // Only even tiles can own a pair. route_tiles::offsets fills every
-    // tile before the last of an expert and assigns contiguous slot ranges.
-    if (tile % 2 && groups->tiles[tile - 1].expert == g.expert)
-        return;
-    if (!(tile % 2) && tile + 1 < groups->size && groups->tiles[tile + 1].expert == g.expert) {
+    if (run == 2)
         project<2>(g, 16 + groups->tiles[tile + 1].count, w, scales, x, groups, out);
-        return;
-    }
-    project<1>(g, g.count, w, scales, x, groups, out);
+    else
+        project<1>(g, g.count, w, scales, x, groups, out);
 }
 } // namespace cold_experts
 
@@ -1089,6 +1154,7 @@ struct Gemm {
     Nvfp4 low_input;
     bool cold_pair = false;
     const ShortBatch *group = nullptr;
+    int lead = 0; // rows before the first window boundary, a GEMM of their own
 
     // A different query count can change cuBLAS's K reduction. For partial
     // tiles select a workspace-free algorithm at the full tile size, then
@@ -1169,7 +1235,7 @@ struct Gemm {
                 status = fp4_gemm(lt, p->workspace, w, x, dst + start * rows, rows, count, k);
             });
         } else if (status == CUBLAS_STATUS_SUCCESS)
-            status = fp4_gemm(lt, p->workspace, w, low_input, dst, rows, n, k);
+            status = fp4_gemm(lt, p->workspace, w, low_input, dst, rows, n, k, !lead);
         if (out && status == CUBLAS_STATUS_SUCCESS)
             cast_rows<<<rows * n / 256, 256>>>(p->result, out, rows * n);
     }
@@ -1217,14 +1283,28 @@ struct Gemm {
         int step = rows <= 24 || windows ? WINDOW : rows == 128 ? PAIR_ROWS : n;
         // Keep the serial cuBLAS shape for BF16 as well: even one changed
         // router score can change the next layer.
-        for (int i = 0, part = 0; i < n && status == CUBLAS_STATUS_SUCCESS; i += step) {
+        for (int i = 0, part = 0, count; i < n && status == CUBLAS_STATUS_SUCCESS; i += count) {
             if (group)
                 step = group->lengths[part++];
+            count = std::min(n - i, i || !lead ? step : lead);
+            // A partial window at the end of a joined pass keeps its own shape,
+            // and so do the full windows before it.
+            if (!group && count > WINDOW)
+                count -= count % WINDOW;
             void *result = full ? static_cast<void *>(out + i * rows)
                                 : static_cast<void *>((dst ? dst : p->result) + i * rows);
-            status = multiply(CUBLAS_OP_T, rows, std::min(n - i, step), k, 1, w, k,
-                              (src ? src : p->input) + i * k, result,
+            // Rows after a lead can lose the alignment that selects the cuBLAS kernel.
+            void *target = result;
+            const size_t bytes = size_t(count) * rows * (full ? sizeof(float) : sizeof(BF));
+            if (lead && i && uintptr_t(result) % 256)
+                target = p->result + CHUNK * 128;
+            status = multiply(CUBLAS_OP_T, rows, count, k, 1, w, k,
+                              (src ? src : p->input) + i * k, target,
                               full ? CUDA_R_32F : CUDA_R_16BF, WINDOW);
+            if (target != result && status == CUBLAS_STATUS_SUCCESS &&
+                cudaMemcpyAsync(result, target, bytes, cudaMemcpyDeviceToDevice,
+                                cudaStreamPerThread))
+                status = CUBLAS_STATUS_EXECUTION_FAILED;
         }
         if (!full && out && status == CUBLAS_STATUS_SUCCESS)
             cast_rows<<<(rows * n + 255) / 256, 256>>>(p->result, out, n * rows);

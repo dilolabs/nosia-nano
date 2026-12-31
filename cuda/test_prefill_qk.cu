@@ -150,7 +150,7 @@ void check(Gemm g, BF *kv, int *ids, int start, int phase, bool time, bool doubl
     assert(!cudaMemset(p->rows.q, 255, 2 * sizeof(p->scores)));
     auto *query = p->result + CHUNK * 4096;
     assert(!cudaMemset(query, 255, g.n * 4096 * sizeof(BF)));
-    const bool cold = g.n == CHUNK || g.cold_pair;
+    const bool cold = cold_pass(g.n);
     const bool pack_v = cold && double_buffer;
     const bool pack_qk = cold && end >= 8192 && (double_buffer || end <= 65536);
     if (!time) {
@@ -334,7 +334,10 @@ void check_probabilities(Prompt *p) {
 int main() {
     static_assert(CHUNK == 8192);
     static_assert(!prefill_qk::use_packed(false, CHUNK, CHUNK));
-    static_assert(!prefill_qk::use_packed(true, PAIR_ROWS, 32768));
+    static_assert(prefill_qk::use_packed(true, WINDOW, 32768));
+    static_assert(prefill_qk::use_packed(true, 512, 32768));
+    static_assert(!prefill_qk::use_packed(true, 511, 32768));
+    static_assert(!prefill_qk::use_packed(true, COLD_ROWS - 1, CHUNK));
     static_assert(!prefill_qk::use_packed(true, PAIR_ROWS, 4096, true));
     static_assert(!prefill_qk::use_packed(true, PAIR_ROWS, 6144, true));
     static_assert(prefill_qk::use_packed(true, PAIR_ROWS, 8192, true));
@@ -346,7 +349,7 @@ int main() {
     static_assert(!prefill_qk::use_packed(true, CHUNK, 65537));
     static_assert(prefill_qk::use_packed(true, CHUNK, CONTEXT, false, true));
     static_assert(prefill_qk::use_packed(true, PAIR_ROWS, 65537, true, true));
-    static_assert(!prefill_qk::use_packed(true, PAIR_ROWS, 65537, false, true));
+    static_assert(prefill_qk::use_packed(true, PAIR_ROWS, 65537, false, true));
     static_assert(!prefill_qk::use_packed(false, CHUNK, 65537, false, true));
     static_assert(!prefill_qk::use_packed(true, CHUNK, CONTEXT + 1, false, true));
     bool time = std::getenv("NANO_BENCH_QK");

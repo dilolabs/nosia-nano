@@ -61,8 +61,8 @@ __device__ inline int slot(int row, int col) { return row * 16 + (col ^ ((row & 
 // A warp computes [8 queries x 4 heads, 32 keys]. Map two heads to the
 // upper/lower halves of each MMA so each lane owns all four contributions.
 // In decode the whole batch fits in a warp tile; bypass shared memory.
-// Full cold panels use 16 queries with direct reads or 32 with shared
-// staging. Both have complete 64-key tiles, including the last one.
+// Cold panels use 16 queries with direct reads, which needs complete tiles of
+// queries and keys, or 32 with shared staging, which repeats the last row.
 template <bool Decode, int Tile = 0>
 __global__ void score(const BF *__restrict__ query, const BF *__restrict__ keys,
                       const BF *__restrict__ weights, Workspace *ws, int n, int start,
@@ -100,10 +100,10 @@ __global__ void score(const BF *__restrict__ query, const BF *__restrict__ keys,
         for (int i = t; i < vectors; i += queries * 8) {
             int row = i / 16, col = i % 16;
             int q = first + row / 32 * 8 + row % 8;
-            int head = (full ? q : min(q, n - 1)) * 4 + row / 8 % 4;
+            int head = min(q, n - 1) * 4 + row / 8 % 4;
             int k = base + row - heads;
             const BF *src = row < heads ? query + head * 128
-                                         : keys + (full ? k : min(k, length - 1)) * 128;
+                                         : keys + min(k, length - 1) * 128;
             if constexpr (Tile == 32)
                 __pipeline_memcpy_async(cache + slot(row, col), src + col * 8, 16);
             else
@@ -536,10 +536,10 @@ __global__ void __launch_bounds__(Threads) cold_gather(const Workspace *ws, int 
 }
 
 // Bound the working set of the score matrix to 16 MiB. Keep decode,
-// partial windows, and batches crossing the pruning threshold unchanged.
-constexpr int prefill_panel(int n, int start, bool cold_pair = false) {
+// short passes, and batches crossing the pruning threshold unchanged.
+constexpr int prefill_panel(int n, int start, bool cold_pair = false, bool cold = false) {
     static_assert(prune_start == 32768 && (4 * WINDOW) % 256 == 0);
-    if (CONTEXT != 270336 || (n != 4 * WINDOW && !(cold_pair && n == 2 * WINDOW)) ||
+    if (CONTEXT != 270336 || (!cold && n != 4 * WINDOW && !(cold_pair && n == 2 * WINDOW)) ||
         start < 2 * WINDOW || start + n > prune_start)
         return batch;
     return start + n <= 16384 ? 256 : 128;
@@ -547,26 +547,25 @@ constexpr int prefill_panel(int n, int start, bool cold_pair = false) {
 
 struct Prefill {
     int panel;
-    bool fused, tiled;
+    bool fused, tiled, whole; // whole: complete tiles of queries and keys
 
     constexpr bool wide_cut(int end) const {
         return fused && tiled && end > 16384 && end <= prune_start;
     }
-    constexpr int tile(int end) const { return !tiled ? 0 : end <= 24576 ? 16 : 32; }
+    constexpr int tile(int end) const { return !tiled ? 0 : whole && end <= 24576 ? 16 : 32; }
 };
 
 constexpr Prefill prefill_plan(int n, int start, bool cached, bool cold_pair, bool cold) {
-    // Every panel divides a window, so no tile straddles the pruning boundary.
     static_assert(WINDOW % batch == 0 && batch % 128 == 0 && prune_start % WINDOW == 0);
-    int panel = cached ? prefill_panel(n, start, cold_pair) : batch;
-    bool tiled = CONTEXT == 270336 && cached && cold && start >= WINDOW && start % WINDOW == 0 &&
-                 n % WINDOW == 0;
+    int panel = cached ? prefill_panel(n, start, cold_pair, cold) : batch;
+    bool tiled = CONTEXT == 270336 && cached && cold && start >= WINDOW;
+    bool whole = start % WINDOW == 0 && n % WINDOW == 0;
     // Only the original unpruned panels fuse the mask into cached_cut.
     // After pruning even a short panel needs a separate mark kernel.
     bool fused = panel < batch;
     if (tiled && start >= prune_start && start + n <= 131072)
         panel = 128;
-    return {panel, fused, tiled};
+    return {panel, fused, tiled, whole};
 }
 } // namespace dsa
 
@@ -602,7 +601,7 @@ inline void select_dsa(const BF *query, const BF *keys, const BF *weights, int *
                 dsa::score<false, 16><<<dim3(rows / 16, length / 64), 128>>>(
                     q, keys, w, ws, rows, first, nullptr);
             else if (tile == 32)
-                dsa::score<false, 32><<<dim3(rows / 32, length / 64), 256>>>(
+                dsa::score<false, 32><<<dim3((rows + 31) / 32, (length + 63) / 64), 256>>>(
                     q, keys, w, ws, rows, first, nullptr);
             else
                 dsa::score<false><<<dim3((rows + 15) / 16, (length + 63) / 64), 128>>>(
@@ -618,7 +617,7 @@ inline void select_dsa(const BF *query, const BF *keys, const BF *weights, int *
             else
                 dsa::threshold(ws, rows, first, cached);
         }
-        if (!plan.fused) {
+        if (!plan.fused || rows <= 8) {
             int blocks = std::min((length + 255) / 256, prune ? dsa::shortlist / 256 : 256);
             dsa::mark<<<dim3(blocks, rows), 256>>>(ws, first, position, prune, lanes);
         }

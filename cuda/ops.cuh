@@ -282,8 +282,9 @@ __device__ inline float convolve_row(const BF *proj, int t, int c, int width, in
     return a * float(w[0]) + b * float(w[1]) + d * float(w[2]) + u * float(w[3]);
 }
 
-// Cold blocks are whole windows. Read the three preceding taps once,
-// reuse them for adjacent V rows and save the last three raw projections.
+// Read the three preceding taps once, reuse them for adjacent V rows and save
+// the last three raw projections. An odd pass ends with a pair whose second row
+// is past the end: its value is never used and must not reach the history.
 template <int Width, int Rows, class Write>
 __device__ inline void cold_convolution(const BF *__restrict__ proj, int t, int c, int n,
                                         const BF *__restrict__ weight, float *__restrict__ history,
@@ -304,7 +305,7 @@ __device__ inline void cold_convolution(const BF *__restrict__ proj, int t, int 
         float z = x[j] * float(w.x[0]) + x[j + 1] * float(w.x[1]) +
                   x[j + 2] * float(w.x[2]) + x[j + 3] * float(w.x[3]);
         store(j, bf(z * sigmoid(z)));
-        if (t + j >= n - 3)
+        if (t + j >= n - 3 && t + j < n)
             history[(t + j + 3 - n) * CONV + c] = x[j + 3];
     }
 }
@@ -374,12 +375,12 @@ __global__ void gdp_conv(const BF *proj, float *history, const BF *weight, int n
     }
 }
 
-template <bool Save = false, bool Pair = false>
+template <bool Save = false>
 __global__ void prompt_recurrent(const GdpInput *__restrict__ packed, const float *__restrict__ v,
                                  const GdpCoefficients *__restrict__ coeff,
                                  float *__restrict__ state, float *__restrict__ out, int n,
                                  float *first = nullptr, float *second = nullptr,
-                                 float *third = nullptr) {
+                                 float *third = nullptr, int edge = WINDOW) {
     int h = blockIdx.y, j = blockIdx.x * (blockDim.x / 8) + threadIdx.x / 8;
     int row = h * 64 + j, lane = threadIdx.x % 8;
     float x[4][4];
@@ -396,11 +397,10 @@ __global__ void prompt_recurrent(const GdpInput *__restrict__ packed, const floa
                 dst[row * 128 + lane + 8 * r + 32 * i] = x[r][i];
     };
     struct Step {
-        std::conditional_t<Pair, uint2, GdpVector> vec[4][4];
+        GdpVector vec[4][4];
         GdpCoefficients c;
         float value[3];
     };
-    unsigned values[3];
     auto load = [&](int t) {
         int idx = t * 24 + h;
         Step step;
@@ -408,30 +408,10 @@ __global__ void prompt_recurrent(const GdpInput *__restrict__ packed, const floa
 #pragma unroll
         for (int z = 0; z < 4; z++) {
 #pragma unroll
-            for (int r = 0; r < 4; ++r) {
-                const auto *src = &packed[idx].vectors[z][lane + 8 * r];
-                if constexpr (Pair) {
-                    // Keep the 64-bit loads ahead of both dependent updates.
-                    // The convolution has finished on the producing stream.
-                    auto &bits = step.vec[r][z];
-                    asm volatile("ld.global.nc.v2.u32 {%0,%1}, [%2];"
-                                 : "=r"(bits.x), "=r"(bits.y) : "l"(src));
-                } else
-                    step.vec[r][z] = *src;
-            }
-            if (z < 3) {
-                if constexpr (Pair) {
-                    // load(even) always precedes load(odd), including the wrap to zero.
-                    if (!(t & 1)) {
-                        int channel = (h * 3 + z) * 64 + j;
-                        auto *word = v + ((t & ~1) * (V / 2) + channel);
-                        memcpy(&values[z], __builtin_assume_aligned(word, 4), sizeof(unsigned));
-                    }
-                    step.value[z] =
-                        __uint_as_float(t & 1 ? values[z] & 0xffff0000u : values[z] << 16);
-                } else
-                    step.value[z] = v[(idx * 3 + z) * 64 + j];
-            }
+            for (int r = 0; r < 4; ++r)
+                step.vec[r][z] = packed[idx].vectors[z][lane + 8 * r];
+            if (z < 3)
+                step.value[z] = v[(idx * 3 + z) * 64 + j];
         }
         return step;
     };
@@ -447,19 +427,9 @@ __global__ void prompt_recurrent(const GdpInput *__restrict__ packed, const floa
             float key[4][4], dots[4] = {};
 #pragma unroll
             for (int r = 0; r < 4; ++r) {
-                if constexpr (Pair) {
-                    // Expand directly from the two packed registers. A BF16
-                    // is the high half of the corresponding FP32 value.
-                    uint2 u = step.vec[r][z];
-                    key[r][0] = __uint_as_float(u.x << 16);
-                    key[r][1] = __uint_as_float(u.x & 0xffff0000u);
-                    key[r][2] = __uint_as_float(u.y << 16);
-                    key[r][3] = __uint_as_float(u.y & 0xffff0000u);
-                }
 #pragma unroll
                 for (int i = 0; i < 4; i++) {
-                    if constexpr (!Pair)
-                        key[r][i] = float(step.vec[r][z].x[i]);
+                    key[r][i] = float(step.vec[r][z].x[i]);
                     dots[r] = fmaf(x[r][i], key[r][i], dots[r]);
                 }
             }
@@ -487,37 +457,172 @@ __global__ void prompt_recurrent(const GdpInput *__restrict__ packed, const floa
         if constexpr (Save) {
             // Each lane owns its slice of the state at every time step.
             // Save it before the next decay without rereading global memory.
-            if ((t + 1) % WINDOW == 0 && t + 1 < n) {
-                float *dst = t < WINDOW ? first : t < 2 * WINDOW ? second : third;
+            if (t + 1 >= edge && (t + 1 - edge) % WINDOW == 0 && t + 1 < n) {
+                int i = (t + 1 - edge) / WINDOW;
+                float *dst = i == 0 ? first : i == 1 ? second : third;
                 if (dst)
                     store(dst);
             }
         }
     };
     Step next = load(0);
-    if constexpr (Pair) {
-        // Only whole cold windows use this path. All retained boundaries
-        // follow an even number of rows. The last lookahead stays in bounds.
-        static_assert(WINDOW % 2 == 0 && Save);
-        Step second_step = load(1);
 #pragma unroll 1
-        for (int t = 0; t < n; t += 2) {
-            int ahead = t + 2 < n ? t + 2 : 0;
-            Step a = next;
-            next = load(ahead);
-            advance(a, t);
-            Step b = second_step;
-            second_step = load(ahead + 1);
-            advance(b, t + 1);
-            checkpoint(t + 1);
+    for (int t = 0; t < n; t++) {
+        Step step = next;
+        next = load(min(t + 1, n - 1));
+        advance(step, t);
+        checkpoint(t);
+    }
+    store(state);
+}
+
+// The recurrence on paired values, with the same sums as prompt_recurrent. A
+// block owns half the rows of a head. Steps go through shared memory in spans,
+// each fetched one span ahead, so waiting for memory holds few registers. The
+// expert projections that run beside this kernel need the rest of them.
+// Four lanes per row hold 32 coordinates each. The tree is unchanged: distances
+// 16, 8 and 4 in registers, then 2 and 1 across lanes.
+__global__ void __launch_bounds__(128)
+    wide_recurrent(const GdpInput *__restrict__ packed, const float *__restrict__ v,
+                   const GdpCoefficients *__restrict__ coeff, float *__restrict__ state,
+                   float *__restrict__ out, int n, float *first, float *second, float *third,
+                   int edge) {
+    constexpr int R = 32, T = 128, Span = 8;
+    static_assert(sizeof(GdpInput) == 1024 && sizeof(GdpCoefficients) == 32);
+    // [step][vector][lane * 8 + q], where q counts steps of four columns.
+    __shared__ __align__(16) uint2 keys[2][Span][4][32];
+    __shared__ __align__(16) GdpCoefficients coeffs[2][Span];
+    __shared__ __align__(16) unsigned values[2][Span / 2][R][4];
+    const int h = blockIdx.y, tid = threadIdx.x, j = tid / 4, lane = tid % 4;
+    const int first_row = blockIdx.x * R, row = h * 64 + first_row + j;
+    float x[8][4];
+#pragma unroll
+    for (int q = 0; q < 8; ++q)
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+            x[q][i] = state[row * 128 + lane + 4 * q + 32 * i];
+    auto store = [&](float *dst) {
+#pragma unroll
+        for (int q = 0; q < 8; ++q)
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+                dst[row * 128 + lane + 4 * q + 32 * i] = x[q][i];
+    };
+    constexpr int K = Span * 64 / T, W = Span / 2 * 3 * R / T;
+    static_assert(Span / 2 * 3 * R % T == 0 && 8 * Span <= T);
+    struct {
+        uint4 keys[K];
+        unsigned values[W], coeff;
+    } next = {};
+    // A pass shorter than its buffers may read past its last row, never past them.
+    auto fetch = [&](int start) {
+#pragma unroll
+        for (int i = 0; i < K; ++i) {
+            int u = tid + T * i;
+            auto *src = reinterpret_cast<const uint4 *>(packed + (start + u / 64) * 24 + h);
+            memcpy(&next.keys[i], __builtin_assume_aligned(src + u % 64, 16), sizeof(uint4));
         }
-    } else {
+#pragma unroll
+        for (int i = 0; i < W; ++i) {
+            int u = tid + T * i, pair = u / (3 * R), z = u / R % 3;
+            auto *src = v + (start + 2 * pair) * (V / 2) + (h * 3 + z) * 64 + first_row + u % R;
+            memcpy(&next.values[i], __builtin_assume_aligned(src, 4), sizeof(unsigned));
+        }
+        // The coefficients are only aligned to a word.
+        if (tid < 8 * Span)
+            next.coeff =
+                reinterpret_cast<const unsigned *>(coeff + (start + tid / 8) * 24 + h)[tid % 8];
+    };
+    auto publish = [&](int b) {
+#pragma unroll
+        for (int i = 0; i < K; ++i) {
+            int u = tid + T * i, col = u % 16 * 2;
+            auto *dst = keys[b][u / 64][u % 64 / 16];
+            dst[col % 4 * 8 + col / 4] = {next.keys[i].x, next.keys[i].y};
+            dst[(col + 1) % 4 * 8 + col / 4] = {next.keys[i].z, next.keys[i].w};
+        }
+#pragma unroll
+        for (int i = 0; i < W; ++i) {
+            int u = tid + T * i;
+            values[b][u / (3 * R)][u % R][u / R % 3] = next.values[i];
+        }
+        if (tid < 8 * Span)
+            reinterpret_cast<unsigned *>(coeffs[b])[tid] = next.coeff;
+    };
+    fetch(0);
 #pragma unroll 1
-        for (int t = 0; t < n; t++) {
-            Step step = next;
-            next = load(min(t + 1, n - 1));
-            advance(step, t);
-            checkpoint(t);
+    for (int start = 0; start < n; start += Span) {
+        // The barrier of the preceding span retired all reads of this buffer.
+        const int b = start / Span & 1;
+        publish(b);
+        if (start + Span < n)
+            fetch(start + Span);
+        __syncthreads();
+#pragma unroll 1
+        for (int s = 0; s < Span && start + s < n; ++s) {
+            // Load the step once: all fields are needed below.
+            struct alignas(16) {
+                uint4 a, b;
+            } raw;
+            auto *src = reinterpret_cast<const uint4 *>(&coeffs[b][s]);
+            raw = {src[0], src[1]};
+            GdpCoefficients c;
+            memcpy(&c, &raw, sizeof(c));
+            const uint4 word = *reinterpret_cast<const uint4 *>(values[b][s / 2][j]);
+            const unsigned words[3] = {word.x, word.y, word.z};
+#pragma unroll
+            for (int q = 0; q < 8; ++q)
+#pragma unroll
+                for (int i = 0; i < 4; ++i)
+                    x[q][i] *= c.decay;
+#pragma unroll
+            for (int z = 0; z < 4; ++z) {
+                float key[8][4], dots[8] = {};
+                auto *tile = reinterpret_cast<const uint4 *>(keys[b][s][z] + lane * 8);
+#pragma unroll
+                for (int p = 0; p < 4; ++p) {
+                    // A BF16 is the high half of the corresponding FP32 value.
+                    uint4 u = tile[p];
+                    const unsigned pairs[4] = {u.x, u.y, u.z, u.w};
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        key[2 * p + i / 2][i % 2 * 2] = __uint_as_float(pairs[i] << 16);
+                        key[2 * p + i / 2][i % 2 * 2 + 1] =
+                            __uint_as_float(pairs[i] & 0xffff0000u);
+                    }
+                }
+#pragma unroll
+                for (int i = 0; i < 4; ++i)
+#pragma unroll
+                    for (int q = 0; q < 8; ++q)
+                        dots[q] = fmaf(x[q][i], key[q][i], dots[q]);
+                float pred = ((dots[0] + dots[4]) + (dots[2] + dots[6])) +
+                             ((dots[1] + dots[5]) + (dots[3] + dots[7]));
+                pred += __shfl_xor_sync(0xffffffff, pred, 2);
+                pred += __shfl_xor_sync(0xffffffff, pred, 1);
+                if (z == 3) {
+                    if (!lane)
+                        out[(start + s) * 1536 + row] = bf(pred * c.query_inv * 0.08838834765f);
+                } else {
+                    float value =
+                        __uint_as_float(s & 1 ? words[z] & 0xffff0000u : words[z] << 16);
+                    float inv = c.key_inv[z], delta = (value - pred * inv) * c.gain[z];
+                    float scale = delta * inv;
+#pragma unroll
+                    for (int q = 0; q < 8; ++q)
+#pragma unroll
+                        for (int i = 0; i < 4; ++i)
+                            x[q][i] = fmaf(scale, key[q][i], x[q][i]);
+                }
+            }
+            // The state at a window boundary, unless the pass ends there.
+            if (start + s + 1 == edge && edge < n) {
+                if (first)
+                    store(first);
+                first = second;
+                second = third;
+                edge += WINDOW;
+            }
         }
     }
     store(state);
