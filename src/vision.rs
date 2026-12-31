@@ -29,6 +29,7 @@ unsafe extern "C" {
         height: i32,
         out: *mut u16,
     ) -> *const c_char;
+    fn nc_vision_release(ctx: *mut c_void);
     fn nc_vision_close(ctx: *mut c_void);
 }
 
@@ -43,6 +44,14 @@ impl Drop for Encoder {
         if !self.handle.is_null() {
             unsafe { nc_vision_close(self.handle) };
         }
+    }
+}
+
+struct Work(*mut c_void);
+
+impl Drop for Work {
+    fn drop(&mut self) {
+        unsafe { nc_vision_release(self.0) };
     }
 }
 
@@ -91,26 +100,47 @@ impl Encoder {
             .then(|| self.load(&cancelled))
             .transpose()?;
         let handle = loading.as_ref().unwrap_or(self).handle;
+        // Text requests get the work buffer back, also after an error.
+        let _work = Work(handle);
         let mut dst = projected.rows.as_mut_slice();
-        for im in images {
+        // Decode the images that were not decoded on receipt, a few at a time.
+        for group in images.chunks(8) {
             ensure!(!cancelled(), "image request cancelled");
-            let (rows, remaining) = dst.split_at_mut((im.width / GRID) * (im.height / GRID) * D);
-            // Both slices match the checked geometry. The device consumes
-            // input and copies all result rows to host before returning.
-            unsafe {
-                check(nc_vision_encode(
-                    handle,
-                    im.pixels.as_ptr(),
-                    im.width as i32,
-                    im.height as i32,
-                    rows.as_mut_ptr(),
-                ))?;
+            let pixels = std::thread::scope(|scope| {
+                let decoding: Vec<_> = group
+                    .iter()
+                    .map(|im| scope.spawn(move || im.pixels()))
+                    .collect();
+                decoding
+                    .into_iter()
+                    .map(|t| t.join().expect("image decoder panicked"))
+                    .collect::<Result<Vec<_>>>()
+            })?;
+            for (im, pixels) in group.iter().zip(pixels) {
+                ensure!(!cancelled(), "image request cancelled");
+                ensure!(
+                    pixels.len() == im.width * im.height * 3,
+                    "invalid image geometry"
+                );
+                let (rows, remaining) =
+                    dst.split_at_mut((im.width / GRID) * (im.height / GRID) * D);
+                // Both slices match the checked geometry. The device consumes
+                // input and copies all result rows to host before returning.
+                unsafe {
+                    check(nc_vision_encode(
+                        handle,
+                        pixels.as_ptr(),
+                        im.width as i32,
+                        im.height as i32,
+                        rows.as_mut_ptr(),
+                    ))?;
+                }
+                ensure!(
+                    rows.iter().all(|v| v & 0x7f80 != 0x7f80),
+                    "non-finite image features"
+                );
+                dst = remaining;
             }
-            ensure!(
-                rows.iter().all(|v| v & 0x7f80 != 0x7f80),
-                "non-finite image features"
-            );
-            dst = remaining;
         }
         ensure!(!cancelled(), "image request cancelled");
         if let Some(loading) = loading {
@@ -135,8 +165,7 @@ impl Projected {
                     && im.key.start < ids.len()
                     && [im.width, im.height]
                         .iter()
-                        .all(|&x| (GRID..=1540).contains(&x) && x.is_multiple_of(GRID))
-                    && im.pixels.len() == im.width * im.height * 3,
+                        .all(|&x| (GRID..=1540).contains(&x) && x.is_multiple_of(GRID)),
                 "invalid image geometry"
             );
             cursor = im.key.start;

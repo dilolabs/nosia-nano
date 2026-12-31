@@ -484,10 +484,10 @@ Agents that resend earlier screenshots can need more. Set `NANO_MAX_IMAGES`
 from 4 to 256. Above 4, the total pixel limit no longer applies (the limits per
 image do), the request limit grows to 3 MiB per allowed image and the cap on
 normalized inputs to 28 MiB per allowed image, if larger than the defaults.
-Every image is decoded again on each request, even when cached: a 1080p
-screenshot takes about 25–45 ms on GB10. Encoding an uncached one takes about
-2.2 s on the GPU. Uncached images are encoded back to back, and other sessions
-wait: 20 of them held up a short request for 44 s. Projected rows need up to
+An image that the server has seen before is hashed but not decoded again while
+the prompt cache covers it. Encoding an uncached 1080p screenshot takes about
+2.1 s on the GPU. Uncached images are
+encoded back to back, and other sessions wait. Projected rows need up to
 18 MiB more per uncached image.
 
 The first image loads the checkpoint's 3.11 GiB BF16 vision encoder on the GPU
@@ -597,9 +597,11 @@ to a cached 883-token prompt reports `cached_tokens: 883` and prefills only
 the three new tokens. If an edit changes an earlier token, reuse falls back
 to the longest matching saved window boundary or zero if none matches.
 
-Images are still decoded on receipt. The vision encoder skips fully cached
-images and reprocesses a partly cached image to supply the remaining patches.
-The prefix cache retains neither source files nor decoded pixels.
+New images are decoded on receipt. The server remembers the digest and size of
+the last 4,096 images: when one is sent again, it is decoded only if the
+encoder needs it. The vision encoder skips fully cached images and reprocesses
+a partly cached image to supply the remaining patches. The prefix cache retains
+neither source files nor decoded pixels.
 
 ### Temperature and seeds
 

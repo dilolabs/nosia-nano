@@ -7,9 +7,11 @@ use image::{
 };
 use sha2::{Digest, Sha256};
 use std::{
+    borrow::Cow,
+    collections::{HashMap, VecDeque},
     io::Cursor,
     sync::{
-        Mutex,
+        LazyLock, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
 };
@@ -21,6 +23,8 @@ const MAX_BYTES: usize = 512 << 20;
 // Raising NANO_MAX_IMAGES scales the totals below. The default keeps them.
 pub const DEFAULT_IMAGES: usize = 4;
 pub const MAX_IMAGES: usize = 256; // keeps the pixel total within u32
+// The CPU has 20 cores.
+const THREADS: usize = 8;
 static RESIDENT: AtomicUsize = AtomicUsize::new(0);
 // Serialize decompression on HTTP workers. The GPU thread never takes this lock.
 static DECODER: Mutex<()> = Mutex::new(());
@@ -54,15 +58,67 @@ pub struct Image {
     pub key: ImageKey,
     pub width: usize,
     pub height: usize,
-    pub pixels: Vec<f32>,
+    content: Content,
     source_pixels: u32,
+}
+
+/// An agent sends every earlier image again on each turn, and the prompt cache
+/// covers nearly all of them. Keep the file of an image that was decoded before,
+/// and decode it again only for the encoder.
+enum Content {
+    Pixels(Vec<f32>),
+    File(Vec<u8>, ImageFormat),
+}
+
+impl Content {
+    fn bytes(&self) -> usize {
+        match self {
+            Self::Pixels(v) => size_of_val(v.as_slice()),
+            Self::File(v, _) => v.len(),
+        }
+    }
+}
+
+impl Image {
+    pub fn pixels(&self) -> Result<Cow<'_, [f32]>> {
+        Ok(match &self.content {
+            Content::Pixels(v) => Cow::Borrowed(v),
+            Content::File(bytes, format) => {
+                let (img, _) = decode(bytes, *format, MAX_PIXELS)?;
+                Cow::Owned(normalize(img, self.width, self.height))
+            }
+        })
+    }
 }
 
 impl Drop for Image {
     fn drop(&mut self) {
-        RESIDENT.fetch_sub(self.pixels.len() * size_of::<f32>(), Ordering::Relaxed);
+        RESIDENT.fetch_sub(self.content.bytes(), Ordering::Relaxed);
     }
 }
+
+/// Sizes of images that passed every check, by the digest of their file.
+#[derive(Default)]
+struct Seen {
+    sizes: HashMap<[u8; 32], (usize, usize, u32)>,
+    order: VecDeque<[u8; 32]>,
+}
+
+impl Seen {
+    const LIMIT: usize = 4096;
+    fn insert(&mut self, digest: [u8; 32], size: (usize, usize, u32)) {
+        if self.sizes.insert(digest, size).is_none() {
+            self.order.push_back(digest);
+            if self.order.len() > Self::LIMIT
+                && let Some(oldest) = self.order.pop_front()
+            {
+                self.sizes.remove(&oldest);
+            }
+        }
+    }
+}
+
+static SEEN: LazyLock<Mutex<Seen>> = LazyLock::new(Mutex::default);
 
 fn size(w: u32, h: u32) -> Result<(usize, usize)> {
     ensure!(
@@ -190,23 +246,42 @@ fn normalize(img: DynamicImage, width: usize, height: usize) -> Vec<f32> {
     let mut out = vec![0.; 3 * width * height];
     let mean = [0.48145466_f64, 0.4578275, 0.40821073];
     let std = [0.26862954_f64, 0.26130258, 0.27577711];
-    for (j, yt) in ys.iter().enumerate() {
-        for (i, xt) in xs.iter().enumerate() {
+    // Every thread takes a band of rows from each of the three planes.
+    let raw = rgba.as_raw();
+    let rows = height.div_ceil(THREADS);
+    let (red, rest) = out.split_at_mut(width * height);
+    let (green, blue) = rest.split_at_mut(width * height);
+    let bands = red
+        .chunks_mut(rows * width)
+        .zip(green.chunks_mut(rows * width))
+        .zip(blue.chunks_mut(rows * width))
+        .zip(ys.chunks(rows));
+    let band = |planes: [&mut [f32]; 3], ys: &[[(usize, f32); 4]]| {
+        for (at, (yt, xt)) in ys
+            .iter()
+            .flat_map(|yt| xs.iter().map(move |xt| (yt, xt)))
+            .enumerate()
+        {
             let mut rgb = [0f32; 3];
             for &(y, wy) in yt {
                 for &(x, wx) in xt {
                     let k = (y * stride + x) * 4;
                     for (ch, v) in rgb.iter_mut().enumerate() {
-                        *v += f32::from(rgba.as_raw()[k + ch]) * (wx * wy);
+                        *v += f32::from(raw[k + ch]) * (wx * wy);
                     }
                 }
             }
             for ch in 0..3 {
-                out[(ch * height + j) * width + i] =
-                    ((f64::from(rgb[ch] / 255.) - mean[ch]) / std[ch]) as f32;
+                planes[ch][at] = ((f64::from(rgb[ch] / 255.) - mean[ch]) / std[ch]) as f32;
             }
         }
-    }
+    };
+    std::thread::scope(|scope| {
+        for (((r, g), b), ys) in bands {
+            let band = &band;
+            scope.spawn(move || band([r, g, b], ys));
+        }
+    });
     out
 }
 
@@ -231,7 +306,6 @@ fn append_within(
         "data:image/webp;base64" => ImageFormat::WebP,
         _ => bail!("expected an inline PNG, JPEG or WebP base64 data URL"),
     };
-    let _guard = DECODER.lock().unwrap_or_else(|e| e.into_inner());
     let bytes = STANDARD
         .decode(data)
         .map_err(|_| anyhow::anyhow!("invalid image base64"))?;
@@ -239,24 +313,41 @@ fn append_within(
         image::guess_format(&bytes).ok() == Some(format),
         "image format mismatch"
     );
+    let digest: [u8; 32] = Sha256::digest(&bytes).into();
     let used: u32 = images.iter().map(|im| im.source_pixels).sum();
-    // Hide codec errors that can include metadata controlled by the sender.
-    let (decoded, source_pixels) =
-        decode(&bytes, format, pixel_total(count) - used).map_err(|e| {
+    let budget = pixel_total(count) - used;
+    let room = |bytes: usize| {
+        ensure!(
+            RESIDENT.load(Ordering::Relaxed) + bytes <= resident_limit(count),
+            "image queue capacity exceeded"
+        );
+        Ok(())
+    };
+    let seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let known = seen.sizes.get(&digest).copied();
+    drop(seen);
+    let (width, height, source_pixels, content) = if let Some((w, h, source)) = known {
+        ensure!(source <= budget, TOO_MANY_PIXELS);
+        room(bytes.len())?;
+        (w, h, source, Content::File(bytes, format))
+    } else {
+        let _guard = DECODER.lock().unwrap_or_else(|e| e.into_inner());
+        // Hide codec errors that can include metadata controlled by the sender.
+        let (decoded, source) = decode(&bytes, format, budget).map_err(|e| {
             if e.to_string() == TOO_MANY_PIXELS {
                 e
             } else {
                 anyhow::anyhow!("invalid, animated or oversized image")
             }
         })?;
-    let (width, height) = size(decoded.width(), decoded.height())?;
-    let charge = width * height * 3 * size_of::<f32>();
-    ensure!(
-        RESIDENT.load(Ordering::Relaxed) + charge <= resident_limit(count),
-        "image queue capacity exceeded"
-    );
-    let pixels = normalize(decoded, width, height);
-    RESIDENT.fetch_add(charge, Ordering::Relaxed);
+        let (w, h) = size(decoded.width(), decoded.height())?;
+        room(w * h * 3 * size_of::<f32>())?;
+        let pixels = normalize(decoded, w, h);
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        seen.insert(digest, (w, h, source));
+        (w, h, source, Content::Pixels(pixels))
+    };
+    RESIDENT.fetch_add(content.bytes(), Ordering::Relaxed);
     let start = ids.len();
     for y in 0..height / GRID {
         ids.extend(std::iter::repeat_n(10, width / GRID));
@@ -266,11 +357,11 @@ fn append_within(
         key: ImageKey {
             start,
             patch_end: ids.len() - 1, // final separator uses a text embedding
-            digest: Sha256::digest(&bytes).into(),
+            digest,
         },
         width,
         height,
-        pixels,
+        content,
         source_pixels,
     });
     Ok(())
@@ -307,12 +398,9 @@ mod tests {
         let img = &images[0];
         assert_eq!((img.key.start, img.key.patch_end), (1, 9));
         assert_eq!((img.width, img.height), (56, 84));
-        assert_eq!(img.pixels.len(), 3 * 56 * 84);
-        for (c, x) in img
-            .pixels
-            .chunks(56 * 84)
-            .zip([1.930336, 2.074884, 2.145897])
-        {
+        let pixels = img.pixels().unwrap();
+        assert_eq!(pixels.len(), 3 * 56 * 84);
+        for (c, x) in pixels.chunks(56 * 84).zip([1.930336, 2.074884, 2.145897]) {
             assert!(c.iter().all(|v| (v - x).abs() < 0.00001));
         }
         assert_eq!(size(3840, 2160).unwrap(), (1540, 868));
@@ -346,11 +434,54 @@ mod tests {
                 &mut vec![],
                 &mut images,
             )?;
-            assert_eq!(images[0].pixels.len(), 3 * 28 * 28);
-            assert!(images[0].pixels[0] > 1. && images[0].pixels[27] < -1.);
+            let pixels = images[0].pixels()?;
+            assert_eq!(pixels.len(), 3 * 28 * 28);
+            assert!(pixels[0] > 1. && pixels[27] < -1.);
         }
         let v = normalize(DynamicImage::ImageRgb8(src), 3, 1);
         assert!((v[1] - (0.5 - 0.48145466) / 0.26862954).abs() < 0.00001);
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_images_wait_for_the_encoder() -> Result<()> {
+        // A size of its own, and a gradient that differs in every row.
+        let src = image::RgbaImage::from_fn(113, 217, |x, y| {
+            image::Rgba([x as u8, y as u8, (x * y) as u8, 255 - (y % 7) as u8])
+        });
+        let mut dst = Cursor::new(Vec::new());
+        src.write_to(&mut dst, ImageFormat::Png)?;
+        let file = dst.into_inner();
+        let url = format!("data:image/png;base64,{}", STANDARD.encode(&file));
+        let (mut ids, mut images) = (vec![], vec![]);
+        for _ in 0..2 {
+            append(&url, &mut ids, &mut images)?;
+        }
+        let [first, again] = &images[..] else {
+            unreachable!()
+        };
+        assert!(matches!(&first.content, Content::Pixels(_)));
+        assert!(matches!(&again.content, Content::File(bytes, _) if *bytes == file));
+        assert_eq!((first.width, first.height), (again.width, again.height));
+        assert!(first.key.digest == again.key.digest);
+        assert_eq!(first.source_pixels, again.source_pixels);
+        assert_eq!(first.pixels()?, again.pixels()?);
+        // The totals still apply to an image that is not decoded.
+        images[0].source_pixels = 2 * MAX_PIXELS - images[1].source_pixels - 1;
+        let err = append(&url, &mut ids, &mut images).unwrap_err();
+        assert_eq!(err.to_string(), TOO_MANY_PIXELS);
+        let mut seen = Seen::default();
+        for i in 0..Seen::LIMIT + 3 {
+            let mut digest = [0; 32];
+            digest[..8].copy_from_slice(&i.to_le_bytes());
+            seen.insert(digest, (28, 28, 1));
+            seen.insert(digest, (28, 28, 1));
+        }
+        assert_eq!(
+            (seen.sizes.len(), seen.order.len()),
+            (Seen::LIMIT, Seen::LIMIT)
+        );
+        assert!(!seen.sizes.contains_key(&[0; 32]));
         Ok(())
     }
 
