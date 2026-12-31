@@ -2,7 +2,19 @@
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::Value;
-use std::{collections::HashMap, fs::File, io::Read, os::unix::fs::FileExt, path::Path};
+use std::{
+    collections::HashMap,
+    fs::File,
+    io::{self, Read},
+    ops::Range,
+    os::unix::fs::{FileExt, OpenOptionsExt},
+    path::Path,
+    sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+        mpsc::sync_channel,
+    },
+};
 
 const PATTERN: &str = "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-";
 
@@ -37,8 +49,15 @@ impl Tensor {
     }
 }
 
+// Direct reads need this alignment of offsets, lengths and buffers.
+const ALIGN: u64 = 4096;
+const CHUNK: u64 = 8 << 20;
+const READERS: usize = 4;
+
 struct Shard {
     file: File,
+    // The same file without the page cache, where the file system allows it.
+    direct: Option<File>,
     header: u64,
     length: u64,
 }
@@ -47,6 +66,50 @@ struct CopyRange {
     src: u64,
     dst: u64,
     size: u64,
+}
+
+// A range of a shard, from an aligned start, and the copies that it touches.
+struct Chunk {
+    shard: usize,
+    file: Range<u64>,
+    copies: Range<usize>,
+}
+
+struct Buffer(Vec<u8>);
+
+impl Buffer {
+    fn new() -> Self {
+        Self(vec![0; (CHUNK + ALIGN) as usize])
+    }
+    fn bytes(&mut self) -> &mut [u8] {
+        let start = self.0.as_ptr().align_offset(ALIGN as usize);
+        &mut self.0[start..][..CHUNK as usize]
+    }
+}
+
+impl Shard {
+    fn direct(path: &Path) -> Option<File> {
+        File::options()
+            .read(true)
+            .custom_flags(libc::O_DIRECT)
+            .open(path)
+            .ok()
+    }
+    fn read(&self, range: &Range<u64>, buf: &mut [u8]) -> io::Result<()> {
+        let size = (range.end - range.start) as usize;
+        if let Some(file) = &self.direct {
+            // The last block of a file is short. Any other incomplete or
+            // refused read takes the ordinary path below.
+            let whole = size.next_multiple_of(ALIGN as usize);
+            if file
+                .read_at(&mut buf[..whole], range.start)
+                .is_ok_and(|n| n >= size)
+            {
+                return Ok(());
+            }
+        }
+        self.file.read_exact_at(&mut buf[..size], range.start)
+    }
 }
 
 // Host-side ABI shared with cuda/engine.cu. All addresses are byte offsets
@@ -164,6 +227,7 @@ impl Plan {
             }
             b.plan.shards.push(Shard {
                 file,
+                direct: Shard::direct(&dir.join(&name)),
                 header: n + 8,
                 length: length - n - 8,
             });
@@ -269,22 +333,77 @@ impl Plan {
         Ok(b.plan)
     }
 
-    pub fn upload(&self, mut write: impl FnMut(u64, &[u8]) -> Result<()>) -> Result<()> {
-        // Sequential disk reads, scatter directly into final GPU slots. No
-        // second host-resident copy of ~55 GiB of weights on unified memory.
-        let mut buf = vec![0u8; 8 << 20];
-        for r in &self.copies {
-            let mut done = 0;
-            while done < r.size {
-                let n = (r.size - done).min(buf.len() as u64) as usize;
-                self.shards[r.shard]
-                    .file
-                    .read_exact_at(&mut buf[..n], r.src + done)?;
-                write(r.dst + done, &buf[..n])?;
-                done += n as u64;
+    // Copies are sorted by shard and offset, and do not overlap.
+    fn chunks(&self) -> Vec<Chunk> {
+        let mut chunks: Vec<Chunk> = Vec::new();
+        for (i, r) in self.copies.iter().enumerate() {
+            let (mut at, end) = (r.src, r.src + r.size);
+            while at < end {
+                match chunks.last_mut() {
+                    Some(c) if c.shard == r.shard && at < c.file.start + CHUNK => {
+                        c.file.end = end.min(c.file.start + CHUNK);
+                        c.copies.end = i + 1;
+                        at = c.file.end;
+                    }
+                    _ => {
+                        let start = at / ALIGN * ALIGN;
+                        chunks.push(Chunk {
+                            shard: r.shard,
+                            file: start..at,
+                            copies: i..i + 1,
+                        });
+                    }
+                }
             }
         }
-        Ok(())
+        chunks
+    }
+
+    /// Pass every tensor to `write` in pieces, in no particular order. Some
+    /// threads read ahead into a few buffers, and the caller's thread writes.
+    /// There is no second copy of ~55 GiB of weights in unified memory.
+    pub fn upload(&self, mut write: impl FnMut(u64, &[u8]) -> Result<()>) -> Result<()> {
+        let chunks = self.chunks();
+        let next = AtomicUsize::new(0);
+        let (free, empty) = sync_channel(2 * READERS);
+        for _ in 0..2 * READERS {
+            free.send(Buffer::new())?;
+        }
+        let empty = Mutex::new(empty);
+        let (full, ready) = sync_channel(2 * READERS);
+        std::thread::scope(|scope| {
+            // An error drops these ends of the channels, which stops the readers.
+            let (free, ready) = (free, ready);
+            for _ in 0..READERS {
+                let (full, chunks, next, empty) = (full.clone(), &chunks, &next, &empty);
+                scope.spawn(move || {
+                    while let Some(chunk) = chunks.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        let Ok(mut buf) = empty.lock().unwrap().recv() else {
+                            return;
+                        };
+                        let read = self.shards[chunk.shard].read(&chunk.file, buf.bytes());
+                        if full.send((chunk, buf, read)).is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+            drop(full);
+            for _ in 0..chunks.len() {
+                let (chunk, mut buf, read) = ready.recv().context("a weight reader stopped")?;
+                read.context("cannot read the checkpoint")?;
+                let bytes = buf.bytes();
+                for r in &self.copies[chunk.copies.clone()] {
+                    let from = r.src.max(chunk.file.start);
+                    let to = (r.src + r.size).min(chunk.file.end);
+                    let at = |offset| (offset - chunk.file.start) as usize;
+                    write(r.dst + from - r.src, &bytes[at(from)..at(to)])?;
+                }
+                // The readers may already have finished.
+                let _ = free.send(buf);
+            }
+            Ok(())
+        })
     }
 }
 
@@ -440,6 +559,68 @@ mod tests {
         assert!(tensor([2, 17]).check("BF16", &[2, 4], 18).is_err());
         assert!(tensor([2, 1]).check("BF16", &[2, 4], 18).is_err());
         assert!(tensor([2, 18]).check("U8", &[2, 4], 18).is_err());
+    }
+
+    #[test]
+    fn upload_every_byte_once() {
+        let dir = std::env::temp_dir().join(format!("nosia-upload-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Two shards. Their last blocks are incomplete, and ranges start
+        // anywhere, touch, leave gaps and cross one or several chunks.
+        let sizes = [3 * CHUNK + 12345, CHUNK / 2 + 1];
+        let byte = |shard: usize, i: u64| (i * 7 + (i >> 12) * 13 + shard as u64) as u8;
+        let mut plan = Plan::default();
+        for (shard, &size) in sizes.iter().enumerate() {
+            let path = dir.join(shard.to_string());
+            let data: Vec<u8> = (0..size).map(|i| byte(shard, i)).collect();
+            std::fs::write(&path, data).unwrap();
+            plan.shards.push(Shard {
+                file: File::open(&path).unwrap(),
+                direct: Shard::direct(&path),
+                header: 0,
+                length: size,
+            });
+        }
+        for (shard, src, end) in [
+            (0, 77, 78),
+            (0, 78, 5000),
+            (0, 9001, CHUNK - 3),
+            (0, CHUNK + 4096, 3 * CHUNK + 5),
+            (0, 3 * CHUNK + 12344, sizes[0]),
+            (1, 1, sizes[1]),
+        ] {
+            let dst = plan.bytes.next_multiple_of(128);
+            plan.bytes = dst + end - src;
+            plan.copies.push(CopyRange {
+                shard,
+                src,
+                dst,
+                size: end - src,
+            });
+        }
+        for direct in [true, false] {
+            if !direct {
+                plan.shards.iter_mut().for_each(|s| s.direct = None);
+            }
+            let (mut out, mut count) = (vec![0u8; plan.bytes as usize], 0);
+            plan.upload(|offset, bytes| {
+                out[offset as usize..][..bytes.len()].copy_from_slice(bytes);
+                count += bytes.len() as u64;
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(count, plan.copies.iter().map(|r| r.size).sum::<u64>());
+            for r in &plan.copies {
+                for i in 0..r.size {
+                    assert_eq!(out[(r.dst + i) as usize], byte(r.shard, r.src + i));
+                }
+            }
+        }
+        // A failed write or read ends the upload and its threads.
+        assert!(plan.upload(|_, _| anyhow::bail!("full")).is_err());
+        plan.copies.last_mut().unwrap().size += 1;
+        assert!(plan.upload(|_, _| Ok(())).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
