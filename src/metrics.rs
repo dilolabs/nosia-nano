@@ -243,6 +243,11 @@ impl Metrics {
             "nosia_precise_prefill_enabled",
             u8::from(settings.precise_prefill)
         );
+        metric!(
+            gauge,
+            "nosia_native_mx8_enabled",
+            u8::from(settings.native_mx8)
+        );
         // Bits: head shortlist, FFN, mixer Q/K/V, then the mixer gate and output with the
         // attention query and output. The routed experts have no bit.
         metric!(
@@ -581,6 +586,7 @@ mod tests {
             text.matches("\nnosia_gb10_sparse_w2_enabled 0\n").count(),
             1
         );
+        assert_eq!(text.matches("\nnosia_native_mx8_enabled 0\n").count(), 1);
         assert_eq!(
             text.matches("\nnosia_gb10_projections_enabled 0\n").count(),
             1

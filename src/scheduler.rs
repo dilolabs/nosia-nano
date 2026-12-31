@@ -34,8 +34,25 @@ pub(crate) fn prefill_end(start: usize, length: usize) -> usize {
 }
 // Joining the dense first window saves one pass over expert weights when
 // the aligned part has an even number of windows. Keep scored prompts on
-// their original GEMM shapes, and leave the final partial window alone.
+// their original GEMM shapes. Every pass streams all expert weights, so a wide
+// pass also takes the final partial window when the rest of the prompt fits.
 pub(crate) fn prefill_boundary(start: usize, length: usize, join: bool, wide: bool) -> usize {
+    if crate::CONTEXT == 270336
+        && join
+        && wide
+        && start.is_multiple_of(BLOCK)
+        && (1..4 * BLOCK).contains(&(length - start))
+    {
+        return length;
+    }
+    // The same for a prompt that resumes inside a window of a sparse prefix. The
+    // limits follow valid_prefill_end in cuda/prefill.cuh.
+    if crate::CONTEXT == 270336 && join && wide && start >= 2 * BLOCK && start < length {
+        let head = start.next_multiple_of(BLOCK) - start;
+        if head >= 8 && (1..=3 * BLOCK).contains(&(length - start).saturating_sub(head)) {
+            return length;
+        }
+    }
     let aligned = start.is_multiple_of(BLOCK) && (start != 0 || (length / BLOCK).is_multiple_of(2));
     if !join || !aligned {
         return prefill_end(start, length);
@@ -1212,12 +1229,10 @@ impl Scheduler {
         }
         let prompt = &a.job.request.prompt;
         let join = join && a.scores.is_empty();
-        let cold = crate::CONTEXT == 270336
-            && join
-            && self.tuning.gb10_fusion
-            && a.cached == 0
-            && prompt.images.is_none();
-        let wide = cold && (single || a.start != 0);
+        let text =
+            crate::CONTEXT == 270336 && join && self.tuning.gb10_fusion && prompt.images.is_none();
+        let cold = text && a.cached == 0;
+        let wide = text && (single || a.start != 0 || prompt.ids.len() < 2 * BLOCK);
         let end = prefill_boundary(a.start, prompt.ids.len(), join, wide);
         // A 4096-row pass also occurs on resumed and contested prompts.
         // Signal eligibility per pass, including the first scheduling point.
@@ -3806,6 +3821,8 @@ mod tests {
         let (mut scheduler, mut model) = (Scheduler::new(1), Mock::default());
         scheduler.tuning.gb10_first_pair = true;
         scheduler.tuning.gb10_fusion = true;
+        let last = [BLOCK + 2, 2 * BLOCK, 4 * BLOCK, 6 * BLOCK];
+        let wide = [BLOCK + 2, 2 * BLOCK, 6 * BLOCK];
         for (len, cached, starts) in [
             (BLOCK - 1, 0, &[0][..]),
             (BLOCK + 1, BLOCK - 1, &[BLOCK - 1, BLOCK]),
@@ -3813,7 +3830,11 @@ mod tests {
             (
                 6 * BLOCK + 1,
                 BLOCK + 2,
-                &[BLOCK + 2, 2 * BLOCK, 4 * BLOCK, 6 * BLOCK],
+                if crate::CONTEXT == 270336 {
+                    &wide[..]
+                } else {
+                    &last[..]
+                },
             ),
         ] {
             model.prefills.clear();
@@ -3956,20 +3977,25 @@ mod tests {
             (true, true, false, true),
         ] {
             let (q, rx) = queue();
-            let mut scheduler = Scheduler::new(1);
+            // With another free slot the first pass stays a single window, so
+            // two windows are left for the next one.
+            let mut scheduler = Scheduler::new(2);
             scheduler.tuning.gb10_first_pair = pair;
             scheduler.tuning.gb10_fusion = fusion;
             let mut model = Mock::default();
-            let mut req = request(42, 3 * BLOCK + 1, 1);
+            let mut req = request(42, 3 * BLOCK, 1);
             req.score = scores;
             let output = q.submit(req)?;
             let _waiting = pending
                 .then(|| q.submit(request(43, 5 * BLOCK, 1)))
                 .transpose()?;
-            for _ in 0..3 {
+            loop {
                 assert!(scheduler.step(&mut model, &rx));
+                if let Ok(chunk) = output.rx.try_recv() {
+                    assert!(chunk?.finished);
+                    break;
+                }
             }
-            assert!(output.rx.try_recv()??.finished);
             if crate::CONTEXT == 270336 && pair && fusion && !scores && !pending {
                 assert_eq!(model.cold_pairs, [(0, BLOCK)]);
             } else {
@@ -4015,25 +4041,41 @@ mod tests {
     }
 
     #[test]
-    fn wide_prefill_keeps_original_steps_on_resumed_prefixes() -> Result<()> {
-        let (q, rx) = queue();
-        let mut scheduler = Scheduler::new(1);
-        scheduler.tuning.gb10_first_pair = true;
-        scheduler.tuning.gb10_fusion = true;
-        let mut model = Mock::default();
-        let first = q.submit(request(17, BLOCK, 1))?;
-        assert!(scheduler.step(&mut model, &rx));
-        assert!(first.rx.try_recv()??.finished);
-        let next = q.submit(request(17, 7 * BLOCK, 1))?;
-        for expected in [3 * BLOCK, 5 * BLOCK] {
+    fn wide_prefill_covers_resumed_prefixes_and_final_windows() -> Result<()> {
+        let wide = crate::CONTEXT == 270336;
+        for (blocks, tail, starts) in [
+            (7, 0, vec![1, 5]),
+            (7, 5, vec![1, 5]),
+            (4, 5, vec![1]),
+            (1, 9, vec![1]),
+        ] {
+            let (q, rx) = queue();
+            let mut scheduler = Scheduler::new(2);
+            scheduler.tuning.gb10_first_pair = true;
+            scheduler.tuning.gb10_fusion = true;
+            let mut model = Mock::default();
+            let first = q.submit(request(17, BLOCK, 1))?;
             assert!(scheduler.step(&mut model, &rx));
-            let active = scheduler.slots[0].active.as_ref().unwrap();
-            assert_eq!(active.cached, BLOCK);
-            assert_eq!(active.start, expected);
+            assert!(first.rx.try_recv()??.finished);
+            model.prefills.clear();
+            let length = blocks * BLOCK + tail;
+            let next = q.submit(request(17, length, 1))?;
+            let chunk = loop {
+                assert!(scheduler.step(&mut model, &rx));
+                if let Ok(chunk) = next.rx.try_recv() {
+                    break chunk?;
+                }
+            };
+            assert_eq!(chunk.cached_tokens, BLOCK);
+            assert!(model.cold_pairs.is_empty());
+            let actual: Vec<_> = model.prefills.iter().map(|p| p.1).collect();
+            if wide {
+                let expected: Vec<_> = starts.iter().map(|n| n * BLOCK).collect();
+                assert_eq!(actual, expected, "{length}");
+            } else {
+                assert!(actual.windows(2).all(|p| p[1] - p[0] <= 2 * BLOCK));
+            }
         }
-        assert!(scheduler.step(&mut model, &rx));
-        assert_eq!(next.rx.try_recv()??.cached_tokens, BLOCK);
-        assert!(model.cold_pairs.is_empty());
         Ok(())
     }
 
@@ -4046,6 +4088,34 @@ mod tests {
         assert_eq!(saved, [0, 6, 9, 10, 11, 12].map(|n| n * BLOCK));
         if crate::CONTEXT == 270336 {
             assert_eq!(prefill_boundary(8 * BLOCK, length, true, true), length);
+        }
+    }
+
+    #[test]
+    fn resumed_partial_window_joins_the_rest_of_a_sparse_prompt() {
+        for start in [2 * BLOCK + 1, 5 * BLOCK - 100, 40 * BLOCK - 8] {
+            let edge = start.next_multiple_of(BLOCK);
+            for length in [edge + 1, edge + BLOCK, edge + 3 * BLOCK] {
+                let end = if crate::CONTEXT == 270336 {
+                    length
+                } else {
+                    edge
+                };
+                assert_eq!(prefill_boundary(start, length, true, true), end);
+                assert_eq!(prefill_boundary(start, length, true, false), edge);
+                assert_eq!(prefill_boundary(start, length, false, true), edge);
+            }
+            for length in [edge - 1, edge, edge + 3 * BLOCK + 1] {
+                assert_eq!(
+                    prefill_boundary(start, length, true, true),
+                    edge.min(length)
+                );
+            }
+        }
+        // Dense prefixes and very short heads keep their own pass.
+        for start in [BLOCK + 7, 3 * BLOCK - 7] {
+            let edge = start.next_multiple_of(BLOCK);
+            assert_eq!(prefill_boundary(start, edge + 9, true, true), edge);
         }
     }
 

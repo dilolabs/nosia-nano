@@ -97,6 +97,7 @@ struct Tuning {
     fast_min_p: bool,
     q8_decode: Q8Decode,
     precise_prefill: bool,
+    native_mx8: bool,
     fused_prefill: bool,
     native_expert: bool,
     gb10_kernels: bool,
@@ -148,6 +149,11 @@ impl Tuning {
             !(precise_prefill && group_prefill),
             "NANO_PRECISE_PREFILL and NANO_GROUP_PREFILL are mutually exclusive"
         );
+        let native_mx8 = flag("NANO_NATIVE_MX8")?;
+        ensure!(
+            !native_mx8 || precise_prefill,
+            "NANO_NATIVE_MX8 requires NANO_PRECISE_PREFILL=1"
+        );
         let sparse_draft = flag("NANO_SPARSE_DRAFT")?;
         ensure!(
             !sparse_draft || pairs,
@@ -175,6 +181,7 @@ impl Tuning {
             fast_min_p: flag("NANO_FAST_MIN_P")?,
             q8_decode: Q8Decode::parse(read("NANO_Q8_DECODE").as_deref())?,
             precise_prefill,
+            native_mx8,
             fused_prefill: flag("NANO_FUSED_PREFILL")?,
             native_expert,
             gb10_kernels: flag("NANO_GB10_KERNELS")?,
@@ -866,6 +873,28 @@ mod tests {
             assert_eq!(q8, Tuning { q8_decode, ..off });
             assert_eq!(q8.q8_decode.variant(), variant);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn native_mx8_is_an_explicit_server_option() -> Result<()> {
+        let parse = |native: &str, precise: &str| {
+            Tuning::parse(|k| match k {
+                "NANO_NATIVE_MX8" => Some(native.to_owned()),
+                "NANO_PRECISE_PREFILL" => Some(precise.to_owned()),
+                _ => None,
+            })
+        };
+        assert_eq!(parse("0", "0")?, Tuning::default());
+        assert_eq!(
+            parse("1", "1")?,
+            Tuning {
+                precise_prefill: true,
+                native_mx8: true,
+                ..Default::default()
+            }
+        );
+        assert!(parse("1", "0").is_err() && parse("2", "1").is_err());
         Ok(())
     }
 

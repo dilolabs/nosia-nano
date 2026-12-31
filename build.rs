@@ -14,6 +14,7 @@ fn main() {
     println!("cargo:rerun-if-changed=cuda/pages.cuh");
     println!("cargo:rerun-if-changed=cuda/prefill.cuh");
     println!("cargo:rerun-if-changed=cuda/fp4.cuh");
+    println!("cargo:rerun-if-changed=cuda/mx8.cuh");
     println!("cargo:rerun-if-changed=cuda/q8.cuh");
     println!("cargo:rerun-if-changed=cuda/fused_q8.cuh");
     println!("cargo:rerun-if-changed=cuda/low.cuh");

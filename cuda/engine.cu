@@ -391,11 +391,13 @@ struct Engine {
     // 2 dense FFN, 4 GDP Q/K/V, 8 GDP gate and output, 16 attention query and
     // output, 32 FP8 inputs for the first expert projection.
     int precise = 0;
+    bool native_mx8 = false;
     bool low_prefill(int i, int j) const {
         char kind = layer[i].kind;
         int group = kind == 'E' ? 1 : kind == '-' ? 2 : kind == '*' ? 16 : j <= 6 ? 4 : 8;
         return dense[i][j].values && !(precise & group);
     }
+    bool exact_prefill(int i, int j) const { return exact[i][j].values && !low_prefill(i, j); }
     // Whether the residual row before layer i is read as FP4, and as BF16.
     bool low_row(int i) const {
         return low_prefill(i, 4) || (layer[i].kind == 'M' && low_prefill(i, 15));
@@ -418,6 +420,8 @@ struct Engine {
     uint8_t *low = nullptr;
     uint8_t *w2_columns[74]{}; // sparse_w2::pack of w[17], w[18]
     Nvfp4 dense[72][16];
+    uint8_t *exact_data = nullptr;
+    Nvfp4 exact[72][16]; // native MXFP8 copies for the precise prompt path
     // Single BF16/Q8, verification of 2..VERIFY rows, then draft steps.
     cudaGraphExec_t *graph = nullptr;
     int8_t *quantized = nullptr;
@@ -474,6 +478,33 @@ struct Engine {
                 int width = l.kind == 'E' ? 4096 : 12288;
                 matrix(4, width, D);
                 matrix(5, D, width);
+            }
+        }
+        return used;
+    }
+    // The FFN and the attention query and output are MXFP8 in the checkpoint.
+    size_t exact_layout(int *lost = nullptr) {
+        size_t used = 0;
+        if (!native_mx8 || !precise)
+            return 0;
+        for (int i = 0; i < 72; i++) {
+            const auto &l = layer[i];
+            auto matrix = [&](int j, int scale, int m, int k) {
+                if (exact_data) {
+                    exact[i][j] = mx8::layout(exact_data + used, m, k);
+                    int blocks = m * (k / 32);
+                    mx8::pack_weight<<<(blocks + 63) / 64, 256>>>(
+                        weight(l.w[j]), scales(l.w[scale]), exact[i][j], k, blocks, lost);
+                }
+                used += (mx8::bytes(m, k) + 255) & ~size_t(255);
+            };
+            if (l.kind == '*') {
+                matrix(4, 8, 4096, D);
+                matrix(7, 11, D, 4096);
+            } else if (l.kind != 'M') {
+                int width = l.kind == 'E' ? 4096 : 12288;
+                matrix(4, 6, width, D);
+                matrix(5, 7, D, width);
             }
         }
         return used;
@@ -668,10 +699,11 @@ struct Engine {
     template <int Batch, int Capacity>
     cublasStatus_t draft_cache(Rows<Capacity> *r, const uint32_t *ids, const float *hidden, int n,
                                const int *index, bool query = false, const Lane *lanes = nullptr,
-                               const BF *const *images = nullptr) {
+                               const BF *const *images = nullptr, int lead = 0) {
         auto *w = layer[72].w;
         Gemm gemm{handle, prompt, n};
         gemm.lt = lt;
+        gemm.lead = lead < n ? lead : 0;
         if (images)
             join_draft<true><<<2 * n, 256>>>(weight(top[0]), ids, hidden, weight(top[4]),
                                              weight(top[5]), r->ff, images);
@@ -923,7 +955,7 @@ struct Engine {
         const bool cold = fast && gb10_kernels && cold_pass(n, gemm.cold_pair);
         const bool panels = grouping && cold;
         if (state && gdp.start(prompt->gdp, r->v, prompt->coeff, state, r->mixed, n, mid,
-                               gemm.cold_pair, gdp_values(n, cold, true))) {
+                               gemm.cold_pair, gdp_values(n, cold, true), gemm.lead)) {
             gemm.status = CUBLAS_STATUS_EXECUTION_FAILED;
             return;
         }
@@ -963,7 +995,7 @@ struct Engine {
     cublasStatus_t forward(Rows<Capacity> *r, int n, const uint32_t *ids, bool compressed,
                            bool predict, Midpoints<Snapshot> mid = {},
                            const BF *const *images = nullptr, bool cold_pair = false,
-                           const ShortBatch *shorts = nullptr) {
+                           const ShortBatch *shorts = nullptr, int lead = 0) {
         constexpr bool block = Capacity == CHUNK;
         const Lane *lanes = Multi ? s->step.lanes : nullptr;
         static_assert(block || Capacity >= Batch);
@@ -980,6 +1012,7 @@ struct Engine {
         const bool fuse = fast && fused_prefill;
         gemm.lt = lt;
         gemm.cold_pair = cold_pair;
+        gemm.lead = lead;
         gemm.group = shorts;
         const bool reuse_index = fuse && cold_pass(n, cold_pair);
         if (images)
@@ -1021,6 +1054,8 @@ struct Engine {
                         y = nullptr;
                     if (fast && low_prefill(i, j))
                         gemm.low_project(dense[i][j], y, rows, width, dst);
+                    else if (fast && exact_prefill(i, j))
+                        gemm.exact_project(exact[i][j], y, rows, width, dst);
                     else
                         gemm.project(weight(w[j]), y, rows, width, full, dst, nullptr,
                                      fast && dense[i][j].values);
@@ -1093,11 +1128,11 @@ struct Engine {
                                              weight(w[14]), l.slot, slot, offset, cols);
                             return;
                         }
-                        for (int j = 0; (j + 1) * WINDOW < n; ++j)
+                        for (int j = 0; window_edge(lead, j) < n; ++j)
                             if (mid[j])
                                 save_taps<<<dim3(cols / 256, 3), 256>>>(
-                                    prompt->result + j * WINDOW * cols,
-                                    mid[j]->history + l.slot * TAPS + offset, cols);
+                                    prompt->result, mid[j]->history + l.slot * TAPS + offset, cols,
+                                    window_edge(lead, j));
                         if (slot == 4) {
                             auto query = cold ? gdp_conv<true, true> : gdp_conv<true>;
                             query<<<3 * n, 256>>>(prompt->result, h, weight(w[8]), n, r->dt,
@@ -1109,7 +1144,7 @@ struct Engine {
                                                 nullptr, prompt->coeff, prompt->gdp, prev);
                         } else if (cold) {
                             auto kernel = values == GdpValues::Pairs ? cold_value_pairs : cold_values;
-                            kernel<<<dim3(V / 256, n / 2), 256>>>(prompt->result, x, h,
+                            kernel<<<dim3(V / 256, (n + 1) / 2), 256>>>(prompt->result, x, h,
                                                                   weight(w[10]), n, prev);
                         } else
                             prompt_conv<<<dim3(cols / 256, n), 256>>>(
@@ -1156,7 +1191,7 @@ struct Engine {
                         if (gemm.status != CUBLAS_STATUS_SUCCESS)
                             return gemm.status;
                     } else if (prefill_recurrence(prompt->gdp, r->v, prompt->coeff, state, r->mixed,
-                                                  n, saved, cudaStreamPerThread, values))
+                                                  n, saved, cudaStreamPerThread, values, lead))
                         return CUBLAS_STATUS_EXECUTION_FAILED;
                     const bool low_output = fast && low_prefill(i, 7);
                     int packing = low_output && gb10_fusion ? gate_packing::mode(n) : 0;
@@ -1168,6 +1203,7 @@ struct Engine {
                                                     prompt->input);
                         if (low_output)
                             gemm.quantize(1536);
+                        gemm.exact_input = {};
                     }
                     width = 1536;
                 } else {
@@ -1196,7 +1232,10 @@ struct Engine {
                     // K and V are cached, so Q can keep the BF16 projection buffer.
                     project(4, nullptr, 4096);
                     const bool low_output = low_prefill(i, 7);
-                    auto output = low_output ? AttentionOutput::Projection : AttentionOutput::Rows;
+                    const bool exact_output = exact_prefill(i, 7);
+                    auto output = exact_output ? AttentionOutput::Exact
+                                  : low_output ? AttentionOutput::Projection
+                                               : AttentionOutput::Rows;
                     Nvfp4 attention_input{};
                     if (shorts)
                         shorts->attend(gemm, prompt->result, prompt->input, l.slot);
@@ -1209,7 +1248,12 @@ struct Engine {
                     else
                         gemm.attend(prompt->result, kv, prompt->input, position);
                     width = 4096;
-                    if (!low_output)
+                    gemm.exact_input = {};
+                    if (exact_output)
+                        gemm.exact_input = attention_input.values
+                                               ? attention_input
+                                               : mx8::launch(prompt->input, prompt->low, n, width);
+                    else if (!low_output)
                         prompt_mx<<<n * width / 128, 128>>>(prompt->input);
                     else if (attention_input.values)
                         gemm.low_input = attention_input;
@@ -1238,6 +1282,9 @@ struct Engine {
                                 ? packing::launch<4, true, true>(prompt->result, prompt->low, n,
                                                                  hidden)
                                 : pack_fp4<4, true, true>(prompt->result, prompt->low, n, hidden);
+                    else if (fast && exact_prefill(i, 5))
+                        gemm.exact_input = mx8::launch<true>(
+                            prompt->result, reinterpret_cast<uint8_t *>(prompt->input), n, hidden);
                     else
                         prompt_activation<<<n * hidden / 128, 128>>>(prompt->result, prompt->input);
                     project(5, r->update, D);
@@ -1281,16 +1328,19 @@ struct Engine {
                 // before the mixer modifies the residuals.
                 const auto *route =
                     i + 2 < 72 && layer[i + 2].kind == 'E' ? layer[i + 2].w : nullptr;
-                gemm.low_input = prepare_prompt_stream(
+                const bool exact_next = fuse && i < 71 && exact_prefill(i + 1, 4);
+                auto packed_row = prepare_prompt_stream(
                     n, r->streams, weight(w[2]), weight(w[3]), prompt->update,
                     l.kind == 'E' ? prompt->result : nullptr, i < 71 ? weight(next.w[0]) : nullptr,
                     i < 71 ? weight(next.w[1]) : nullptr, prompt->input, next.kind,
                     route ? weight(route[8]) : nullptr, route ? weight(route[9]) : nullptr,
                     prompt->shortcut,
-                    fuse && i < 71 && (low_row(i + 1) || (reuse_index && next.kind == '*'))
+                    exact_next || (fuse && i < 71 && (low_row(i + 1) || (reuse_index && next.kind == '*')))
                         ? prompt->low
                         : nullptr,
-                    reuse_index ? dsa->normed : nullptr, i < 71 && full_row(i + 1));
+                    reuse_index ? dsa->normed : nullptr, i < 71 && full_row(i + 1), exact_next);
+                gemm.exact_input = exact_next ? packed_row : Nvfp4{};
+                gemm.low_input = exact_next ? Nvfp4{} : packed_row;
             } else {
                 write_stream<<<dim3(D / 256, 3, n), 256>>>(r->streams, weight(w[2]), weight(w[3]),
                                                            r->update,
@@ -1381,11 +1431,14 @@ extern "C" const char *nc_open(Engine **handle, size_t bytes, const Layer *layer
                                bool tail_checkpoints, bool fast_top_k, bool fused_prefill, bool native_expert,
                                bool gb10_kernels, bool shared_int4, bool pipeline, bool gb10_fusion,
                                bool gb10_projections, bool gb10_decode_attention,
-                               bool sparse_w2, int variant, int precise) {
+                               bool sparse_w2, int variant, int precise,
+                               bool native_mx8) {
     if (variant < 0 || variant > 15)
         return "invalid precision variant";
     if (precise < 0 || precise > 63)
         return "invalid precise prefill mask";
+    if (native_mx8 && !precise)
+        return "native MXFP8 requires precise prefill";
     if (sparse_w2 && !native_expert)
         return "sparse W2 requires native experts";
     if (context != CONTEXT || !reserved || reserved > MAX_SESSIONS ||
@@ -1417,15 +1470,17 @@ extern "C" const char *nc_open(Engine **handle, size_t bytes, const Layer *layer
     e->sparse_w2 = sparse_w2;
     e->variant = variant;
     e->precise = precise;
+    e->native_mx8 = native_mx8;
     std::memcpy(e->layer, layers, sizeof(e->layer));
     std::memcpy(e->top, top, sizeof(e->top));
     size_t extra = e->layout();
     // On GB10 cudaMemGetInfo excludes reclaimable file pages. A second load
     // can otherwise be refused solely because the checkpoint is cached.
     auto fp4 = e->dense_layout();
+    const size_t exact = e->exact_layout();
     for (auto &seq : e->sessions)
         seq.banks = banks;
-    size_t required = memory_budget(bytes, extra, fp4, reserved, banks).required_bytes;
+    size_t required = memory_budget(bytes, extra, fp4 + exact, reserved, banks).required_bytes;
     if (free < required) {
         if (FILE *info = fopen("/proc/meminfo", "r")) {
             char line[256];
@@ -1460,7 +1515,9 @@ extern "C" const char *nc_open(Engine **handle, size_t bytes, const Layer *layer
     TRY(cudaMalloc(&e->scratch, SCRATCH_BYTES));
     TRY(cudaMalloc(&e->quantized, extra));
     TRY(cudaMalloc(&e->low, fp4));
-    TRY(e->gdp.open());
+    if (exact)
+        TRY(cudaMalloc(&e->exact_data, exact));
+    TRY(e->gdp.open(true));
     TRY(e->side.open());
     if (cublasCreate(&e->handle) != CUBLAS_STATUS_SUCCESS ||
         cublasLtCreate(&e->lt) != CUBLAS_STATUS_SUCCESS ||
@@ -1508,6 +1565,15 @@ extern "C" const char *nc_prepare(Engine *e) {
             return "sparse W2 requires finite expert scales";
     }
     e->dense_layout();
+    if (e->exact_data) {
+        auto *lost = static_cast<int *>(e->scratch);
+        TRY(cudaMemsetAsync(lost, 0, sizeof(int), cudaStreamPerThread));
+        e->exact_layout(lost);
+        int found;
+        TRY(cudaMemcpy(&found, lost, sizeof(found), cudaMemcpyDeviceToHost));
+        if (found)
+            return "native MXFP8 prefill cannot represent this checkpoint";
+    }
     TRY(cudaGetLastError());
     TRY(cudaDeviceSynchronize());
     return solo_graphs(e);
@@ -2138,7 +2204,8 @@ static const char *prefill_rows(Engine *e, const uint32_t *block, int rows, bool
         TRY(cudaMemcpyAsync(e->s->history + TAP_BANK, e->s->history, TAP_BANK * sizeof(float),
                             cudaMemcpyDeviceToDevice, cudaStreamPerThread));
     auto *r = &e->prompt->rows;
-    auto status = e->forward(r, rows, block, false, final, mid, images, cold_pair);
+    const int lead = prefill_lead(e->position, rows);
+    auto status = e->forward(r, rows, block, false, final, mid, images, cold_pair, nullptr, lead);
     if (status != CUBLAS_STATUS_SUCCESS)
         return cublasGetStatusString(status);
     int pairs = rows - int(final);
@@ -2152,15 +2219,15 @@ static const char *prefill_rows(Engine *e, const uint32_t *block, int rows, bool
     }
     if (speculative && pairs) {
         norm<D><<<pairs, 256>>>(r->streams, e->weight(e->top[1]), e->weight(e->top[2]), r->extra);
-        for (int j = 0; (j + 1) * WINDOW < rows; ++j)
+        for (int j = 0; window_edge(lead, j) < rows; ++j)
             if (mid[j])
-                TRY(cudaMemcpyAsync(mid[j]->last, r->extra + ((j + 1) * WINDOW - 1) * D,
+                TRY(cudaMemcpyAsync(mid[j]->last, r->extra + (window_edge(lead, j) - 1) * D,
                                     D * sizeof(float), cudaMemcpyDeviceToDevice, cudaStreamPerThread));
         if (!final && checkpoint)
             TRY(cudaMemcpyAsync(e->s->last, r->extra + (pairs - 1) * D, D * sizeof(float),
                                 cudaMemcpyDeviceToDevice, cudaStreamPerThread));
         status = e->draft_cache<1>(r, block + 1, r->extra, pairs, nullptr, false, nullptr,
-                                   images ? images + 1 : nullptr);
+                                   images ? images + 1 : nullptr, lead);
         if (status != CUBLAS_STATUS_SUCCESS)
             return cublasGetStatusString(status);
     }
@@ -2294,7 +2361,8 @@ extern "C" const char *nc_part(Engine *e, size_t slot, const uint32_t *ids, size
         return "invalid prefix segment";
     auto &seq = e->sessions[slot];
     const bool wide = e->gb10_fusion && !resume && (!offset || !seq.resumed);
-    if (stop > n || !valid_prefill_end(int(offset), int(n), int(stop), scores != nullptr, wide))
+    if (stop > n || !valid_prefill_end(int(offset), int(n), int(stop), scores != nullptr,
+                                       e->gb10_fusion))
         return "invalid prefix boundary";
     if (cold_pair && (CONTEXT != 270336 || !wide || scores || patches || stop - offset != PAIR_ROWS))
         return "invalid cold prefill pair";
@@ -2393,10 +2461,11 @@ extern "C" const char *nc_part(Engine *e, size_t slot, const uint32_t *ids, size
         }
         bool save = seq.bank(end) >= 0;
         Midpoints<Snapshot> mid{};
-        for (int at = start + WINDOW; at < end; at += WINDOW) {
-            int bank = seq.bank(at);
+        const int lead = prefill_lead(start, end - start);
+        for (int i = 0; window_edge(lead, i) < end - start; ++i) {
+            int bank = seq.bank(start + window_edge(lead, i));
             if (bank >= 0)
-                mid[(at - start) / WINDOW - 1] = seq.saved + bank;
+                mid[i] = seq.saved + bank;
         }
         if (auto *err = prefill_rows(e, block, end - start, final, true, scores, save, mid, images,
                                      cold_pair))
@@ -2745,6 +2814,7 @@ extern "C" void nc_close(Engine *e) {
         cublasDestroy(e->handle);
     if (e->lt)
         cublasLtDestroy(e->lt);
+    cudaFree(e->exact_data);
     cudaFree(e->low);
     cudaFree(e->scratch);
     cudaFree(e->dsa);

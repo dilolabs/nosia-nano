@@ -109,10 +109,10 @@ void check_recurrence(Prompt *p) {
             }
         }
     }
-    // Paired storage is valid only on an explicitly cold two- or four-window pass.
-    assert(gdp.enqueue(p->gdp, p->rows.v, p->coeff, state, p->rows.mixed, PAIR_ROWS, {}, false,
+    // Paired storage needs a pass that uses the wide kernels.
+    assert(gdp.enqueue(p->gdp, p->rows.v, p->coeff, state, p->rows.mixed, COLD_ROWS - 1, {}, false,
                        GdpValues::Pairs) == cudaErrorInvalidValue);
-    assert(prefill_recurrence(p->gdp, p->rows.v, p->coeff, state, p->rows.mixed, WINDOW, {},
+    assert(prefill_recurrence(p->gdp, p->rows.v, p->coeff, state, p->rows.mixed, COLD_ROWS - 2, {},
                               cudaStreamPerThread, GdpValues::Pairs) == cudaErrorInvalidValue);
     if constexpr (CHUNK > PAIR_ROWS) {
         // Pack independently of cold_value_pairs. Every input is exactly BF16.
@@ -268,9 +268,10 @@ int main() {
     static_assert(offsetof(Prompt, gdp) % 256 == (CHUNK > PAIR_ROWS ? 0 : 136));
     static_assert(CHUNK == PAIR_ROWS ||
                   offsetof(Prompt, gdp) + sizeof(Prompt::gdp) == offsetof(Prompt, low));
-    static_assert(!cold_pass(PAIR_ROWS, false));
-    static_assert(!cold_pass(WINDOW, true));
-    static_assert(!cold_pass(PAIR_ROWS - 1, true));
+    static_assert(!cold_pass(COLD_ROWS - 1));
+    static_assert(cold_pass(COLD_ROWS) == (CONTEXT == 270336));
+    static_assert(cold_pass(WINDOW) == (CONTEXT == 270336));
+    static_assert(cold_pass(PAIR_ROWS - 1) == (CONTEXT == 270336));
     static_assert(cold_pass(PAIR_ROWS, true) == (CONTEXT == 270336));
     static_assert(cold_pass(CHUNK, false) == (CONTEXT == 270336));
     static_assert(CHUNK == (CONTEXT == 270336 ? 4 : 2) * WINDOW);
@@ -285,9 +286,30 @@ int main() {
     static_assert(valid_prefill_end(0, CHUNK, WINDOW, false));
     static_assert(!valid_prefill_end(0, CHUNK, CHUNK, true));
     static_assert(!valid_prefill_end(0, CHUNK - 1, CHUNK, false));
+    // The last pass may end with a partial window, but only from a boundary.
+    static_assert(valid_prefill_end(0, CHUNK - 1, CHUNK - 1, false) == (CHUNK == 8192));
+    static_assert(valid_prefill_end(WINDOW, 3 * WINDOW - 5, 3 * WINDOW - 5, false) == (CHUNK == 8192));
+    static_assert(!valid_prefill_end(WINDOW, 3 * WINDOW - 5, 3 * WINDOW - 5, false, false));
+    static_assert(!valid_prefill_end(WINDOW, 3 * WINDOW - 5, 3 * WINDOW - 5, true));
+    static_assert(!valid_prefill_end(WINDOW + 1, 3 * WINDOW - 5, 3 * WINDOW - 5, false));
+    static_assert(!valid_prefill_end(WINDOW, 4 * WINDOW, 3 * WINDOW - 5, false));
     static_assert(!valid_prefill_end(0, 3 * WINDOW, CHUNK, false));
-    static_assert(!valid_prefill_end(WINDOW, 4 * WINDOW, CHUNK, false));
+    static_assert(valid_prefill_end(WINDOW, 4 * WINDOW, 4 * WINDOW, false) == (CHUNK == 8192));
     static_assert(valid_prefill_end(0, CHUNK + 1, CHUNK, false));
+    // A resumed partial window joins the last windows of a sparse prefix.
+    static_assert(prefill_lead(PAIR_ROWS + 5, WINDOW) == WINDOW - 5);
+    static_assert(prefill_lead(PAIR_ROWS + 5, WINDOW - 5) == 0);
+    static_assert(prefill_lead(PAIR_ROWS, WINDOW) == 0);
+    static_assert(window_edge(0, 1) == PAIR_ROWS && window_edge(100, 1) == WINDOW + 100);
+    constexpr int resumed = PAIR_ROWS + 5, wide = CHUNK == 8192;
+    static_assert(valid_prefill_end(resumed, 7000, 7000, false) == wide);
+    static_assert(valid_prefill_end(resumed, 6 * WINDOW, 6 * WINDOW, false) == wide);
+    static_assert(!valid_prefill_end(resumed, 6 * WINDOW + 1, 6 * WINDOW + 1, false));
+    static_assert(!valid_prefill_end(resumed, 7001, 7000, false));
+    static_assert(!valid_prefill_end(resumed, 7000, 7000, true));
+    static_assert(!valid_prefill_end(resumed, 7000, 7000, false, false));
+    static_assert(!valid_prefill_end(PAIR_ROWS - 5, 7000, 7000, false));
+    static_assert(!valid_prefill_end(3 * WINDOW - 7, 7000, 7000, false));
     static_assert(valid_prefill_end(0, 8 * CHUNK, CHUNK, false));
     auto *p = allocate<Prompt>(1);
     check_recurrence(p);
