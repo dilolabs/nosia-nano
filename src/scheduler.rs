@@ -45,6 +45,14 @@ pub(crate) fn prefill_boundary(start: usize, length: usize, join: bool, wide: bo
     {
         return length;
     }
+    // The same for a prompt that resumes inside a window of a sparse prefix. The
+    // limits follow valid_prefill_end in cuda/prefill.cuh.
+    if crate::CONTEXT == 270336 && join && wide && start >= 2 * BLOCK && start < length {
+        let head = start.next_multiple_of(BLOCK) - start;
+        if head >= 8 && (1..=3 * BLOCK).contains(&(length - start).saturating_sub(head)) {
+            return length;
+        }
+    }
     let aligned = start.is_multiple_of(BLOCK) && (start != 0 || (length / BLOCK).is_multiple_of(2));
     if !join || !aligned {
         return prefill_end(start, length);
@@ -4080,6 +4088,34 @@ mod tests {
         assert_eq!(saved, [0, 6, 9, 10, 11, 12].map(|n| n * BLOCK));
         if crate::CONTEXT == 270336 {
             assert_eq!(prefill_boundary(8 * BLOCK, length, true, true), length);
+        }
+    }
+
+    #[test]
+    fn resumed_partial_window_joins_the_rest_of_a_sparse_prompt() {
+        for start in [2 * BLOCK + 1, 5 * BLOCK - 100, 40 * BLOCK - 8] {
+            let edge = start.next_multiple_of(BLOCK);
+            for length in [edge + 1, edge + BLOCK, edge + 3 * BLOCK] {
+                let end = if crate::CONTEXT == 270336 {
+                    length
+                } else {
+                    edge
+                };
+                assert_eq!(prefill_boundary(start, length, true, true), end);
+                assert_eq!(prefill_boundary(start, length, true, false), edge);
+                assert_eq!(prefill_boundary(start, length, false, true), edge);
+            }
+            for length in [edge - 1, edge, edge + 3 * BLOCK + 1] {
+                assert_eq!(
+                    prefill_boundary(start, length, true, true),
+                    edge.min(length)
+                );
+            }
+        }
+        // Dense prefixes and very short heads keep their own pass.
+        for start in [BLOCK + 7, 3 * BLOCK - 7] {
+            let edge = start.next_multiple_of(BLOCK);
+            assert_eq!(prefill_boundary(start, edge + 9, true, true), edge);
         }
     }
 

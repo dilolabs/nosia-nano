@@ -73,7 +73,7 @@ Nvfp4 pack_fp4(const BF *x, uint8_t *dest, int rows, int k) {
 }
 
 inline cublasStatus_t fp4_gemm(cublasLtHandle_t handle, void *workspace, Nvfp4 w, Nvfp4 x, BF *out,
-                               int m, int n, int k) {
+                               int m, int n, int k, bool whole = true) {
     cublasLtMatmulDescOpaque_t desc;
     cublasLtMatrixLayoutOpaque_t a, b, c;
     auto op = CUBLAS_OP_T;
@@ -100,5 +100,5 @@ inline cublasStatus_t fp4_gemm(cublasLtHandle_t handle, void *workspace, Nvfp4 w
     // differently in the saved prefix, the suffix and the cold pass.
     float alpha = 1.f / (64 * 4), beta = 0;
     return cublasLtMatmul(handle, &desc, &alpha, w.values, &a, x.values, &b, &beta, out, &c, out,
-                          &c, nullptr, workspace, n % WINDOW ? 0 : LT_WORKSPACE, cudaStreamPerThread);
+                          &c, nullptr, workspace, whole && n % WINDOW == 0 ? LT_WORKSPACE : 0, cudaStreamPerThread);
 }

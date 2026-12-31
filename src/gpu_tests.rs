@@ -1369,6 +1369,55 @@ fn gpu_joined_tail() -> Result<()> {
             }
         }
     }
+    // The same from the end of an earlier prompt, inside a window.
+    for precise in [true, false] {
+        for (hit, n) in [
+            (4099, 6145),
+            (5635, 6700),
+            (6136, 6150),
+            (6001, 8191),
+            (9000, 12288),
+            (10239, 12289),
+            (11111, 14337),
+            (12003, 18432),
+            (22528 - 1911, 22528 + 137),
+            (20483, 22528 + 6144),
+        ] {
+            let prompt = &ids[..n];
+            let modes = |engine: &mut Engine, all: bool| -> Result<()> {
+                engine.set_trials(settings(precise, all))?;
+                engine.set_precise(if precise { 59 } else { 0 })
+            };
+            modes(&mut engine, true)?;
+            let (first, _) = joined(&mut engine, 0, &ids[..hit], 0)?;
+            prefill_trace(&mut engine, 0, first)?;
+            modes(&mut engine, false)?;
+            engine.clone_prefix(0, 1, hit, n)?;
+            let first = start(&mut engine, 1, prompt, hit, 32)?;
+            let expected = prefill_trace(&mut engine, 1, first)?;
+            let banks = engine.checkpoints(1)?.to_vec();
+            modes(&mut engine, true)?;
+            engine.clone_prefix(0, 1, hit, n)?;
+            let (first, blocks) = joined(&mut engine, 1, prompt, hit)?;
+            let mut same = vec![prefill_trace(&mut engine, 1, first)? == expected];
+            same.push(engine.checkpoints(1)?.to_vec() == banks);
+            let mut hits = banks;
+            hits.retain(|&at| at > hit && at < n && at % 2048 == 0);
+            hits.sort_unstable();
+            hits.dedup();
+            for &at in &hits {
+                engine.clone_prefix(1, 0, at, n)?;
+                let (first, _) = joined(&mut engine, 0, prompt, at)?;
+                same.push(prefill_trace(&mut engine, 0, first)? == expected);
+            }
+            eprintln!(
+                "resumed precise={precise} {hit}..{n} blocks={blocks:?} hits={hits:?} {same:?}"
+            );
+            if same.contains(&false) {
+                wrong.push((precise, n));
+            }
+        }
+    }
     assert!(wrong.is_empty(), "changed results: {wrong:?}");
     Ok(())
 }

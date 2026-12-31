@@ -668,10 +668,11 @@ struct Engine {
     template <int Batch, int Capacity>
     cublasStatus_t draft_cache(Rows<Capacity> *r, const uint32_t *ids, const float *hidden, int n,
                                const int *index, bool query = false, const Lane *lanes = nullptr,
-                               const BF *const *images = nullptr) {
+                               const BF *const *images = nullptr, int lead = 0) {
         auto *w = layer[72].w;
         Gemm gemm{handle, prompt, n};
         gemm.lt = lt;
+        gemm.lead = lead < n ? lead : 0;
         if (images)
             join_draft<true><<<2 * n, 256>>>(weight(top[0]), ids, hidden, weight(top[4]),
                                              weight(top[5]), r->ff, images);
@@ -923,7 +924,7 @@ struct Engine {
         const bool cold = fast && gb10_kernels && cold_pass(n, gemm.cold_pair);
         const bool panels = grouping && cold;
         if (state && gdp.start(prompt->gdp, r->v, prompt->coeff, state, r->mixed, n, mid,
-                               gemm.cold_pair, gdp_values(n, cold, true))) {
+                               gemm.cold_pair, gdp_values(n, cold, true), gemm.lead)) {
             gemm.status = CUBLAS_STATUS_EXECUTION_FAILED;
             return;
         }
@@ -963,7 +964,7 @@ struct Engine {
     cublasStatus_t forward(Rows<Capacity> *r, int n, const uint32_t *ids, bool compressed,
                            bool predict, Midpoints<Snapshot> mid = {},
                            const BF *const *images = nullptr, bool cold_pair = false,
-                           const ShortBatch *shorts = nullptr) {
+                           const ShortBatch *shorts = nullptr, int lead = 0) {
         constexpr bool block = Capacity == CHUNK;
         const Lane *lanes = Multi ? s->step.lanes : nullptr;
         static_assert(block || Capacity >= Batch);
@@ -980,6 +981,7 @@ struct Engine {
         const bool fuse = fast && fused_prefill;
         gemm.lt = lt;
         gemm.cold_pair = cold_pair;
+        gemm.lead = lead;
         gemm.group = shorts;
         const bool reuse_index = fuse && cold_pass(n, cold_pair);
         if (images)
@@ -1093,11 +1095,11 @@ struct Engine {
                                              weight(w[14]), l.slot, slot, offset, cols);
                             return;
                         }
-                        for (int j = 0; (j + 1) * WINDOW < n; ++j)
+                        for (int j = 0; window_edge(lead, j) < n; ++j)
                             if (mid[j])
                                 save_taps<<<dim3(cols / 256, 3), 256>>>(
-                                    prompt->result + j * WINDOW * cols,
-                                    mid[j]->history + l.slot * TAPS + offset, cols);
+                                    prompt->result, mid[j]->history + l.slot * TAPS + offset, cols,
+                                    window_edge(lead, j));
                         if (slot == 4) {
                             auto query = cold ? gdp_conv<true, true> : gdp_conv<true>;
                             query<<<3 * n, 256>>>(prompt->result, h, weight(w[8]), n, r->dt,
@@ -1156,7 +1158,7 @@ struct Engine {
                         if (gemm.status != CUBLAS_STATUS_SUCCESS)
                             return gemm.status;
                     } else if (prefill_recurrence(prompt->gdp, r->v, prompt->coeff, state, r->mixed,
-                                                  n, saved, cudaStreamPerThread, values))
+                                                  n, saved, cudaStreamPerThread, values, lead))
                         return CUBLAS_STATUS_EXECUTION_FAILED;
                     const bool low_output = fast && low_prefill(i, 7);
                     int packing = low_output && gb10_fusion ? gate_packing::mode(n) : 0;
@@ -2138,7 +2140,8 @@ static const char *prefill_rows(Engine *e, const uint32_t *block, int rows, bool
         TRY(cudaMemcpyAsync(e->s->history + TAP_BANK, e->s->history, TAP_BANK * sizeof(float),
                             cudaMemcpyDeviceToDevice, cudaStreamPerThread));
     auto *r = &e->prompt->rows;
-    auto status = e->forward(r, rows, block, false, final, mid, images, cold_pair);
+    const int lead = prefill_lead(e->position, rows);
+    auto status = e->forward(r, rows, block, false, final, mid, images, cold_pair, nullptr, lead);
     if (status != CUBLAS_STATUS_SUCCESS)
         return cublasGetStatusString(status);
     int pairs = rows - int(final);
@@ -2152,15 +2155,15 @@ static const char *prefill_rows(Engine *e, const uint32_t *block, int rows, bool
     }
     if (speculative && pairs) {
         norm<D><<<pairs, 256>>>(r->streams, e->weight(e->top[1]), e->weight(e->top[2]), r->extra);
-        for (int j = 0; (j + 1) * WINDOW < rows; ++j)
+        for (int j = 0; window_edge(lead, j) < rows; ++j)
             if (mid[j])
-                TRY(cudaMemcpyAsync(mid[j]->last, r->extra + ((j + 1) * WINDOW - 1) * D,
+                TRY(cudaMemcpyAsync(mid[j]->last, r->extra + (window_edge(lead, j) - 1) * D,
                                     D * sizeof(float), cudaMemcpyDeviceToDevice, cudaStreamPerThread));
         if (!final && checkpoint)
             TRY(cudaMemcpyAsync(e->s->last, r->extra + (pairs - 1) * D, D * sizeof(float),
                                 cudaMemcpyDeviceToDevice, cudaStreamPerThread));
         status = e->draft_cache<1>(r, block + 1, r->extra, pairs, nullptr, false, nullptr,
-                                   images ? images + 1 : nullptr);
+                                   images ? images + 1 : nullptr, lead);
         if (status != CUBLAS_STATUS_SUCCESS)
             return cublasGetStatusString(status);
     }
@@ -2394,10 +2397,11 @@ extern "C" const char *nc_part(Engine *e, size_t slot, const uint32_t *ids, size
         }
         bool save = seq.bank(end) >= 0;
         Midpoints<Snapshot> mid{};
-        for (int at = start + WINDOW; at < end; at += WINDOW) {
-            int bank = seq.bank(at);
+        const int lead = prefill_lead(start, end - start);
+        for (int i = 0; window_edge(lead, i) < end - start; ++i) {
+            int bank = seq.bank(start + window_edge(lead, i));
             if (bank >= 0)
-                mid[(at - start) / WINDOW - 1] = seq.saved + bank;
+                mid[i] = seq.saved + bank;
         }
         if (auto *err = prefill_rows(e, block, end - start, final, true, scores, save, mid, images,
                                      cold_pair))

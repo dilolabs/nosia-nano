@@ -295,6 +295,20 @@ int main() {
     static_assert(!valid_prefill_end(0, 3 * WINDOW, CHUNK, false));
     static_assert(valid_prefill_end(WINDOW, 4 * WINDOW, 4 * WINDOW, false) == (CHUNK == 8192));
     static_assert(valid_prefill_end(0, CHUNK + 1, CHUNK, false));
+    // A resumed partial window joins the last windows of a sparse prefix.
+    static_assert(prefill_lead(PAIR_ROWS + 5, WINDOW) == WINDOW - 5);
+    static_assert(prefill_lead(PAIR_ROWS + 5, WINDOW - 5) == 0);
+    static_assert(prefill_lead(PAIR_ROWS, WINDOW) == 0);
+    static_assert(window_edge(0, 1) == PAIR_ROWS && window_edge(100, 1) == WINDOW + 100);
+    constexpr int resumed = PAIR_ROWS + 5, wide = CHUNK == 8192;
+    static_assert(valid_prefill_end(resumed, 7000, 7000, false) == wide);
+    static_assert(valid_prefill_end(resumed, 6 * WINDOW, 6 * WINDOW, false) == wide);
+    static_assert(!valid_prefill_end(resumed, 6 * WINDOW + 1, 6 * WINDOW + 1, false));
+    static_assert(!valid_prefill_end(resumed, 7001, 7000, false));
+    static_assert(!valid_prefill_end(resumed, 7000, 7000, true));
+    static_assert(!valid_prefill_end(resumed, 7000, 7000, false, false));
+    static_assert(!valid_prefill_end(PAIR_ROWS - 5, 7000, 7000, false));
+    static_assert(!valid_prefill_end(3 * WINDOW - 7, 7000, 7000, false));
     static_assert(valid_prefill_end(0, 8 * CHUNK, CHUNK, false));
     auto *p = allocate<Prompt>(1);
     check_recurrence(p);

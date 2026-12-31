@@ -17,6 +17,14 @@ constexpr bool cold_pass(int n, bool = false) { return CHUNK > PAIR_ROWS && n >=
 // means the original plan does not retain this window.
 template <class T> using Midpoints = std::array<T *, 3>;
 static_assert(CHUNK / WINDOW <= 1 + Midpoints<float>{}.size());
+// A pass that starts inside a window first takes lead rows to its boundary; other
+// passes have no lead. Row of internal boundary i:
+constexpr int window_edge(int lead, int i) { return (lead ? lead : WINDOW) + i * WINDOW; }
+// The rows before the first boundary, or 0 if the pass does not cross it.
+constexpr int prefill_lead(int start, int rows) {
+    int lead = (WINDOW - start % WINDOW) % WINDOW;
+    return lead < rows ? lead : 0;
+}
 constexpr int prefill_span(int start, int left) {
     // Finish the saved partial window before starting any paired pass.
     // In particular, never mix a resumed dense suffix with sparse queries.
@@ -28,6 +36,11 @@ constexpr int prefill_span(int start, int left) {
 constexpr bool valid_prefill_end(int start, int n, int end, bool scores, bool wide = true) {
     if (end == start + prefill_span(start, n - start))
         return true;
+    // Every row of a resumed sparse suffix can cross into the windows after it. The
+    // lead must hold the three convolution taps of a checkpoint at its end.
+    if (int lead = prefill_lead(start, end - start))
+        return wide && !scores && CHUNK > PAIR_ROWS && start >= PAIR_ROWS && end == n &&
+               lead >= 8 && end - start - lead <= 3 * WINDOW;
     if (scores || start % WINDOW || end > n)
         return false;
     // The last pass can take everything that is left, including a partial window.
@@ -40,9 +53,9 @@ constexpr bool valid_prefill_end(int start, int n, int end, bool scores, bool wi
 
 // If an original checkpoint falls inside a joined block, take the three
 // unfiltered taps from the projection while that buffer is still live.
-__global__ void save_taps(const BF *proj, float *history, int width) {
+__global__ void save_taps(const BF *proj, float *history, int width, int edge = WINDOW) {
     int channel = blockIdx.x * 256 + threadIdx.x;
-    history[blockIdx.y * CONV + channel] = float(proj[(WINDOW - 3 + blockIdx.y) * width + channel]);
+    history[blockIdx.y * CONV + channel] = float(proj[(edge - 3 + blockIdx.y) * width + channel]);
 }
 
 enum class GdpValues { Rows, Pairs };
@@ -50,12 +63,12 @@ enum class GdpValues { Rows, Pairs };
 inline cudaError_t prefill_recurrence(const GdpInput *input, const float *v,
                                       const GdpCoefficients *coeff, float *state, float *out, int n,
                                       Midpoints<float> mid, cudaStream_t stream,
-                                      GdpValues values = GdpValues::Rows) {
+                                      GdpValues values = GdpValues::Rows, int lead = 0) {
     if (values == GdpValues::Pairs) {
         if (!cold_pass(n))
             return cudaErrorInvalidValue;
         wide_recurrent<<<dim3(2, 24), 128, 0, stream>>>(input, v, coeff, state, out, n, mid[0],
-                                                        mid[1], mid[2]);
+                                                        mid[1], mid[2], window_edge(lead, 0));
         return cudaGetLastError();
     }
     int start = 0;
@@ -65,10 +78,10 @@ inline cudaError_t prefill_recurrence(const GdpInput *input, const float *v,
                                                          out + start * 1536, end - start);
         start = end;
     };
-    for (int i = 0; (i + 1) * WINDOW < n; ++i) {
+    for (int i = 0; window_edge(lead, i) < n; ++i) {
         if (!mid[i])
             continue;
-        run((i + 1) * WINDOW);
+        run(window_edge(lead, i));
         if (auto rc = cudaMemcpyAsync(mid[i], state, GDP_SIZE * sizeof(float),
                                       cudaMemcpyDeviceToDevice, stream))
             return rc;
@@ -109,30 +122,32 @@ struct GdpStream {
     }
     cudaError_t enqueue(const GdpInput *input, const float *v, const GdpCoefficients *coeff,
                         float *state, float *out, int n, Midpoints<float> mid,
-                        bool cold_pair = false, GdpValues values = GdpValues::Rows) {
+                        bool cold_pair = false, GdpValues values = GdpValues::Rows,
+                        int lead = 0) {
         // Keep the recurrence resident while the expert projections run.
         if (values == GdpValues::Pairs && !cold_pass(n))
             return cudaErrorInvalidValue;
         if (cold_pass(n, cold_pair)) {
             if (values == GdpValues::Pairs)
-                return prefill_recurrence(input, v, coeff, state, out, n, mid, stream, values);
+                return prefill_recurrence(input, v, coeff, state, out, n, mid, stream, values,
+                                          lead);
             if (mid[0] || mid[1] || mid[2])
                 prompt_recurrent<true><<<dim3(4, 24), 128, 0, stream>>>(
-                    input, v, coeff, state, out, n, mid[0], mid[1], mid[2]);
+                    input, v, coeff, state, out, n, mid[0], mid[1], mid[2], window_edge(lead, 0));
             else
                 prompt_recurrent<<<dim3(4, 24), 128, 0, stream>>>(input, v, coeff, state, out, n);
             return cudaGetLastError();
         }
-        return prefill_recurrence(input, v, coeff, state, out, n, mid, stream);
+        return prefill_recurrence(input, v, coeff, state, out, n, mid, stream, values, lead);
     }
     cudaError_t start(const GdpInput *input, const float *v, const GdpCoefficients *coeff,
                       float *state, float *out, int n, Midpoints<float> mid = {},
-                      bool cold_pair = false, GdpValues values = GdpValues::Rows) {
+                      bool cold_pair = false, GdpValues values = GdpValues::Rows, int lead = 0) {
         if (auto rc = cudaEventRecord(ready, cudaStreamPerThread))
             return rc;
         if (auto rc = cudaStreamWaitEvent(stream, ready))
             return rc;
-        if (auto rc = enqueue(input, v, coeff, state, out, n, mid, cold_pair, values))
+        if (auto rc = enqueue(input, v, coeff, state, out, n, mid, cold_pair, values, lead))
             return rc;
         return cudaEventRecord(done, stream);
     }
@@ -1138,6 +1153,7 @@ struct Gemm {
     Nvfp4 low_input;
     bool cold_pair = false;
     const ShortBatch *group = nullptr;
+    int lead = 0; // rows before the first window boundary, a GEMM of their own
 
     // A different query count can change cuBLAS's K reduction. For partial
     // tiles select a workspace-free algorithm at the full tile size, then
@@ -1218,7 +1234,7 @@ struct Gemm {
                 status = fp4_gemm(lt, p->workspace, w, x, dst + start * rows, rows, count, k);
             });
         } else if (status == CUBLAS_STATUS_SUCCESS)
-            status = fp4_gemm(lt, p->workspace, w, low_input, dst, rows, n, k);
+            status = fp4_gemm(lt, p->workspace, w, low_input, dst, rows, n, k, !lead);
         if (out && status == CUBLAS_STATUS_SUCCESS)
             cast_rows<<<rows * n / 256, 256>>>(p->result, out, rows * n);
     }
@@ -1269,16 +1285,25 @@ struct Gemm {
         for (int i = 0, part = 0, count; i < n && status == CUBLAS_STATUS_SUCCESS; i += count) {
             if (group)
                 step = group->lengths[part++];
-            count = std::min(n - i, step);
+            count = std::min(n - i, i || !lead ? step : lead);
             // A partial window at the end of a joined pass keeps its own shape,
             // and so do the full windows before it.
             if (!group && count > WINDOW)
                 count -= count % WINDOW;
             void *result = full ? static_cast<void *>(out + i * rows)
                                 : static_cast<void *>((dst ? dst : p->result) + i * rows);
+            // Rows after a lead can lose the alignment that selects the cuBLAS kernel.
+            void *target = result;
+            const size_t bytes = size_t(count) * rows * (full ? sizeof(float) : sizeof(BF));
+            if (lead && i && uintptr_t(result) % 256)
+                target = p->result + CHUNK * 128;
             status = multiply(CUBLAS_OP_T, rows, count, k, 1, w, k,
-                              (src ? src : p->input) + i * k, result,
+                              (src ? src : p->input) + i * k, target,
                               full ? CUDA_R_32F : CUDA_R_16BF, WINDOW);
+            if (target != result && status == CUBLAS_STATUS_SUCCESS &&
+                cudaMemcpyAsync(result, target, bytes, cudaMemcpyDeviceToDevice,
+                                cudaStreamPerThread))
+                status = CUBLAS_STATUS_EXECUTION_FAILED;
         }
         if (!full && out && status == CUBLAS_STATUS_SUCCESS)
             cast_rows<<<(rows * n + 255) / 256, 256>>>(p->result, out, n * rows);

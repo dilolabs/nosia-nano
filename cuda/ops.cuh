@@ -380,7 +380,7 @@ __global__ void prompt_recurrent(const GdpInput *__restrict__ packed, const floa
                                  const GdpCoefficients *__restrict__ coeff,
                                  float *__restrict__ state, float *__restrict__ out, int n,
                                  float *first = nullptr, float *second = nullptr,
-                                 float *third = nullptr) {
+                                 float *third = nullptr, int edge = WINDOW) {
     int h = blockIdx.y, j = blockIdx.x * (blockDim.x / 8) + threadIdx.x / 8;
     int row = h * 64 + j, lane = threadIdx.x % 8;
     float x[4][4];
@@ -457,8 +457,9 @@ __global__ void prompt_recurrent(const GdpInput *__restrict__ packed, const floa
         if constexpr (Save) {
             // Each lane owns its slice of the state at every time step.
             // Save it before the next decay without rereading global memory.
-            if ((t + 1) % WINDOW == 0 && t + 1 < n) {
-                float *dst = t < WINDOW ? first : t < 2 * WINDOW ? second : third;
+            if (t + 1 >= edge && (t + 1 - edge) % WINDOW == 0 && t + 1 < n) {
+                int i = (t + 1 - edge) / WINDOW;
+                float *dst = i == 0 ? first : i == 1 ? second : third;
                 if (dst)
                     store(dst);
             }
@@ -484,9 +485,10 @@ __global__ void prompt_recurrent(const GdpInput *__restrict__ packed, const floa
 __global__ void __launch_bounds__(128)
     wide_recurrent(const GdpInput *__restrict__ packed, const float *__restrict__ v,
                    const GdpCoefficients *__restrict__ coeff, float *__restrict__ state,
-                   float *__restrict__ out, int n, float *first, float *second, float *third) {
+                   float *__restrict__ out, int n, float *first, float *second, float *third,
+                   int edge) {
     constexpr int R = 32, T = 128, Span = 8;
-    static_assert(WINDOW % Span == 0 && sizeof(GdpInput) == 1024 && sizeof(GdpCoefficients) == 32);
+    static_assert(sizeof(GdpInput) == 1024 && sizeof(GdpCoefficients) == 32);
     // [step][vector][lane * 8 + q], where q counts steps of four columns.
     __shared__ __align__(16) uint2 keys[2][Span][4][32];
     __shared__ __align__(16) GdpCoefficients coeffs[2][Span];
@@ -613,13 +615,14 @@ __global__ void __launch_bounds__(128)
                             x[q][i] = fmaf(scale, key[q][i], x[q][i]);
                 }
             }
-        }
-        // The state after a full window, unless the pass ends there.
-        const int end = start + Span;
-        if (end % WINDOW == 0 && end < n) {
-            float *dst = end == WINDOW ? first : end == 2 * WINDOW ? second : third;
-            if (dst)
-                store(dst);
+            // The state at a window boundary, unless the pass ends there.
+            if (start + s + 1 == edge && edge < n) {
+                if (first)
+                    store(first);
+                first = second;
+                second = third;
+                edge += WINDOW;
+            }
         }
     }
     store(state);
