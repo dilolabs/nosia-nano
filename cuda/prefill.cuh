@@ -10,9 +10,10 @@
 // Checkpoint placement always follows the original window boundaries.
 constexpr int PAIR_ROWS = 2 * WINDOW;
 constexpr int CHUNK = CONTEXT == 270336 ? 4 * WINDOW : PAIR_ROWS;
-// The wide kernels give the same rows as the original ones. They pay off once
-// a pass covers a full window. A paired cold pass is always at least that long.
-constexpr bool cold_pass(int n, bool = false) { return CHUNK > PAIR_ROWS && n >= WINDOW; }
+// The wide kernels give the same rows as the original ones. They pay off from a
+// few hundred rows. A paired cold pass is always longer.
+constexpr int COLD_ROWS = 256;
+constexpr bool cold_pass(int n, bool = false) { return CHUNK > PAIR_ROWS && n >= COLD_ROWS; }
 // At most three internal boundaries in one forward pass. A null entry
 // means the original plan does not retain this window.
 template <class T> using Midpoints = std::array<T *, 3>;

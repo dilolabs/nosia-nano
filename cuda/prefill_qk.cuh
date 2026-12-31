@@ -190,9 +190,13 @@ __global__ void __launch_bounds__(512) probabilities(const uint4 *__restrict__ q
 // The projection buffer alone holds 64K keys. Cold double-buffered passes
 // can also use the inactive expert buffer for a larger history.
 constexpr int key_limit = 65536;
+// A pass shorter than a window must have enough rows to pay for packing the history.
+constexpr bool pack_history(int rows, int end) {
+    return cold_pass(rows) && (rows >= WINDOW || end / 64 <= rows);
+}
 constexpr bool use_packed(bool pipeline, int rows, int end, bool cold_pair = false,
                           bool double_buffer = false) {
-    return pipeline && cold_pass(rows, cold_pair) && end >= CHUNK &&
+    return pipeline && pack_history(rows, end) && end >= CHUNK &&
            end <= (double_buffer ? CONTEXT : key_limit);
 }
 

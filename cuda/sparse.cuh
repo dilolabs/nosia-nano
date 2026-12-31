@@ -217,7 +217,7 @@ inline Nvfp4 fast_attend(Gemm &g, const BF *kv, const int *selected, bool double
     bool packed = prefill_qk::use_packed(pipeline, g.n + offset, end, g.cold_pair, double_buffer);
     const bool warm = pipeline && double_buffer && output != AttentionOutput::Rows &&
                       warm_projection(g.n, end);
-    bool cold = warm || (pipeline && double_buffer && cold_pass(g.n + offset, g.cold_pair));
+    bool cold = warm || (pipeline && double_buffer && prefill_qk::pack_history(g.n + offset, end));
     // The first dense window has finished using the scratch beyond Q.
     // The two remaining bands hold packed queries and the key history.
     static_assert(2 * CHUNK * 4096 + prefill_qk::key_limit * 256 <=

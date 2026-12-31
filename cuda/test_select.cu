@@ -13,8 +13,13 @@ static_assert(dsa::decode_limit(WINDOW + 1) == 16384);
 static_assert(dsa::decode_limit(16384) == 16384);
 static_assert(dsa::decode_limit(16385) == CONTEXT);
 static_assert(dsa::prefill_plan(4096, 4096, true, false, false).tile(4608) == 0);
-static_assert(dsa::prefill_plan(4096, 28673, true, true, true).tile(29185) == 0);
-static_assert(dsa::prefill_plan(9, 32768, true, false, true).tile(32777) == 0);
+static_assert(dsa::prefill_plan(4096, 28673, true, true, true).tile(29185) ==
+              (CONTEXT == 270336 ? 32 : 0));
+static_assert(dsa::prefill_plan(1700, 5000, true, false, true).tile(5128) ==
+              (CONTEXT == 270336 ? 32 : 0));
+static_assert(dsa::prefill_plan(1700, 5000, true, false, false).tile(5512) == 0);
+static_assert(dsa::prefill_plan(1700, 36005, true, false, true).panel ==
+              (CONTEXT == 270336 ? 128 : dsa::batch));
 static_assert(!dsa::prefill_plan(4096, 32768, true, true, true).fused);
 static_assert(dsa::prefill_plan(8192, 28672, true, false, true).panel == dsa::batch);
 static_assert(dsa::prefill_plan(8192, 20480, true, false, true).tile(24576) ==
@@ -28,10 +33,11 @@ static_assert(dsa::prefill_plan(8192, 12288, true, false, true).wide_cut(16512) 
 static_assert(dsa::prefill_plan(4096, 28672, true, true, true).wide_cut(32768) ==
               (CONTEXT == 270336));
 static_assert(!dsa::prefill_plan(4096, 28672, true, true, false).wide_cut(32768));
-static_assert(!dsa::prefill_plan(4096, 28672, true, false, true).wide_cut(32768));
+static_assert(!dsa::prefill_plan(4096, 28672, true, false, false).wide_cut(32768));
 static_assert(!dsa::prefill_plan(8192, 28672, true, false, true).wide_cut(32768));
 static_assert(!dsa::prefill_plan(8192, 20480, false, false, true).wide_cut(20608));
-static_assert(!dsa::prefill_plan(8192, 20481, true, false, true).wide_cut(20609));
+static_assert(dsa::prefill_plan(8192, 20481, true, false, true).wide_cut(20609) ==
+              (CONTEXT == 270336));
 
 void check(cudaError_t status) {
     if (status != cudaSuccess) {
@@ -388,6 +394,11 @@ int main(int argc, char **argv) {
             t.prefill(4096, 126976, 128, true);
             t.prefill(8192, 126976);
             t.prefill(4096, CONTEXT - 4096, dsa::batch, true);
+            // Any row count and start, with last panels of 1 to 128 rows.
+            for (int n : {256, 300, 1281, 1703, 2056, 3307, 6151, 8189})
+                for (int start : {2048, 2049, 5000, 9001, 14999, 16383, 24500, 30001, 32700, 33001,
+                                  129001, CONTEXT - n})
+                    t.prefill(n, start, dsa::batch, false, true);
         }
         for (int end : {2048, 4096, 8192, 16384, 32768}) {
             t.prefill(9, end - 9);

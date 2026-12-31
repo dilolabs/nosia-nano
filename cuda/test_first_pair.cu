@@ -109,10 +109,10 @@ void check_recurrence(Prompt *p) {
             }
         }
     }
-    // Paired storage needs a pass of at least one full window.
-    assert(gdp.enqueue(p->gdp, p->rows.v, p->coeff, state, p->rows.mixed, WINDOW - 1, {}, false,
+    // Paired storage needs a pass that uses the wide kernels.
+    assert(gdp.enqueue(p->gdp, p->rows.v, p->coeff, state, p->rows.mixed, COLD_ROWS - 1, {}, false,
                        GdpValues::Pairs) == cudaErrorInvalidValue);
-    assert(prefill_recurrence(p->gdp, p->rows.v, p->coeff, state, p->rows.mixed, WINDOW - 2, {},
+    assert(prefill_recurrence(p->gdp, p->rows.v, p->coeff, state, p->rows.mixed, COLD_ROWS - 2, {},
                               cudaStreamPerThread, GdpValues::Pairs) == cudaErrorInvalidValue);
     if constexpr (CHUNK > PAIR_ROWS) {
         // Pack independently of cold_value_pairs. Every input is exactly BF16.
@@ -268,7 +268,8 @@ int main() {
     static_assert(offsetof(Prompt, gdp) % 256 == (CHUNK > PAIR_ROWS ? 0 : 136));
     static_assert(CHUNK == PAIR_ROWS ||
                   offsetof(Prompt, gdp) + sizeof(Prompt::gdp) == offsetof(Prompt, low));
-    static_assert(!cold_pass(WINDOW - 1));
+    static_assert(!cold_pass(COLD_ROWS - 1));
+    static_assert(cold_pass(COLD_ROWS) == (CONTEXT == 270336));
     static_assert(cold_pass(WINDOW) == (CONTEXT == 270336));
     static_assert(cold_pass(PAIR_ROWS - 1) == (CONTEXT == 270336));
     static_assert(cold_pass(PAIR_ROWS, true) == (CONTEXT == 270336));

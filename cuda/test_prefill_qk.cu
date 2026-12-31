@@ -335,7 +335,9 @@ int main() {
     static_assert(CHUNK == 8192);
     static_assert(!prefill_qk::use_packed(false, CHUNK, CHUNK));
     static_assert(prefill_qk::use_packed(true, WINDOW, 32768));
-    static_assert(!prefill_qk::use_packed(true, WINDOW - 1, 32768));
+    static_assert(prefill_qk::use_packed(true, 512, 32768));
+    static_assert(!prefill_qk::use_packed(true, 511, 32768));
+    static_assert(!prefill_qk::use_packed(true, COLD_ROWS - 1, CHUNK));
     static_assert(!prefill_qk::use_packed(true, PAIR_ROWS, 4096, true));
     static_assert(!prefill_qk::use_packed(true, PAIR_ROWS, 6144, true));
     static_assert(prefill_qk::use_packed(true, PAIR_ROWS, 8192, true));
