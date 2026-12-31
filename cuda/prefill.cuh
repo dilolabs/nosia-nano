@@ -539,23 +539,26 @@ __device__ __forceinline__ void expert_mma(float (&v)[4], uint4 a, uint4 b, uint
         : "r"(a.z), "r"(b.z), "r"(a.w), "r"(b.w), "r"(u.z), "r"(u.w), "r"(sa), "r"(sb));
 }
 
-// Four E2M1 codes are exact in E4M3: 0, 0.5, 1, 1.5, 2, 3, 4, 6 and the sign.
-__device__ __forceinline__ unsigned expert_e4m3(unsigned codes) {
+// E2M1 codes are exact in E4M3: 0, 0.5, 1, 1.5, 2, 3, 4, 6 and the sign.
+__device__ __forceinline__ unsigned expert_e4m3_half(unsigned codes) {
     unsigned sign = (codes & 8) << 4 | (codes & 0x80) << 8 | (codes & 0x800) << 12 |
                     (codes & 0x8000) << 16;
     return __byte_perm(0x3c383000u, 0x4c484440u, codes & 0x7777) | sign;
 }
+__device__ __forceinline__ uint2 expert_e4m3(unsigned codes) {
+    return {expert_e4m3_half(codes), expert_e4m3_half(codes >> 16)};
+}
 
 // One K=32 product covers one MX group on both sides.
 template <int Group>
-__device__ __forceinline__ void precise_mma(float (&v)[4], uint2 a, uint2 b, unsigned w,
-                                            unsigned sa, unsigned sb) {
+__device__ __forceinline__ void precise_mma(float (&v)[4], uint2 a, uint2 b, uint2 w, unsigned sa,
+                                            unsigned sb) {
     asm("mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.e4m3."
         "e4m3.f32.ue8m0 "
         "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%12,0}, {%11}, {%12,0};"
         : "+f"(v[0]), "+f"(v[1]), "+f"(v[2]), "+f"(v[3])
-        : "r"(a.x), "r"(b.x), "r"(a.y), "r"(b.y), "r"(expert_e4m3(w)), "r"(expert_e4m3(w >> 16)),
-          "r"(sa), "r"(sb), "n"(Group));
+        : "r"(a.x), "r"(b.x), "r"(a.y), "r"(b.y), "r"(w.x), "r"(w.y), "r"(sa), "r"(sb),
+          "n"(Group));
 }
 
 // Each lane has one byte from each of four MMAs. Transpose the 4x4 bytes
@@ -584,84 +587,121 @@ __device__ __forceinline__ unsigned exponent(float peak) {
     return max(int(bits != 0), int((bits + 0x3fffffU) >> 23) - 2);
 }
 
-// A warp owns 16 assignments (operand A) by 32 features (operand B).
-// Each quad can quantize one complete MX group without a block transpose.
-// Precise takes the activations of quant_precise.
-template <bool Precise = false>
-__global__ void up(const uint8_t *__restrict__ w, const uint8_t *__restrict__ scales,
-                   const uint8_t *__restrict__ x, const Groups *__restrict__ groups,
-                   uint8_t *__restrict__ out) {
-    int tile = blockIdx.y;
-    if (tile >= groups->size)
-        return;
+// A warp owns 16 assignments (operand A) by 32 features (operand B) for each
+// of one or two consecutive panels of an expert, which share every weight
+// load. Each quad can quantize one complete MX group without a block
+// transpose. Precise takes the activations of quant_precise.
+template <bool Precise, int Panels>
+__device__ __forceinline__ void expand(int tile, const uint8_t *w, const uint8_t *scales,
+                                       const uint8_t *x, const Groups *groups, uint8_t *out) {
     constexpr int cols = 768, rows = 4096;
     int warp = threadIdx.x / 32, r = threadIdx.x % 32 / 4, sub = threadIdx.x % 4;
-    Group g = groups->tiles[tile];
     int stripe = blockIdx.z * gridDim.x + blockIdx.x;
-    int first = stripe * 128 + warp * 32;
-    int row = g.expert * rows + first;
+    int row = groups->tiles[tile].expert * rows + stripe * 128 + warp * 32;
     w += size_t(row) * (cols / 2) + r * 64 + sub * 16;
     scales += row * (cols / 32) + r * 4;
-    // Fill short panels from token zero. Only live slots scatter in W2.
-    int lo = r < g.count ? groups->slots[g.begin + r] : 0;
-    int hi = r + 8 < g.count ? groups->slots[g.begin + r + 8] : 0;
     constexpr int pitch = Precise ? precise_pitch : expert_pitch(cols);
     constexpr int values = Precise ? 32 : 16;
-    auto *p = x + lo / 10 * pitch;
-    auto *q = x + hi / 10 * pitch;
-    auto *s = (sub % 2 ? q : p) + (Precise ? cols : cols / 2);
-    p += sub * values;
-    q += sub * values;
-    float v[4][4] = {};
+    const uint8_t *lo[Panels], *hi[Panels], *factors[Panels];
 #pragma unroll
+    for (int p = 0; p < Panels; p++) {
+        Group g = groups->tiles[tile + p];
+        // Fill short panels from token zero. Only live slots scatter in W2.
+        int a = r < g.count ? groups->slots[g.begin + r] : 0;
+        int b = r + 8 < g.count ? groups->slots[g.begin + r + 8] : 0;
+        lo[p] = x + a / 10 * pitch;
+        hi[p] = x + b / 10 * pitch;
+        factors[p] = (sub % 2 ? hi[p] : lo[p]) + (Precise ? cols : cols / 2);
+        lo[p] += sub * values;
+        hi[p] += sub * values;
+    }
+    float v[Panels][4][4] = {};
+#pragma unroll 1
     for (int k = 0; k < cols / 128; k++) {
-        uint4 a = expert_fragment(p + k * 4 * values);
-        uint4 b = expert_fragment(q + k * 4 * values);
-        uint4 c{}, d{};
-        if constexpr (Precise) {
-            c = expert_fragment(p + k * 128 + 16);
-            d = expert_fragment(q + k * 128 + 16);
+        uint4 a[Panels][2], b[Panels][2];
+        unsigned sa[Panels];
+#pragma unroll
+        for (int p = 0; p < Panels; p++) {
+#pragma unroll
+            for (int half = 0; half < (Precise ? 2 : 1); half++) {
+                a[p][half] = expert_fragment(lo[p] + k * 4 * values + 16 * half);
+                b[p][half] = expert_fragment(hi[p] + k * 4 * values + 16 * half);
+            }
+            sa[p] = expert_scales(factors[p] + k * 4);
         }
-        unsigned sa = expert_scales(s + k * 4);
 #pragma unroll
         for (int j = 0; j < 4; j++) {
             uint4 u = expert_fragment(w + j * 4 * cols + k * 512);
             unsigned sb = expert_scales(scales + j * (cols / 4) + k * 32);
             if constexpr (Precise) {
-                precise_mma<0>(v[j], {a.x, a.y}, {b.x, b.y}, u.x, sa, sb);
-                precise_mma<1>(v[j], {a.z, a.w}, {b.z, b.w}, u.y, sa, sb);
-                precise_mma<2>(v[j], {c.x, c.y}, {d.x, d.y}, u.z, sa, sb);
-                precise_mma<3>(v[j], {c.z, c.w}, {d.z, d.w}, u.w, sa, sb);
-            } else
-                expert_mma(v[j], a, b, u, sa, sb);
+                uint2 wide[4] = {expert_e4m3(u.x), expert_e4m3(u.y), expert_e4m3(u.z),
+                                 expert_e4m3(u.w)};
+#pragma unroll
+                for (int p = 0; p < Panels; p++) {
+                    auto &c = a[p], &d = b[p];
+                    precise_mma<0>(v[p][j], {c[0].x, c[0].y}, {d[0].x, d[0].y}, wide[0], sa[p], sb);
+                    precise_mma<1>(v[p][j], {c[0].z, c[0].w}, {d[0].z, d[0].w}, wide[1], sa[p], sb);
+                    precise_mma<2>(v[p][j], {c[1].x, c[1].y}, {d[1].x, d[1].y}, wide[2], sa[p], sb);
+                    precise_mma<3>(v[p][j], {c[1].z, c[1].w}, {d[1].z, d[1].w}, wide[3], sa[p], sb);
+                }
+            } else {
+#pragma unroll
+                for (int p = 0; p < Panels; p++)
+                    expert_mma(v[p][j], a[p][0], b[p][0], u, sa[p], sb);
+            }
         }
     }
 #pragma unroll
-    for (int h = 0; h < 2; h++) {
-        int assign = r + 8 * h;
-        float peak = 0, data[8];
+    for (int p = 0; p < Panels; p++) {
 #pragma unroll
-        for (int j = 0; j < 8; j++) {
-            data[j] = float(activate(v[j / 2][2 * h + j % 2]));
-            peak = fmaxf(peak, data[j]);
-        }
-        peak = fmaxf(peak, __shfl_xor_sync(0xffffffff, peak, 2));
-        peak = fmaxf(peak, __shfl_xor_sync(0xffffffff, peak, 1));
-        unsigned e = exponent(peak);
-        float inv = e ? __uint_as_float((254u - e) << 23) : 0.f;
-        auto *base = out + tile * expert_panel + stripe * expert_stripe;
-        if (!sub)
-            base[1024 + 4 * assign + warp] = e;
-        unsigned value = 0;
+        for (int h = 0; h < 2; h++) {
+            int assign = r + 8 * h;
+            float peak = 0, data[8];
 #pragma unroll
-        for (int j = 0; j < 4; j++) {
-            auto pair = make_float2(data[2 * j] * inv, data[2 * j + 1] * inv);
-            value |= unsigned(__nv_fp4x2_e2m1(pair).__x) << (j * 8);
+            for (int j = 0; j < 8; j++) {
+                data[j] = float(activate(v[p][j / 2][2 * h + j % 2]));
+                peak = fmaxf(peak, data[j]);
+            }
+            peak = fmaxf(peak, __shfl_xor_sync(0xffffffff, peak, 2));
+            peak = fmaxf(peak, __shfl_xor_sync(0xffffffff, peak, 1));
+            unsigned e = exponent(peak);
+            float inv = e ? __uint_as_float((254u - e) << 23) : 0.f;
+            auto *base = out + (tile + p) * expert_panel + stripe * expert_stripe;
+            if (!sub)
+                base[1024 + 4 * assign + warp] = e;
+            unsigned value = 0;
+#pragma unroll
+            for (int j = 0; j < 4; j++) {
+                auto pair = make_float2(data[2 * j] * inv, data[2 * j + 1] * inv);
+                value |= unsigned(__nv_fp4x2_e2m1(pair).__x) << (j * 8);
+            }
+            value = expert_word(value, sub);
+            int dst = assign * 64 + 16 * sub + 4 * warp;
+            memcpy(__builtin_assume_aligned(base + dst, 4), &value, 4);
         }
-        value = expert_word(value, sub);
-        int dst = assign * 64 + 16 * sub + 4 * warp;
-        memcpy(__builtin_assume_aligned(base + dst, 4), &value, 4);
     }
+}
+
+// Only even tiles can own a pair. route_tiles::offsets fills every tile
+// before the last of an expert and assigns contiguous slot ranges.
+__device__ __forceinline__ int panel_run(const Groups *groups, int tile) {
+    if (tile >= groups->size)
+        return 0;
+    int expert = groups->tiles[tile].expert;
+    if (tile % 2)
+        return groups->tiles[tile - 1].expert != expert;
+    return 1 + (tile + 1 < groups->size && groups->tiles[tile + 1].expert == expert);
+}
+
+template <bool Precise = false>
+__global__ void up(const uint8_t *__restrict__ w, const uint8_t *__restrict__ scales,
+                   const uint8_t *__restrict__ x, const Groups *__restrict__ groups,
+                   uint8_t *__restrict__ out) {
+    int tile = blockIdx.y, run = panel_run(groups, tile);
+    if (run == 2)
+        expand<Precise, 2>(tile, w, scales, x, groups, out);
+    else if (run)
+        expand<Precise, 1>(tile, w, scales, x, groups, out);
 }
 
 // Share each W2 weight fragment across one or two consecutive panels.
@@ -717,19 +757,14 @@ __device__ __forceinline__ void project(Group g, int count, const uint8_t *w, co
 __global__ void down(const uint8_t *__restrict__ w, const uint8_t *__restrict__ scales,
                      const uint8_t *__restrict__ x, const Groups *__restrict__ groups,
                      BF *__restrict__ out) {
-    int tile = blockIdx.y;
-    if (tile >= groups->size)
+    int tile = blockIdx.y, run = panel_run(groups, tile);
+    if (!run)
         return;
     Group g = groups->tiles[tile];
-    // Only even tiles can own a pair. route_tiles::offsets fills every
-    // tile before the last of an expert and assigns contiguous slot ranges.
-    if (tile % 2 && groups->tiles[tile - 1].expert == g.expert)
-        return;
-    if (!(tile % 2) && tile + 1 < groups->size && groups->tiles[tile + 1].expert == g.expert) {
+    if (run == 2)
         project<2>(g, 16 + groups->tiles[tile + 1].count, w, scales, x, groups, out);
-        return;
-    }
-    project<1>(g, g.count, w, scales, x, groups, out);
+    else
+        project<1>(g, g.count, w, scales, x, groups, out);
 }
 } // namespace cold_experts
 
