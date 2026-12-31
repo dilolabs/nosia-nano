@@ -4,6 +4,7 @@ import argparse
 import base64
 import io
 import json
+import os
 import re
 import time
 import uuid
@@ -168,11 +169,11 @@ def invalid(red):
             continue
         raise AssertionError("invalid input accepted")
     try:
-        request(CHAT, **chat(*([red] * 5)))
+        request(CHAT, **chat(*([red] * (int(os.environ.get("NANO_MAX_IMAGES", 4)) + 1))))
     except HTTPError as exc:
         assert exc.code == 400
     else:
-        raise AssertionError("fifth image accepted")
+        raise AssertionError("too many images accepted")
     body = chat(question="What is two plus three? Reply with a single digit.")
     assert "5" in request(CHAT, **body)["choices"][0]["message"]["content"]
 

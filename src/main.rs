@@ -95,6 +95,7 @@ struct Tuning {
     partial: bool,
     fast_top_k: bool,
     fast_min_p: bool,
+    max_images: usize, // zero keeps the default, see max_images()
     q8_decode: Q8Decode,
     precise_prefill: bool,
     fused_prefill: bool,
@@ -107,6 +108,7 @@ struct Tuning {
     gb10_first_pair: bool,
     gb10_decode_attention: bool,
     gb10_sparse_w2: bool,
+    gb10_vision: bool,
     parallel: bool,
     prefix: PrefixPolicy,
     grammar_cache_mib: usize,
@@ -173,6 +175,20 @@ impl Tuning {
             partial: flag("NANO_PARTIAL_TOP_K")?,
             fast_top_k: flag("NANO_FAST_TOP_K")?,
             fast_min_p: flag("NANO_FAST_MIN_P")?,
+            max_images: match read("NANO_MAX_IMAGES") {
+                None => 0,
+                Some(v) => v
+                    .parse()
+                    .ok()
+                    .filter(|n| (images::DEFAULT_IMAGES..=images::MAX_IMAGES).contains(n))
+                    .with_context(|| {
+                        format!(
+                            "expected an integer from {} to {} for NANO_MAX_IMAGES",
+                            images::DEFAULT_IMAGES,
+                            images::MAX_IMAGES
+                        )
+                    })?,
+            },
             q8_decode: Q8Decode::parse(read("NANO_Q8_DECODE").as_deref())?,
             precise_prefill,
             fused_prefill: flag("NANO_FUSED_PREFILL")?,
@@ -185,6 +201,7 @@ impl Tuning {
             gb10_first_pair: flag("NANO_GB10_FIRST_PAIR")?,
             gb10_decode_attention: flag("NANO_GB10_DECODE_ATTENTION")?,
             gb10_sparse_w2,
+            gb10_vision: flag("NANO_GB10_VISION")?,
             parallel: flag("NANO_PARALLEL_MASKS")?,
             prefix: match read("NANO_PREFIX_POLICY").as_deref() {
                 None | Some("adaptive") => PrefixPolicy::Adaptive,
@@ -193,6 +210,10 @@ impl Tuning {
                 _ => bail!("expected last, adaptive or tail for NANO_PREFIX_POLICY"),
             },
         })
+    }
+
+    fn max_images(self) -> usize {
+        self.max_images.max(images::DEFAULT_IMAGES)
     }
 
     fn banks(self) -> usize {
@@ -835,6 +856,19 @@ mod tests {
     }
 
     #[test]
+    fn image_count_defaults_to_four_and_is_bounded() -> Result<()> {
+        let parse = |v: &str| Tuning::parse(|k| (k == "NANO_MAX_IMAGES").then(|| v.to_owned()));
+        assert_eq!(Tuning::default().max_images(), 4);
+        for (value, count) in [("4", 4), ("100", 100), ("256", 256)] {
+            assert_eq!(parse(value)?.max_images(), count);
+        }
+        for bad in ["", "0", "3", "257", "-1", "all"] {
+            assert!(parse(bad).is_err(), "accepted {bad:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn precision_switches_are_explicit_and_independent() -> Result<()> {
         let parse = |key: &str, v: &str| Tuning::parse(|k| (k == key).then(|| v.to_owned()));
         let off = Tuning::default();
@@ -1010,7 +1044,10 @@ mod tests {
         assert_eq!(Tuning::parse(|_| None)?, Tuning::default());
         assert!(Tuning::parse(|_| Some("maybe".to_owned())).is_err());
         let all = Tuning::parse(|k| {
-            if matches!(k, "NANO_WIDE_MTP" | "NANO_GROUP_PREFILL") {
+            if matches!(
+                k,
+                "NANO_WIDE_MTP" | "NANO_GROUP_PREFILL" | "NANO_MAX_IMAGES"
+            ) {
                 return None;
             }
             Some(

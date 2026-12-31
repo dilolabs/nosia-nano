@@ -295,8 +295,8 @@ original on-demand allocation and accepts 2 to 8 sessions (default 8).
 `GET /v1/models` reports the active `max_model_len`. The limit includes the
 prompt, chat template, tool definitions and requested output. For example,
 reserving 8,192 output tokens leaves 516,096 input tokens in the 512K build.
-HTTP requests are limited to 16 MiB. For large inputs use HTTP or `batch`
-with token IDs; CLI text prompts are limited to 64 KiB.
+HTTP requests are limited to 16 MiB by default. For large inputs use HTTP or
+`batch` with token IDs; CLI text prompts are limited to 64 KiB.
 
 ### Experimental 1M context
 
@@ -399,9 +399,10 @@ For a single JSON reply, call `nano.messages.create(**prompt, max_tokens=512)`.
 `system`, `tools` and `tool_choice`. Start and end the history with `user`.
 Use strings or text blocks for the top-level system prompt and user/assistant
 text. User messages can include up to four inline base64 `image` blocks per
-request (still PNG, JPEG or WebP). The [image limits](#image-attachments)
+request by default (still PNG, JPEG or WebP). The [image limits](#image-attachments)
 are 16,384 pixels per side, 16 megapixels per image and 32 megapixels total.
-The 16 MiB body limit includes base64 and history.
+The 16 MiB body limit includes base64 and history. `NANO_MAX_IMAGES` raises
+the count and the totals.
 
 **Token counts.** `count_tokens` takes only those prompt fields and skips
 generation. Its `input_tokens` and the reply's `usage.input_tokens` count
@@ -477,13 +478,25 @@ attachments on subsequent turns. To reuse a cached prefix, resend the same
 image bytes in the same order and positions. Changing an image invalidates
 checkpoints that include any part of it. Earlier checkpoints remain usable.
 For multi-frame archives such as `omp` snapcompact, each frame counts toward
-the four-image limit, including on cache hits.
+the image limit, including on cache hits.
+
+Agents that resend earlier screenshots can need more. Set `NANO_MAX_IMAGES`
+from 4 to 256. Above 4, the total pixel limit no longer applies (the limits per
+image do), the request limit grows to 3 MiB per allowed image and the cap on
+normalized inputs to 28 MiB per allowed image, if larger than the defaults.
+An image that the server has seen before is hashed but not decoded again while
+the prompt cache covers it. Encoding an uncached 1080p screenshot takes about
+2.1 s on the GPU, or 0.67 s with `NANO_GB10_VISION=1`. Other sessions
+generate between two uncached images; only those of a request's first block are
+encoded without a pause. Projected rows need up to 18 MiB more per image of
+the current block.
 
 The first image loads the checkpoint's 3.11 GiB BF16 vision encoder on the GPU
 thread. Its weights stay resident until shutdown. In addition to the text
 budget, allow 3.49 GiB for these weights, cuBLAS workspace and encoder scratch,
 plus memory for decoded images, projected rows and CUDA runtime overhead. Image
-decoding is serialized and normalized inputs are capped at 512 MiB in total.
+decoding is serialized and normalized inputs are capped at 512 MiB
+in total by default.
 Low memory can cause an image request to fail. The first load and image
 processing can delay other sessions on the same GPU.
 
@@ -585,9 +598,11 @@ to a cached 883-token prompt reports `cached_tokens: 883` and prefills only
 the three new tokens. If an edit changes an earlier token, reuse falls back
 to the longest matching saved window boundary or zero if none matches.
 
-Images are still decoded on receipt. The vision encoder skips fully cached
-images and reprocesses a partly cached image to supply the remaining patches.
-The prefix cache retains neither source files nor decoded pixels.
+New images are decoded on receipt. The server remembers the digest and size of
+the last 4,096 images: when one is sent again, it is decoded only if the
+encoder needs it. The vision encoder skips fully cached images and reprocesses
+a partly cached image to supply the remaining patches. The prefix cache retains
+neither source files nor decoded pixels.
 
 ### Temperature and seeds
 
@@ -697,6 +712,7 @@ change at a time on the same machine before using it for inference.
 | `NANO_PARTIAL_TOP_K` | `0` | Set `1` for exact hierarchical selection in advanced sampling with `top_k` from 1 to 64. Draws without logprobs visit only the ranked prefix after validating all scores. |
 | `NANO_FAST_TOP_K` | `0` | Set `1` for hierarchical selection on ordinary filtered sampling, including MTP. If any filtered row has `top_k` outside 1–64, the entire batch uses the full sort. |
 | `NANO_FAST_MIN_P` | `0` | Set `1` to apply `min_p` in the ordinary sampler, which keeps speculative decoding. Requests that also use a grammar, penalties or bias still take one target step per token. Exported as `nosia_fast_min_p_enabled`. |
+| `NANO_MAX_IMAGES` | `4` | Images per request, from 4 to 256. Also raises the request size and image memory limits, see [image attachments](#image-attachments). Exported as `nosia_max_images`. |
 | `NANO_Q8_DECODE` | `0` | Closer to the checkpoint, slower. `1` decodes the feed-forward layers, the mixer gate and output projections and the attention query and output projections with 8-bit instead of INT4 weights. `all` adds the mixer Q/K/V. The routed experts always keep their FP4 weights. The INT4 groups are exported as the bit mask `nosia_decode_int4_groups`. |
 | `NANO_PRECISE_PREFILL` | `0` | Set `1` to read prompts closer to the checkpoint on the fast prefill path: FFN, attention, mixer gate and output projections use BF16 and the first expert projection takes FP8 inputs. Mixer Q/K/V and the second expert projection stay FP4. A cold 32K prompt takes about 35% longer than with FP4 on GB10. Incompatible with `NANO_GROUP_PREFILL=1`. Exported as `nosia_precise_prefill_enabled`. |
 | `NANO_FUSED_PREFILL` | `0` | Set `1` to pack the next FP4 projection in the residual normalization kernel. Retains the rounded BF16 input for the side projections that need it. |
@@ -709,6 +725,7 @@ change at a time on the same machine before using it for inference.
 | `NANO_GB10_FIRST_PAIR` | `0` | Join the first two full prefill windows. With GB10 fusion on 270K, eligible cold text requests can group four windows at a time. Exported as `nosia_gb10_first_pair_enabled`. |
 | `NANO_GB10_DECODE_ATTENTION` | `0` | Limit the query grid and tune value loads for target and draft decode attention. Exported as `nosia_gb10_decode_attention_enabled`. |
 | `NANO_GB10_SPARSE_W2` | `0` | Skip zero activations in the second routed expert projection of decode, using a column-major copy of its weights. The copy takes about 23 GiB. Requires `NANO_NATIVE_EXPERT=1`. Exported as `nosia_gb10_sparse_w2_enabled`. |
+| `NANO_GB10_VISION` | `0` | Compute the attention of the vision encoder in one kernel that keeps the scores in registers. A 1080p screenshot takes about 0.67 s instead of 2.1 s on GB10. The sums are rounded in another order, so answers about images can differ slightly; the distance to an unrounded reference is the same. Exported as `nosia_gb10_vision_enabled`. |
 | `NANO_PARALLEL_MASKS` | `0` | Set `1` to prepare masks concurrently for two or more decoding grammars. Thread overhead can outweigh the saving. |
 | `NANO_PREFIX_POLICY` | `adaptive` | `last` retains only the aligned and exact endpoints (two banks). Experimental `tail` uses six banks and favors late edits. |
 
@@ -848,7 +865,7 @@ or admits the oldest queued request when a slot is free.
 For remote access, terminate TLS at a trusted reverse proxy and keep the
 backend on loopback. Forward `Authorization`, disable response buffering
 for SSE and redact credentials and request bodies from logs. Limit client
-body size to 16 MiB and restrict the monitoring route to the collector.
+body size to 16 MiB (more with `NANO_MAX_IMAGES`) and restrict the monitoring route to the collector.
 
 #### Shutdown
 
