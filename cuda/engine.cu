@@ -1460,7 +1460,7 @@ extern "C" const char *nc_open(Engine **handle, size_t bytes, const Layer *layer
     TRY(cudaMalloc(&e->scratch, SCRATCH_BYTES));
     TRY(cudaMalloc(&e->quantized, extra));
     TRY(cudaMalloc(&e->low, fp4));
-    TRY(e->gdp.open());
+    TRY(e->gdp.open(true));
     TRY(e->side.open());
     if (cublasCreate(&e->handle) != CUBLAS_STATUS_SUCCESS ||
         cublasLtCreate(&e->lt) != CUBLAS_STATUS_SUCCESS ||
