@@ -51,8 +51,8 @@ inline cudaError_t prefill_recurrence(const GdpInput *input, const float *v,
     if (values == GdpValues::Pairs) {
         if (!cold_pass(n, true))
             return cudaErrorInvalidValue;
-        prompt_recurrent<true, true><<<dim3(4, 24), 128, 0, stream>>>(
-            input, v, coeff, state, out, n, mid[0], mid[1], mid[2]);
+        wide_recurrent<<<dim3(2, 24), 128, 0, stream>>>(input, v, coeff, state, out, n, mid[0],
+                                                        mid[1], mid[2]);
         return cudaGetLastError();
     }
     int start = 0;
@@ -90,8 +90,15 @@ struct GdpStream {
         if (stream)
             cudaStreamDestroy(stream);
     }
-    cudaError_t open() {
-        if (auto rc = cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking))
+    // The first expert projection queues over 100,000 blocks and holds every SM
+    // until the last one has started. An urgent stream takes the next free slots
+    // instead, so the recurrence runs beside both projections.
+    cudaError_t open(bool urgent = false) {
+        int least, greatest;
+        if (auto rc = cudaDeviceGetStreamPriorityRange(&least, &greatest))
+            return rc;
+        if (auto rc = cudaStreamCreateWithPriority(&stream, cudaStreamNonBlocking,
+                                                   urgent ? greatest : 0))
             return rc;
         if (auto rc = cudaEventCreateWithFlags(&ready, cudaEventDisableTiming))
             return rc;
