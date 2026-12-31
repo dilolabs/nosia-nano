@@ -7,6 +7,7 @@
 #include <cstring>
 #include <new>
 #include <cuda_bf16.h>
+#include <cuda_pipeline.h>
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
 #include <math_constants.h>
@@ -92,6 +93,7 @@ struct Encoder {
     size_t bytes, work_bytes = 0;
     uint64_t offsets[tensors];
     cublasHandle_t handle = nullptr;
+    bool fused = false; // attend() instead of separate score, softmax and value steps
 
     Encoder() = default;
     Encoder(const Encoder &) = delete;
@@ -247,6 +249,136 @@ template <int Items> __global__ void softmax(const float *scores, Bf *prob, int 
     }
 }
 
+// Fused attention. Scores stay in registers and multiply the values at once,
+// so no [query, key] matrix reaches memory. Keys and values are first arranged
+// in panels of 64 keys: K as [head, panel, key, dim], and V as [head, panel,
+// dim, key], where each word holds the two keys of one MMA operand.
+constexpr int panel = 64, panel_elements = panel * head_dim;
+
+__global__ void arrange(const Bf *__restrict__ in, Bf *__restrict__ out, int n, int panels,
+                        bool transpose) {
+    const int head = blockIdx.y, base = blockIdx.x * panel;
+    out += (size_t(head) * panels + blockIdx.x) * panel_elements;
+    for (int i = threadIdx.x; i < panel_elements; i += threads) {
+        int key = transpose ? i % panel : i / head_dim;
+        int dim = transpose ? i / panel : i % head_dim;
+        out[i] = base + key < n ? in[size_t(base + key) * hidden + head * head_dim + dim] : Bf(0.f);
+    }
+}
+
+__device__ __forceinline__ void mma_bf16(float (&c)[4], const unsigned (&a)[4], unsigned b0,
+                                         unsigned b1) {
+    asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+// A block computes 128 queries of a head, and a warp 16 of them. Its lanes
+// hold the scores exactly as the next MMA takes the probabilities: lane
+// 4 * g + l has keys 2 * l and 2 * l + 1 of every 8, for queries g and g + 8.
+// The running maximum only shrinks what is already summed.
+__global__ void __launch_bounds__(threads)
+    attend(const Bf *__restrict__ q, const Bf *__restrict__ k, const Bf *__restrict__ v,
+           Bf *__restrict__ out, int n, int panels) {
+    // Strides of 4 words modulo 32 keep the lanes of an MMA in different banks.
+    constexpr int ring = 2, kstride = head_dim + 8, vstride = panel + 8;
+    __shared__ __align__(16) Bf ks[ring][panel][kstride];
+    __shared__ __align__(16) Bf vs[ring][head_dim][vstride];
+    const int head = blockIdx.y, lane = threadIdx.x % 32, g = lane / 4, l = lane % 4;
+    const int row = blockIdx.x * tile + threadIdx.x / 32 * 16 + g;
+    q += head * head_dim, out += head * head_dim;
+    k += size_t(head) * panels * panel_elements, v += size_t(head) * panels * panel_elements;
+    auto pair = [](const Bf *p) { return *reinterpret_cast<const unsigned *>(p); };
+    unsigned query[head_dim / 16][4];
+#pragma unroll
+    for (int d = 0; d < head_dim / 16; ++d)
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            int at = row + i % 2 * 8;
+            query[d][i] = at < n ? pair(q + size_t(at) * hidden + d * 16 + i / 2 * 8 + 2 * l) : 0u;
+        }
+    auto fetch = [&](int p) {
+#pragma unroll
+        for (int i = threadIdx.x; i < panel_elements / 8; i += threads) {
+            __pipeline_memcpy_async(&ks[p % ring][i / 16][i % 16 * 8],
+                                    k + size_t(p) * panel_elements + i * 8, 16);
+            __pipeline_memcpy_async(&vs[p % ring][i / 8][i % 8 * 8],
+                                    v + size_t(p) * panel_elements + i * 8, 16);
+        }
+        __pipeline_commit();
+    };
+    const float scale = 1.f / sqrtf(float(head_dim));
+    float sum[head_dim / 8][4] = {}, high[2] = {-CUDART_INF_F, -CUDART_INF_F}, total[2] = {};
+    fetch(0);
+#pragma unroll 1
+    for (int p = 0; p < panels; ++p) {
+        if (p + 1 < panels) {
+            fetch(p + 1);
+            __pipeline_wait_prior(1);
+        } else
+            __pipeline_wait_prior(0);
+        __syncthreads();
+        float s[panel / 8][4] = {}, top[2] = {high[0], high[1]};
+#pragma unroll
+        for (int j = 0; j < panel / 8; ++j) {
+#pragma unroll
+            for (int d = 0; d < head_dim / 16; ++d) {
+                const Bf *key = &ks[p % ring][j * 8 + g][d * 16 + 2 * l];
+                mma_bf16(s[j], query[d], pair(key), pair(key + 8));
+            }
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                bool real = p * panel + j * 8 + 2 * l + i % 2 < n;
+                s[j][i] = real ? s[j][i] * scale : -CUDART_INF_F;
+                top[i / 2] = fmaxf(top[i / 2], s[j][i]);
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            top[i] = fmaxf(top[i], __shfl_xor_sync(0xffffffff, top[i], 1));
+            top[i] = fmaxf(top[i], __shfl_xor_sync(0xffffffff, top[i], 2));
+            float shrink = __expf(high[i] - top[i]);
+            high[i] = top[i];
+            total[i] *= shrink;
+#pragma unroll
+            for (int d = 0; d < head_dim / 8; ++d)
+                sum[d][2 * i] *= shrink, sum[d][2 * i + 1] *= shrink;
+        }
+#pragma unroll
+        for (int j = 0; j < panel / 8; j += 2) {
+            unsigned prob[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) { // queries g, g + 8, then the next 8 keys
+                float a = __expf(s[j + i / 2][i % 2 * 2] - high[i % 2]);
+                float b = __expf(s[j + i / 2][i % 2 * 2 + 1] - high[i % 2]);
+                Bf both[2] = {Bf(a), Bf(b)};
+                total[i % 2] += float(both[0]) + float(both[1]); // the weights that are used
+                memcpy(&prob[i], both, 4);
+            }
+#pragma unroll
+            for (int d = 0; d < head_dim / 8; ++d) {
+                const Bf *value = &vs[p % ring][d * 8 + g][j * 8 + 2 * l];
+                mma_bf16(sum[d], prob, pair(value), pair(value + 8));
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        total[i] += __shfl_xor_sync(0xffffffff, total[i], 1);
+        total[i] += __shfl_xor_sync(0xffffffff, total[i], 2);
+        int at = row + i * 8;
+        float inv = 1.f / total[i];
+        if (at < n)
+#pragma unroll
+            for (int d = 0; d < head_dim / 8; ++d) {
+                Bf both[2] = {Bf(sum[d][2 * i] * inv), Bf(sum[d][2 * i + 1] * inv)};
+                memcpy(__builtin_assume_aligned(out + size_t(at) * hidden + d * 8 + 2 * l, 4), both, 4);
+            }
+    }
+}
+
 __global__ void residual(Bf *x, const Bf *delta) {
     int i = blockIdx.x * threads + threadIdx.x;
     x[i] = Bf(float(x[i]) + float(delta[i]));
@@ -294,7 +426,8 @@ struct Image {
     const char *embed(const float *pixels) {
         static_assert(2 * ff == 6 * hidden && heads * tile == hidden);
         static_assert(48 * threads >= (max_side / patch) * (max_side / patch));
-        size_t bytes = 8 * slot * sizeof(Bf);
+        // The fused kernel rounds the keys and values up to whole panels.
+        size_t bytes = (8 * size_t(slot) + 2 * panel * hidden) * sizeof(Bf);
         if (auto *error = encoder.reserve(bytes))
             return error;
         x = reinterpret_cast<Bf *>(encoder.work);
@@ -315,6 +448,14 @@ struct Image {
         float scale = 1.f / sqrtf(float(head_dim)), one = 1, zero = 0;
         rope<<<n, threads>>>(q, k, cols);
         NC_VISION_TRY(cudaGetLastError());
+        if (encoder.fused) {
+            const int panels = (n + panel - 1) / panel;
+            Bf *keys = temp + 3 * slot, *values = keys + size_t(panels) * panel * hidden;
+            arrange<<<dim3(panels, heads), threads>>>(k, keys, n, panels, false);
+            arrange<<<dim3(panels, heads), threads>>>(v, values, n, panels, true);
+            attend<<<dim3((n + tile - 1) / tile, heads), threads>>>(q, keys, values, norm, n, panels);
+            return check(cudaGetLastError());
+        }
         // Q, K, V and mixed are [patch, head, head_dim]. Each strided batch
         // steps by one head; scores and probabilities are [head, query, key].
         for (int start = 0; start < n; start += tile) {
@@ -379,7 +520,8 @@ struct Image {
 #undef NC_VISION_TRY
 } // namespace nc_vision
 
-extern "C" const char *nc_vision_open(void **out, size_t bytes, const uint64_t *offsets) {
+extern "C" const char *nc_vision_open(void **out, size_t bytes, const uint64_t *offsets,
+                                      bool fused) {
     if (!out)
         return "missing vision context destination";
     *out = nullptr;
@@ -393,6 +535,7 @@ extern "C" const char *nc_vision_open(void **out, size_t bytes, const uint64_t *
         delete encoder;
         return error;
     }
+    encoder->fused = fused;
     *out = encoder;
     return nullptr;
 }

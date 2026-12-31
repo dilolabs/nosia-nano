@@ -486,7 +486,7 @@ image do), the request limit grows to 3 MiB per allowed image and the cap on
 normalized inputs to 28 MiB per allowed image, if larger than the defaults.
 An image that the server has seen before is hashed but not decoded again while
 the prompt cache covers it. Encoding an uncached 1080p screenshot takes about
-2.1 s on the GPU. Other sessions
+2.1 s on the GPU, or 0.67 s with `NANO_GB10_VISION=1`. Other sessions
 generate between two uncached images; only those of a request's first block are
 encoded without a pause. Projected rows need up to 18 MiB more per image of
 the current block.
@@ -725,6 +725,7 @@ change at a time on the same machine before using it for inference.
 | `NANO_GB10_FIRST_PAIR` | `0` | Join the first two full prefill windows. With GB10 fusion on 270K, eligible cold text requests can group four windows at a time. Exported as `nosia_gb10_first_pair_enabled`. |
 | `NANO_GB10_DECODE_ATTENTION` | `0` | Limit the query grid and tune value loads for target and draft decode attention. Exported as `nosia_gb10_decode_attention_enabled`. |
 | `NANO_GB10_SPARSE_W2` | `0` | Skip zero activations in the second routed expert projection of decode, using a column-major copy of its weights. The copy takes about 23 GiB. Requires `NANO_NATIVE_EXPERT=1`. Exported as `nosia_gb10_sparse_w2_enabled`. |
+| `NANO_GB10_VISION` | `0` | Compute the attention of the vision encoder in one kernel that keeps the scores in registers. A 1080p screenshot takes about 0.67 s instead of 2.1 s on GB10. The sums are rounded in another order, so answers about images can differ slightly; the distance to an unrounded reference is the same. Exported as `nosia_gb10_vision_enabled`. |
 | `NANO_PARALLEL_MASKS` | `0` | Set `1` to prepare masks concurrently for two or more decoding grammars. Thread overhead can outweigh the saving. |
 | `NANO_PREFIX_POLICY` | `adaptive` | `last` retains only the aligned and exact endpoints (two banks). Experimental `tail` uses six banks and favors late edits. |
 

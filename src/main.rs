@@ -108,6 +108,7 @@ struct Tuning {
     gb10_first_pair: bool,
     gb10_decode_attention: bool,
     gb10_sparse_w2: bool,
+    gb10_vision: bool,
     parallel: bool,
     prefix: PrefixPolicy,
     grammar_cache_mib: usize,
@@ -200,6 +201,7 @@ impl Tuning {
             gb10_first_pair: flag("NANO_GB10_FIRST_PAIR")?,
             gb10_decode_attention: flag("NANO_GB10_DECODE_ATTENTION")?,
             gb10_sparse_w2,
+            gb10_vision: flag("NANO_GB10_VISION")?,
             parallel: flag("NANO_PARALLEL_MASKS")?,
             prefix: match read("NANO_PREFIX_POLICY").as_deref() {
                 None | Some("adaptive") => PrefixPolicy::Adaptive,

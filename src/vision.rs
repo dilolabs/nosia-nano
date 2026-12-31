@@ -15,7 +15,12 @@ use std::{
 const D: usize = 3072;
 
 unsafe extern "C" {
-    fn nc_vision_open(out: *mut *mut c_void, bytes: usize, offsets: *const u64) -> *const c_char;
+    fn nc_vision_open(
+        out: *mut *mut c_void,
+        bytes: usize,
+        offsets: *const u64,
+        fused: bool,
+    ) -> *const c_char;
     fn nc_vision_copy(
         ctx: *mut c_void,
         offset: usize,
@@ -71,6 +76,7 @@ impl Encoder {
                 &mut loading.handle,
                 plan.bytes as usize,
                 offsets.as_ptr(),
+                crate::tuning().gb10_vision,
             ))?;
             plan.upload(|offset, data| {
                 ensure!(!cancelled(), "image request cancelled");

@@ -205,10 +205,10 @@ def compare(name, expected, actual, min_cos, max_rel):
         )
 
 
-def check_gpu(path, weight, cases):
+def check_gpu(path, weight, cases, fused):
     lib = ct.CDLL(str(path.resolve()))
     ptr, size = ct.c_void_p, ct.c_size_t
-    lib.nc_vision_open.argtypes = [ct.POINTER(ptr), size, ptr]
+    lib.nc_vision_open.argtypes = [ct.POINTER(ptr), size, ptr, ct.c_bool]
     lib.nc_vision_copy.argtypes = [ptr, size, ptr, size]
     lib.nc_vision_close.argtypes = [ptr]
     lib.nc_vision_close.restype = None
@@ -236,11 +236,11 @@ def check_gpu(path, weight, cases):
     ctx = ptr()
     try:
         if (
-            lib.nc_vision_open(ct.byref(ctx), total - 1, table.ctypes.data) is None
+            lib.nc_vision_open(ct.byref(ctx), total - 1, table.ctypes.data, fused) is None
             or ctx.value
         ):
             raise AssertionError("accepted truncated weight storage")
-        check(lib.nc_vision_open(ct.byref(ctx), total, table.ctypes.data))
+        check(lib.nc_vision_open(ct.byref(ctx), total, table.ctypes.data, fused))
         table.fill(0)  # open must have copied the offsets
         if lib.nc_vision_copy(ctx, total, table.ctypes.data, 1) is None:
             raise AssertionError("accepted out-of-range copy")
@@ -302,4 +302,7 @@ if __name__ == "__main__":
             f"CPU {name}: {values.shape}, row L2={norms.min():.6g}..{norms.max():.6g}"
         )
     if args.library:
-        check_gpu(args.library, weights, cases)
+        # NANO_GB10_VISION selects the fused attention.
+        for fused in (False, True):
+            print(f"CUDA, fused attention {'on' if fused else 'off'}")
+            check_gpu(args.library, weights, cases, fused)
